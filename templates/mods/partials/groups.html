@@ -75,7 +75,11 @@
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
                 if (data.ok && data.redirect) {
-                    window.location.href = data.redirect;
+                    if (new URL(data.redirect, window.location.href).href === window.location.href) {
+                        window.location.reload();
+                    } else {
+                        window.location.href = data.redirect;
+                    }
                 } else {
                     saveBtn.disabled = false;
                     saveBtn.textContent = 'Save Groups';
