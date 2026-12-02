@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
+
 ### Fixed
 
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.

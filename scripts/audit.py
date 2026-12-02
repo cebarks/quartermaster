@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the security audit with one explicit, version-scoped risk acceptance."""
+"""Run the security audit with explicit, version-scoped exceptions."""
 
 import json
 from pathlib import Path
@@ -7,16 +7,28 @@ import subprocess
 import sys
 
 
-# Temporary acceptance of a real HTTP/2 memory-exhaustion risk in Actix's h2.
-# Remove when Actix drops the vulnerable release; never extend to h2 0.4.
-# https://github.com/actix/actix-web/issues/4199
-# https://github.com/hyperium/h2/pull/948#issuecomment-5587273695
-EXCEPTION = (
-    "RUSTSEC-2026-0258",
-    "h2",
-    "0.3.27",
-    "registry+https://github.com/rust-lang/crates.io-index",
-)
+EXCEPTIONS = {
+    # Temporary acceptance of a real HTTP/2 memory-exhaustion risk in Actix's h2.
+    # Remove when Actix drops the vulnerable release; never extend to h2 0.4.
+    # https://github.com/actix/actix-web/issues/4199
+    # https://github.com/hyperium/h2/pull/948#issuecomment-5587273695
+    (
+        "RUSTSEC-2026-0258",
+        "h2",
+        "0.3.27",
+        "registry+https://github.com/rust-lang/crates.io-index",
+    ): "temporary HTTP/2 DoS risk",
+    # Quartermaster does not fork without exec and serve encrypted cookies in
+    # multiple resulting processes. Reassess if that process model changes;
+    # remove when Actix supports a patched cookie release (currently >=0.18.3).
+    # https://rustsec.org/advisories/RUSTSEC-2026-0594.html
+    (
+        "RUSTSEC-2026-0594",
+        "cookie",
+        "0.16.2",
+        "registry+https://github.com/rust-lang/crates.io-index",
+    ): "not applicable: no fork-without-exec",
+}
 
 
 def validate_report(report, returncode):
@@ -75,9 +87,9 @@ def evaluate_report(report, returncode):
     for finding in findings:
         advisory, package = finding["advisory"], finding["package"]
         identity = (advisory["id"], package["name"], package["version"], package["source"])
-        allowed = identity == EXCEPTION
-        accepted += int(allowed)
-        disposition = "Accepted (temporary HTTP/2 DoS risk)" if allowed else "Blocked"
+        reason = EXCEPTIONS.get(identity)
+        accepted += int(reason is not None)
+        disposition = f"Accepted ({reason})" if reason is not None else "Blocked"
         print(f"{disposition}: {advisory['id']} — {package['name']} {package['version']}: {advisory['title']}")
     for kind, entries in warnings.items():
         for warning in entries:
