@@ -231,11 +231,6 @@ impl TestAppBuilder {
             game_data: Arc::new(GameData::load_empty()),
             proxy_metrics: ProxyMetrics::new(),
             proxy_client,
-            mod_zip_cache: spt_quartermaster::web::mod_zip_cache::ModZipCache::new(
-                dirs.clone(),
-                db_arc.clone(),
-                config_arc.clone(),
-            ),
             integrity_cache: spt_quartermaster::web::integrity_cache::IntegrityCache::new(300),
             log_level_counts,
             convoy_publisher: web::Data::new(

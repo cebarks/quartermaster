@@ -43,7 +43,9 @@ The default login URL is `https://<server-host>:9190/quma/login`. TLS is enabled
 
 ## Player Client Bootstrap
 
-The **Client Setup** page (`/quma/setup`) provides Linux and Windows scripts for an existing, owned SPT client matching the running server. Invite downloads use the same implementation with the invite-scoped archive URL; their ZIP now serves the same full filtered client pack, not just Convoy. Script and archive fetches still validate the invite. After registration consumes an invite, use the authenticated Client Setup page for fresh downloads. The instance archive supplies its matching Fika/Convoy client components; a separate Fika Installer is not needed.
+The **Client Setup** page (`/quma/setup`) provides standalone Linux and Windows bootstrap scripts for an existing, owned SPT/BepInEx installation matching the server's SPT/EFT versions. The server must have Convoy installed and enabled with both tracked DLLs available. The scripts install only that server-hosted build's `BepInEx/plugins/Convoy/Convoy.dll` and `BepInEx/plugins/Convoy/System.IO.Hashing.dll`, not Fika or the full mod pack. Configure and publish Convoy delivery on the server, then launch SPT, approve Convoy's in-game sync, and restart if requested. Bootstrap success alone does not mean mods have been synchronized.
+
+The small payload is served at `/quma/setup/convoy.zip` or the invite-protected `/quma/join/convoy.zip`. Invite scripts and archive fetches still validate the invite. After registration consumes an invite, use the authenticated Client Setup page for fresh scripts. The former `/quma/setup/mods.zip` and `/quma/join/mods.zip` endpoints and manual full-pack download are retired. Automatic full-pack ZIP warmup/rebuilds and `[setup_zip]` filtering settings are removed; old TOML containing `[setup_zip]` is accepted and ignored.
 
 Close the game and launcher first. Linux requires Bash and Python 3; Windows requires Windows PowerShell 5.1 or PowerShell 7. The scripts do not acquire/install EFT or SPT, initialize Wine/Proton, install system packages, or modify player profiles.
 
@@ -63,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\quma-bootstrap.ps1 -Sp
 
 This does not change the system's execution policy and cannot override organization policy. With PowerShell 7, invoke `pwsh -NoProfile -File` instead.
 
-Omit the target argument when running from the SPT root. An already downloaded instance ZIP can be supplied with `--archive PATH` / `-ArchivePath PATH`; this is an operator-supplied trusted archive, not an arbitrary mod installer. ZIP64 archives are supported and processed with bounded buffers.
+Omit the target argument when running from the SPT root. An already downloaded Convoy bootstrap ZIP can be supplied with `--archive PATH` / `-ArchivePath PATH`; it must contain exactly the same two DLLs. Unrelated entries are rejected even offline; this is not an arbitrary mod installer. ZIP64 archives are supported and processed with bounded buffers.
 
 The pre-download gate reserves the advertised archive size plus a 16 MiB safety margin. After download, before staging or replacing client files, the remaining-free-space gate conservatively requires `2*E + 2*B + 2*(Lnew + Lold) + 16 MiB`: `E` is every expanded ZIP file, `B` is existing non-preserved archive-target bytes, and `Lnew`/`Lold` are the new/existing launcher-settings bytes (unchanged settings count at their existing size). This covers simultaneously staged and installed copies, backups, and atomic replacement/rollback temporary copies. The downloaded archive already occupies disk and is not counted again in this remaining-space bound.
 
@@ -71,7 +73,7 @@ ZIP components containing `~` are rejected portably to exclude Windows short-nam
 
 Both scripts validate SPT/EFT compatibility metadata, reject unsafe ZIP paths and destination links/reparse points, verify ZIP checksums before replacing client files, and configure `SPT_Runtime/user/Launcher/LauncherSettings.json` (or the equivalent supported runtime directory). The server entry uses a scheme-less `IpAddress`; existing server IDs, other servers, preferred profiles and Linux settings are preserved. The launcher itself still performs its normal first-run/game preparation checks.
 
-Existing editable files under `BepInEx/config/` (`.cfg`, `.ini`, `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.xml`) are preserved. Missing defaults are seeded. Resource assets in that directory are updated with backups like other mod files. Files unrelated to the archive are not deleted. Changed existing files and a recovery journal are retained under `.quma-bootstrap-backups/`; a caught application failure restores replaced files, while an interrupted transaction blocks a subsequent run and identifies its backup location for recovery. Do not delete that evidence or blindly restore it over newer player changes.
+Existing editable mod configs and files unrelated to the two-DLL payload are not changed or deleted. Changed existing files and a recovery journal are retained under `.quma-bootstrap-backups/`; a caught application failure restores replaced files, while an interrupted transaction blocks a subsequent run and identifies its backup location for recovery. Do not delete that evidence or blindly restore it over newer player changes.
 
 A dry run does not change the client. Cancellation, malformed settings, failed downloads, incompatible versions, unsafe archives and incomplete installation all exit nonzero without a completion banner. A successful bootstrap verifies files and the saved launcher entry; it is not a native game launch, multiplayer or Wine/Proton test.
 
@@ -393,17 +395,9 @@ numa_auto = false              # round-robin clients across NUMA nodes
 [[headless.clients]]           # second client
 ```
 
-### Setup ZIP
+### Retired Setup ZIP Settings
 
-Controls the full client setup archive at `/quma/setup/mods.zip`, including its cached and startup-fallback responses. The invite-gated `/quma/join/mods.zip` bootstrap archive instead selects designated bootstrap mods (Convoy). Both read runtime upper, installed mod overlay, then base installation in priority order, respecting whiteouts and opaque directories even without a running server or mounted overlay. Configured filters and force-includes remain unchanged for the full setup archive; do not force-include private server configuration in that public download:
-
-```toml
-[setup_zip]
-exclude_server_files = true    # exclude server-only files (default)
-exclude_non_essential = true   # exclude non-essential files (default)
-exclude_patterns = ["**/*.pdb"]  # additional glob patterns to exclude
-include_patterns = []          # force-include patterns
-```
+`[setup_zip]` is no longer used. Existing TOML sections are accepted and ignored, and are omitted when configuration is saved. There is no configurable full-pack download or force-include filter. The Convoy-only bootstrap reads its two tracked DLLs from runtime upper, installed mod overlay, then base installation, respecting whiteouts and opaque directories. Missing or unsafe DLLs make bootstrap unavailable; see [Player Client Bootstrap](#player-client-bootstrap).
 
 ### Logging
 

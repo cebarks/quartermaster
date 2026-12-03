@@ -58,7 +58,7 @@ prevents outside-installation reads independently of that classification prerequ
 - **Mod requests** — Players can request mods; admins review and approve with a voting system
 - **Mod enable/disable** — Toggle mods on and off without uninstalling
 - **Backup/restore** — Per-mod and full snapshots of mod files, profiles, and config with CLI and web UI support
-- **Join page** — Client bootstrapping with mod archive download and setup scripts
+- **Join page** — Convoy-only client bootstrap scripts for existing matching SPT/BepInEx installations; launch SPT, approve in-game mod sync, and restart if requested (see [Player Client Bootstrap](USAGE.md#player-client-bootstrap))
 - **Give Items** — Admin tool to send items to players via the Fika API
 - **Fika settings** — Edit Fika server configuration (fika.jsonc) from the web UI
 - **Mod config management** — Git-backed config history with diff viewer
