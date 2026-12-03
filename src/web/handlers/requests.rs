@@ -314,7 +314,6 @@ async fn trigger_install_for_request(
         let mod_name = request.mod_name.clone();
         let mod_slug = request.mod_slug.clone();
         let update_cache = state.update_cache.clone();
-        let mod_zip_cache = state.mod_zip_cache.clone();
         let state_clone = state.clone().into_inner();
         let config = config.clone();
 
@@ -372,7 +371,6 @@ async fn trigger_install_for_request(
                         .await;
                     }
                     update_cache.invalidate();
-                    mod_zip_cache.invalidate();
                     if forge_mod_id == crate::svm::SVM_FORGE_ID {
                         state_clone.refresh_svm();
                         tracing::info!("SVM installed via request — config editor reinitialized");

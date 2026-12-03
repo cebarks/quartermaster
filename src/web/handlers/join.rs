@@ -594,20 +594,6 @@ pub(crate) fn build_spt_server_url(external_url: &str) -> String {
     format!("https://{}", without_scheme)
 }
 
-#[cfg(test)] // Retained full-pack archive regressions until cache removal.
-pub(crate) fn build_mod_zip(
-    dirs: &crate::dirs::QumaDirs,
-    files: &[crate::db::mods::InstalledFile],
-) -> anyhow::Result<Vec<u8>> {
-    let cursor = crate::web::mod_zip_cache::build_mod_zip_to_writer(
-        dirs,
-        files,
-        std::io::Cursor::new(Vec::new()),
-        false,
-    )?;
-    Ok(cursor.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,51 +625,5 @@ mod tests {
             result, "https://",
             "empty input produces invalid URL — callers must guard"
         );
-    }
-
-    #[test]
-    fn build_mod_zip_rejects_path_traversal() {
-        let spt_dir = tempfile::tempdir().unwrap();
-        let secret = spt_dir.path().join("../secret.txt");
-        std::fs::write(&secret, b"sensitive data").unwrap();
-
-        let files = vec![crate::db::mods::InstalledFile {
-            id: 0,
-            mod_id: Some(1),
-            addon_id: None,
-            file_path: "../secret.txt".to_string(),
-            file_hash: None,
-            file_size: None,
-            source: "archive".to_string(),
-            legacy_pending: false,
-        }];
-
-        let dirs = crate::dirs::QumaDirs::from_legacy(spt_dir.path().to_path_buf());
-        let zip_bytes = build_mod_zip(&dirs, &files).unwrap();
-        let reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
-        assert_eq!(reader.len(), 0, "traversal path should be skipped");
-
-        std::fs::remove_file(&secret).ok();
-    }
-
-    #[test]
-    fn build_mod_zip_rejects_absolute_path() {
-        let spt_dir = tempfile::tempdir().unwrap();
-
-        let files = vec![crate::db::mods::InstalledFile {
-            id: 0,
-            mod_id: Some(1),
-            addon_id: None,
-            file_path: "/etc/passwd".to_string(),
-            file_hash: None,
-            file_size: None,
-            source: "archive".to_string(),
-            legacy_pending: false,
-        }];
-
-        let dirs = crate::dirs::QumaDirs::from_legacy(spt_dir.path().to_path_buf());
-        let zip_bytes = build_mod_zip(&dirs, &files).unwrap();
-        let reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
-        assert_eq!(reader.len(), 0, "absolute path should be skipped");
     }
 }

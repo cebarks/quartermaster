@@ -52,8 +52,8 @@ fn seed_client_mod(app: &TestApp) -> i64 {
 }
 
 #[actix_web::test]
-async fn managed_dependency_publisher_delivery_setup_and_cache() {
-    let app = TestAppBuilder::new().with_nested_layout().build().await;
+async fn bootstrap_excludes_managed_dependencies_and_private_files() {
+    let mut app = TestAppBuilder::new().with_nested_layout().build().await;
     let id = seed_client_mod(&app);
     let managed = "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll";
     let bridge = "EscapeFromTarkov_Data/Managed/Unity.InternalAPIEngineBridge.003.dll";
@@ -81,21 +81,22 @@ async fn managed_dependency_publisher_delivery_setup_and_cache() {
         "EscapeFromTarkov_Data/Managed/UntrackedGame.dll",
         b"game",
     );
-    // Independent setup ZIP includes package dependencies and excludes server files by default.
-    let tracked = app.db.lock().get_all_enabled_mod_files().unwrap();
-    let filtered =
-        spt_quartermaster::web::mod_zip_cache::filter_setup_zip_files(tracked, &Default::default());
-    let setup = app.dirs().spt_server.join("fixture-setup.zip");
-    spt_quartermaster::web::mod_zip_cache::build_mod_zip_to_file(
-        &app.dirs(),
-        &filtered,
-        &setup,
-        true,
-    )
-    .unwrap();
-    let mut zip = ZipArchive::new(std::fs::File::open(setup).unwrap()).unwrap();
-    assert!(zip.by_name(managed).is_ok());
-    assert!(zip.by_name(bridge).is_ok());
+    let convoy = app
+        .db
+        .lock()
+        .insert_mod(Some(2806), None, "Convoy", None, "1", "forge", None, None)
+        .unwrap();
+    for path in spt_quartermaster::web::convoy_bootstrap::CONVOY_BOOTSTRAP_FILES {
+        write_file(&app.dirs().mod_overlay(), path, CONTENT);
+        app.db.lock().insert_file(convoy, path, None, None).unwrap();
+    }
+    let response = app.get("/quma/setup/convoy.zip").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut zip = ZipArchive::new(Cursor::new(test::read_body(response).await)).unwrap();
+    assert_eq!(zip.len(), 2);
+    assert!(zip.by_name(RECEIPT).is_err());
+    assert!(zip.by_name(managed).is_err());
+    assert!(zip.by_name(bridge).is_err());
     assert!(zip
         .by_name("SPT_Runtime/user/profiles/private.json")
         .is_err());
@@ -223,20 +224,8 @@ async fn v2_cutover_and_setup_independence() {
                 }
             }
 
-            // Bootstrap stays independent of the publisher and full-pack cache.
-            let cache = app.app_state.mod_zip_cache.clone();
-            for warm in [false, true] {
-                if warm {
-                    cache.invalidate();
-                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        while cache.get().is_none() {
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                        }
-                    })
-                    .await
-                    .unwrap();
-                }
-                assert_eq!(cache.get().is_some(), warm);
+            // Repeated on-demand bootstrap stays independent of publisher state.
+            for attempt in 0..2 {
                 let before = publisher.status();
                 let response = app.get("/quma/setup/convoy.zip").await;
                 assert_eq!(response.status(), StatusCode::OK);
@@ -251,7 +240,7 @@ async fn v2_cutover_and_setup_independence() {
                 }
                 assert_eq!(publisher.status(), before);
                 println!(
-                    "governed={governed} publisher={before:?} setup warm={warm} exact {:?}",
+                    "governed={governed} publisher={before:?} setup attempt={attempt} exact {:?}",
                     bootstrap_files.map(|path| (path, CONTENT.len()))
                 );
             }

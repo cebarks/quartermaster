@@ -100,9 +100,9 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
 }
 
 #[actix_web::test]
-async fn invite_archive_contains_only_convoy_cold_and_cached() {
+async fn invite_archive_contains_only_convoy_on_repeated_requests() {
     use std::io::Read;
-    for cached in [false, true] {
+    for _ in 0..2 {
         let mut app = TestAppBuilder::new()
             .with_nested_layout()
             .with_invite("quma-fullpack", None)
@@ -138,16 +138,6 @@ async fn invite_archive_contains_only_convoy_cold_and_cached() {
             let db = app.db.lock();
             let id = db.get_mod_by_forge_id(forge).unwrap().unwrap().id;
             db.insert_file(id, relative, None, None).unwrap();
-        }
-        if cached {
-            app.app_state.mod_zip_cache.invalidate();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while app.app_state.mod_zip_cache.get().is_none() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
         }
         let response = app.get("/quma/join/convoy.zip?code=quma-fullpack").await;
         assert_eq!(response.status(), StatusCode::OK);

@@ -356,7 +356,6 @@ pub async fn apply_queue(
 
         // Regenerate convoy catalog after all operations
         state_clone.regenerate_convoy();
-        state_clone.mod_zip_cache.invalidate();
         state_clone.integrity_cache.invalidate();
 
         if failures.is_empty() {

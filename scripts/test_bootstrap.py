@@ -114,7 +114,7 @@ class BootstrapTests(unittest.TestCase):
             tools.mkdir(exist_ok=True)
             (tools / 'wine').write_text('#!/bin/sh\nexit 0\n')
             (tools / 'wine').chmod(0o755)
-            (tools / 'curl').write_text('#!/usr/bin/python3\nimport pathlib,os,shutil,sys\na=sys.argv[1:]; p=pathlib.Path(a[a.index("-o")+1]); shutil.copyfile(os.environ["FIXTURE_ARCHIVE"],p) if "mods.zip" in a[-1] else p.write_bytes(b"FAKE INSTALLER")\n')
+            (tools / 'curl').write_text('#!/usr/bin/python3\nimport pathlib,os,shutil,sys\na=sys.argv[1:]; p=pathlib.Path(a[a.index("-o")+1]); shutil.copyfile(os.environ["FIXTURE_ARCHIVE"],p) if a[-1].endswith(".zip") else p.write_bytes(b"FAKE INSTALLER")\n')
             (tools / 'curl').chmod(0o755)
             environment['PATH'] = str(tools) + os.pathsep + environment['PATH']
             environment['FIXTURE_ARCHIVE'] = str(self.archive)

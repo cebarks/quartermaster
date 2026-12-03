@@ -19,7 +19,6 @@ use crate::spt::detect::SptInfo;
 use crate::spt::game_data::GameData;
 use crate::svm::SvmManager;
 use crate::web::integrity_cache::IntegrityCache;
-use crate::web::mod_zip_cache::ModZipCache;
 use crate::web::proxy_metrics::ProxyMetrics;
 use crate::web::sse::ServerEvent;
 use crate::web::tasks::TaskTracker;
@@ -48,7 +47,6 @@ pub struct AppState {
     pub game_data: Arc<GameData>,
     pub proxy_metrics: ProxyMetrics,
     pub proxy_client: reqwest::Client,
-    pub mod_zip_cache: ModZipCache,
     pub log_level_counts: LogLevelCounts,
     #[allow(dead_code)] // ponytail: used in later tasks
     pub fika_client: Option<Arc<crate::fika::client::FikaClient>>,
@@ -96,7 +94,6 @@ impl AppState {
             self.convoy_publisher
                 .refresh(crate::convoy::publisher::PublishMode::Managed);
         }
-        self.mod_zip_cache.invalidate();
         Ok(())
     }
 
@@ -137,7 +134,6 @@ impl AppState {
     pub fn regenerate_convoy(&self) {
         self.convoy_publisher
             .refresh(crate::convoy::publisher::PublishMode::Managed);
-        self.mod_zip_cache.invalidate();
     }
 
     pub fn clear_fika_items(&self) {

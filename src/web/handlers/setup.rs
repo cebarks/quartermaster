@@ -21,7 +21,6 @@ struct SetupTemplate {
     server_name: String,
     spt_version: String,
     spt_server_url: String,
-    fika_installed: bool,
     external_url_configured: bool,
 }
 
@@ -57,7 +56,6 @@ pub async fn setup_page(
         server_name,
         spt_version: state.spt_info.spt_version.clone(),
         spt_server_url,
-        fika_installed: state.fika_installed,
         external_url_configured,
     };
 

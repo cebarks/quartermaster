@@ -61,8 +61,37 @@ async fn bootstrap_archive_contains_only_convoy_dlls() {
     write(&app.dirs().mod_overlay(), FILES[1], b"overlay");
     write(&app.dirs().runtime_upper(), FILES[0], b"upper");
     assert_archive(app.get("/quma/setup/convoy.zip").await).await;
-    for path in ["/quma/setup/mods.zip", "/quma/join/mods.zip"] {
-        assert_ne!(app.get(path).await.status(), StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn retired_full_pack_routes_never_return_zip_payloads() {
+    for governed in [false, true] {
+        let mut app = TestAppBuilder::new()
+            .with_nested_layout()
+            .with_invite("quma-retired", None)
+            .build()
+            .await;
+        if governed {
+            app.enable_fixture_governor();
+        }
+        seed(&app);
+        for path in [
+            "/quma/setup/mods.zip",
+            "/quma/join/mods.zip?code=quma-retired",
+        ] {
+            let response = app.get(path).await;
+            assert_ne!(response.status(), StatusCode::OK, "{path}");
+            assert_ne!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/zip"),
+                "{path}"
+            );
+            let body = test::read_body(response).await;
+            assert!(!body.starts_with(b"PK"), "{path} returned ZIP bytes");
+        }
     }
 }
 

@@ -10,6 +10,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Changed
 
+- Remove automatic full-mod-pack ZIP warmup/rebuilds and the retired `[setup_zip]` filtering settings (old TOML sections are accepted and ignored). Setup no longer offers a manual full-pack download; standalone bootstrap requires matching SPT/BepInEx and installs only the server's Convoy DLLs before in-game synchronization.
 - Make Linux and Windows bootstrap scripts Convoy-only installers, including offline ZIPs. Preserve launcher settings and transactional backups; launch SPT afterward, approve Convoy's in-game sync and restart if requested. Script generation refuses unavailable Convoy builds.
 - Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
 
