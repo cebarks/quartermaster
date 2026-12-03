@@ -102,43 +102,43 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
 #[actix_web::test]
 async fn invite_archive_contains_only_convoy_on_repeated_requests() {
     use std::io::Read;
+    let mut app = TestAppBuilder::new()
+        .with_nested_layout()
+        .with_invite("quma-fullpack", None)
+        .with_mod(2806, "Convoy", "0.6.1")
+        .with_mod(999001, "Fika client fixture", "2.4.6")
+        .build()
+        .await;
+    for (forge, relative, data) in [
+        (
+            2806,
+            "BepInEx/plugins/Convoy/Convoy.dll",
+            b"convoy fixture".as_slice(),
+        ),
+        (
+            2806,
+            "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
+            b"hashing fixture".as_slice(),
+        ),
+        (
+            999001,
+            "BepInEx/plugins/Fika/Fika.Core.dll",
+            b"fika fixture".as_slice(),
+        ),
+        (
+            999001,
+            "SPT_Runtime/user/profiles/never-export.json",
+            b"private fixture".as_slice(),
+        ),
+    ] {
+        let destination = app.dirs().mod_overlay().join(relative);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::write(destination, data).unwrap();
+        let db = app.db.lock();
+        let id = db.get_mod_by_forge_id(forge).unwrap().unwrap().id;
+        db.insert_file(id, relative, None, None).unwrap();
+    }
     for _ in 0..2 {
-        let mut app = TestAppBuilder::new()
-            .with_nested_layout()
-            .with_invite("quma-fullpack", None)
-            .with_mod(2806, "Convoy", "0.6.1")
-            .with_mod(999001, "Fika client fixture", "2.4.6")
-            .build()
-            .await;
-        for (forge, relative, data) in [
-            (
-                2806,
-                "BepInEx/plugins/Convoy/Convoy.dll",
-                b"convoy fixture".as_slice(),
-            ),
-            (
-                2806,
-                "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
-                b"hashing fixture".as_slice(),
-            ),
-            (
-                999001,
-                "BepInEx/plugins/Fika/Fika.Core.dll",
-                b"fika fixture".as_slice(),
-            ),
-            (
-                999001,
-                "SPT_Runtime/user/profiles/never-export.json",
-                b"private fixture".as_slice(),
-            ),
-        ] {
-            let destination = app.dirs().mod_overlay().join(relative);
-            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::write(destination, data).unwrap();
-            let db = app.db.lock();
-            let id = db.get_mod_by_forge_id(forge).unwrap().unwrap().id;
-            db.insert_file(id, relative, None, None).unwrap();
-        }
         let response = app.get("/quma/join/convoy.zip?code=quma-fullpack").await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = actix_web::test::read_body(response).await;
