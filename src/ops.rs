@@ -46,16 +46,10 @@ pub fn staging_tempdir(dirs: &QumaDirs) -> Result<tempfile::TempDir> {
     tempfile::tempdir_in(&staging_root).context("failed to create staging tempdir")
 }
 
-/// Remove leftover staging tempdirs from a previous crash.
-/// Safe to call on startup — nothing should be actively staging yet.
-pub fn cleanup_staging(dirs: &QumaDirs) {
-    let staging_root = dirs.staging_dir();
-    if let Ok(entries) = std::fs::read_dir(&staging_root) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
+/// Defer cleanup of unowned staging directories. Another process may still be
+/// downloading before acquiring transition ownership, or need crash evidence.
+/// Normal staging tempdirs clean themselves up when their owning job finishes.
+pub fn cleanup_staging(_dirs: &QumaDirs) {}
 
 /// A "client file" is anything that belongs in the game client install —
 /// everything EXCEPT server-side mods (`SPT/user/mods/`) and BepInEx config
@@ -759,7 +753,12 @@ pub async fn apply_addon_update(
 ///
 /// This should be called once during server startup, before the HTTP server begins
 /// accepting requests.
-pub fn recover_pending_updates(db: &Database, dirs: &QumaDirs) -> Result<()> {
+pub fn recover_pending_updates(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
     let pending = db.list_pending_updates()?;
     if pending.is_empty() {
         return Ok(());
@@ -771,21 +770,16 @@ pub fn recover_pending_updates(db: &Database, dirs: &QumaDirs) -> Result<()> {
     );
 
     for record in &pending {
-        if let Err(e) = recover_single_update(db, dirs, record) {
-            tracing::error!(
-                pending_id = record.id,
-                mod_db_id = record.mod_db_id,
-                error = %e,
-                "failed to recover pending update — manual intervention may be needed"
-            );
-        }
+        recover_single_update(db, dirs, record).with_context(|| {
+            format!("failed to recover pending update {}; preserve recovery evidence and resolve the error before retrying startup", record.id)
+        })?;
     }
 
     Ok(())
 }
 
 /// Count how many files from `new_files` exist on disk under `spt_dir` with
-/// correct SHA256 hashes. Used by recovery to determine update completion state.
+/// correct XXH3-128 hashes. Used by recovery to determine update completion state.
 fn count_verified_files(root: &Path, new_files: &[ExtractedFile]) -> usize {
     let mut verified = 0usize;
     for file in new_files {
@@ -1150,10 +1144,6 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
 pub fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
     let all_mods = db.list_mods()?;
     let disabled_mods: Vec<_> = all_mods.into_iter().filter(|m| m.disabled).collect();
-    if disabled_mods.is_empty() {
-        return Ok(());
-    }
-
     let stash = dirs.disabled_dir();
 
     for m in &disabled_mods {
@@ -2835,7 +2825,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should now reflect v2
         let m = db.get_mod(db_id).unwrap().unwrap();
@@ -2896,7 +2887,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should still say v1
         let m = db.get_mod(db_id).unwrap().unwrap();
@@ -2917,7 +2909,8 @@ mod tests {
             .unwrap();
 
         // Run recovery — should not error
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // Marker should be cleared
         assert!(db.list_pending_updates().unwrap().is_empty());
@@ -2980,7 +2973,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // The partially-copied new_a.ts (not in old set) should be deleted
         assert!(!spt_dir.path().join(new_file_a_path).exists());
@@ -3000,7 +2994,8 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
 
         // Should succeed with nothing to do
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
         assert!(db.list_pending_updates().unwrap().is_empty());
     }
 

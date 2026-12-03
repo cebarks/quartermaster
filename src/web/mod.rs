@@ -945,24 +945,465 @@ pub fn configure_app(
     cfg.default_service(web::to(proxy::proxy_handler));
 }
 
-fn prepare_mod_files_for_startup(
-    db: &crate::db::Database,
+fn startup_file_work_needed(db: &crate::db::Database) -> Result<bool> {
+    if !db.list_pending_updates()?.is_empty() {
+        return Ok(true);
+    }
+    for m in db.list_mods()?.into_iter().filter(|m| m.disabled) {
+        if db
+            .get_files_for_mod(m.id)?
+            .iter()
+            .any(|f| f.file_path.contains(".disabled"))
+        {
+            return Ok(true);
+        }
+    }
+    for a in db.list_addons()?.into_iter().filter(|a| a.disabled) {
+        if db
+            .get_files_for_addon(a.id)?
+            .iter()
+            .any(|f| f.file_path.contains(".disabled"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Prepare necessary repairs before accepting requests. No-work startup must not
+/// stop/unmount a live server. Returned ownership can be lent to serve auto-start.
+pub(crate) async fn prepare_mod_files_for_startup(
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &crate::dirs::QumaDirs,
+    config: &crate::config::Config,
+    manager: Option<&crate::container::ContainerManager>,
+) -> Result<Option<crate::server_transition::PreparedUpdate>> {
+    prepare_mod_files_for_startup_with(db, dirs, |guard| {
+        crate::server_transition::prepare_update(guard, config, dirs, manager, None)
+    })
+    .await
+}
+
+async fn prepare_mod_files_for_startup_with<F, Fut>(
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &crate::dirs::QumaDirs,
+    prepare: F,
+) -> Result<Option<crate::server_transition::PreparedUpdate>>
+where
+    F: FnOnce(Arc<crate::server_transition::TransitionGuard>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::server_transition::PreparedUpdate>>,
+{
+    let probe = db.clone();
+    if !tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await?? {
+        return Ok(None);
+    }
+    let guard = crate::server_transition::acquire(dirs)
+        .await
+        .context("startup repair blocked; retry after the current server operation finishes")?;
+    let prepared = prepare(guard).await.context(
+        "startup repair blocked; safely stop the server, resolve inspection/unmount errors (explicitly unmount unmanaged runtimes), then retry startup; pending markers and staging are preserved",
+    )?;
+    repair_mod_files_under_transition(db, dirs, prepared.clone()).await?;
+    Ok(Some(prepared))
+}
+
+/// Also used after auto-start acquires fresh ownership: pending work may have
+/// appeared since the initial no-work probe. The capability stays in the worker.
+pub(crate) async fn repair_mod_files_under_transition(
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &crate::dirs::QumaDirs,
+    prepared: crate::server_transition::PreparedUpdate,
 ) -> Result<()> {
-    if let Err(e) = crate::ops::migrate_disabled_to_stash(db, dirs) {
-        tracing::error!(err = %e, "failed to migrate disabled mods to stash");
-    }
-    crate::ops::cleanup_staging(dirs);
-    if let Err(e) = crate::ops::recover_pending_updates(db, dirs) {
-        tracing::error!(err = %e, "failed to recover pending updates on startup");
-    }
-    Ok(())
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || {
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|s| s.write());
+        let db = db.lock();
+        crate::ops::migrate_disabled_to_stash(&db, &dirs)
+            .context("startup disabled-file migration failed")?;
+        crate::ops::recover_pending_updates(&prepared, &db, &dirs)
+            .context("startup pending-update recovery failed")?;
+        // No staging sweep: transition ownership does not cover other downloads.
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]
 mod startup_tests {
-    #[test]
-    fn legacy_disabled_hash_remains_unverified_during_web_startup() {
+    // Removing transition exclusion would finalize recovery and erase evidence here.
+    #[tokio::test]
+    async fn blocked_recovery_preserves_marker_and_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(temp.path().to_path_buf());
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let id = db
+            .insert_mod(
+                Some(7002),
+                Some(1),
+                "Pending",
+                None,
+                "1",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let path = "SPT_Runtime/user/mods/Pending/new.json";
+        let target = dirs.mod_overlay().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"new").unwrap();
+        let files = vec![crate::spt::mods::ExtractedFile {
+            path: path.into(),
+            hash: crate::spt::mods::compute_hash_public(b"new"),
+            size: 3,
+        }];
+        db.insert_pending_update(id, 2, "2", &serde_json::to_string(&files).unwrap(), "[]")
+            .unwrap();
+        let staging = crate::ops::staging_tempdir(&dirs).unwrap();
+        let evidence = staging.path().join("download.zip");
+        std::fs::write(&evidence, b"staged").unwrap();
+        let _busy = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+
+        let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
+        let result = super::prepare_mod_files_for_startup(
+            db.clone(),
+            &dirs,
+            &crate::config::Config::default(),
+            None,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "startup must expose busy recovery, not serve requests"
+        );
+        assert_eq!(db.lock().list_pending_updates().unwrap().len(), 1);
+        assert_eq!(db.lock().get_mod(id).unwrap().unwrap().version, "1");
+        assert_eq!(std::fs::read(target).unwrap(), b"new");
+        assert_eq!(std::fs::read(evidence).unwrap(), b"staged");
+    }
+
+    struct PendingFixture {
+        _root: tempfile::TempDir,
+        dirs: crate::dirs::QumaDirs,
+        db: std::sync::Arc<parking_lot::Mutex<crate::db::Database>>,
+        mod_id: i64,
+        addon_id: i64,
+        staging: tempfile::TempDir,
+    }
+
+    impl PendingFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+            let db = crate::db::Database::open_in_memory().unwrap();
+            let mod_id = db
+                .insert_mod(
+                    Some(7002),
+                    Some(1),
+                    "Pending",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let addon_id = db
+                .insert_addon(8002, mod_id, 1, "Addon", None, "1", None)
+                .unwrap();
+            for (path, addon) in [
+                ("SPT_Runtime/user/mods/Pending/new.json", false),
+                ("BepInEx/plugins/addon.dll", true),
+            ] {
+                let target = dirs.mod_overlay().join(path);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, b"new").unwrap();
+                let files = serde_json::to_string(&vec![crate::spt::mods::ExtractedFile {
+                    path: path.into(),
+                    hash: crate::spt::mods::compute_hash_public(b"new"),
+                    size: 3,
+                }])
+                .unwrap();
+                if addon {
+                    db.insert_pending_addon_update(addon_id, 2, "2", &files, "[]", 8002)
+                        .unwrap();
+                } else {
+                    db.insert_pending_update(mod_id, 2, "2", &files, "[]")
+                        .unwrap();
+                }
+            }
+            let staging = crate::ops::staging_tempdir(&dirs).unwrap();
+            std::fs::write(staging.path().join("archive.zip"), b"evidence").unwrap();
+            Self {
+                _root: root,
+                dirs,
+                db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
+                mod_id,
+                addon_id,
+                staging,
+            }
+        }
+
+        fn assert_preserved(&self) {
+            let db = self.db.lock();
+            assert_eq!(db.list_pending_updates().unwrap().len(), 2);
+            assert_eq!(db.get_mod(self.mod_id).unwrap().unwrap().version, "1");
+            assert_eq!(db.get_addon(self.addon_id).unwrap().unwrap().version, "1");
+            assert_eq!(
+                std::fs::read(
+                    self.dirs
+                        .mod_overlay()
+                        .join("SPT_Runtime/user/mods/Pending/new.json")
+                )
+                .unwrap(),
+                b"new"
+            );
+            assert_eq!(
+                std::fs::read(self.dirs.mod_overlay().join("BepInEx/plugins/addon.dll")).unwrap(),
+                b"new"
+            );
+            assert_eq!(
+                std::fs::read(self.staging.path().join("archive.zip")).unwrap(),
+                b"evidence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_blocked_managed_recovery_preserves_mod_and_addon_evidence() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for state in [
+            serde_json::json!({"Status":"running","Running":true}),
+            serde_json::json!({}),
+        ] {
+            let fixture = PendingFixture::new();
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"State":state})),
+                )
+                .mount(&server)
+                .await;
+            let mgr = crate::container::tests::manager(&server.uri());
+            let config = crate::config::Config {
+                server_container: Some("server".into()),
+                ..Default::default()
+            };
+            let result = super::prepare_mod_files_for_startup(
+                fixture.db.clone(),
+                &fixture.dirs,
+                &config,
+                Some(&mgr),
+            )
+            .await;
+            let err = match result {
+                Err(e) => format!("{e:#}"),
+                Ok(_) => panic!("unsafe recovery admitted"),
+            };
+            assert!(err.contains("startup repair blocked"), "{err}");
+            fixture.assert_preserved();
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_unmanaged_mount_and_failed_unmount_preserve_recovery() {
+        for managed in [false, true] {
+            let fixture = PendingFixture::new();
+            let dirs = fixture.dirs.clone();
+            let result = super::prepare_mod_files_for_startup_with(
+                fixture.db.clone(),
+                &fixture.dirs,
+                move |guard| async move {
+                    crate::server_transition::test_prepare_stopped(
+                        guard,
+                        &dirs,
+                        managed,
+                        false,
+                        true,
+                        |_| anyhow::bail!("injected unmount failure"),
+                    )
+                    .await
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            fixture.assert_preserved();
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_mounted_startup_recovers_before_serving() {
+        let fixture = PendingFixture::new();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dirs = fixture.dirs.clone();
+        let db = fixture.db.clone();
+        let startup = tokio::spawn(async move {
+            let preparation_dirs = dirs.clone();
+            super::prepare_mod_files_for_startup_with(db, &dirs, move |guard| async move {
+                crate::server_transition::test_prepare_stopped(
+                    guard,
+                    &preparation_dirs,
+                    true,
+                    false,
+                    true,
+                    move |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    },
+                )
+                .await
+            })
+            .await
+        });
+        entered_rx.await.unwrap();
+        assert!(
+            !startup.is_finished(),
+            "startup must not finish admission before unmount"
+        );
+        fixture.assert_preserved();
+        // Preparation must not carry the DB guard across the blocked unmount.
+        assert!(fixture.db.try_lock().is_some());
+        release_tx.send(()).unwrap();
+        let ownership = startup.await.unwrap().unwrap();
+        assert!(ownership.is_some());
+        let db = fixture.db.lock();
+        assert!(db.list_pending_updates().unwrap().is_empty());
+        assert_eq!(db.get_mod(fixture.mod_id).unwrap().unwrap().version, "2");
+        assert_eq!(
+            db.get_addon(fixture.addon_id).unwrap().unwrap().version,
+            "2"
+        );
+        assert_eq!(
+            db.get_files_for_mod(fixture.mod_id).unwrap()[0].file_size,
+            Some(3)
+        );
+        assert!(crate::server_transition::TransitionGuard::try_acquire(&fixture.dirs).is_err());
+        assert!(fixture.staging.path().join("archive.zip").exists());
+    }
+
+    #[tokio::test]
+    async fn startup_without_work_does_not_prepare_or_sweep_live_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+        let db = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::db::Database::open_in_memory().unwrap(),
+        ));
+        let staging = crate::ops::staging_tempdir(&dirs).unwrap();
+        std::fs::write(staging.path().join("active.zip"), b"downloading").unwrap();
+        let _busy = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        let prepared = super::prepare_mod_files_for_startup_with(db, &dirs, |_| async {
+            panic!("no-work startup must not inspect/unmount a live runtime")
+        })
+        .await
+        .unwrap();
+        assert!(prepared.is_none());
+        crate::ops::cleanup_staging(&dirs); // CLI startup must also leave concurrent downloads alone.
+        assert_eq!(
+            std::fs::read(staging.path().join("active.zip")).unwrap(),
+            b"downloading"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_failure_is_visible_and_preserves_staging() {
+        let fixture = PendingFixture::new();
+        fixture
+            .db
+            .lock()
+            .conn()
+            .execute("UPDATE pending_updates SET new_file_paths = 'invalid'", [])
+            .unwrap();
+        let config = crate::config::Config {
+            server_host: Some("127.0.0.1".into()),
+            server_port: Some(1),
+            ..Default::default()
+        };
+        assert!(super::prepare_mod_files_for_startup(
+            fixture.db.clone(),
+            &fixture.dirs,
+            &config,
+            None
+        )
+        .await
+        .is_err());
+        fixture.assert_preserved();
+    }
+
+    #[tokio::test]
+    async fn startup_disabled_migration_requires_preparation_even_without_pending_updates() {
+        for addon_only in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+            let db = crate::db::Database::open_in_memory().unwrap();
+            let id = db
+                .insert_mod(
+                    Some(7003),
+                    Some(1),
+                    "Legacy",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let old = "SPT/user/mods/Legacy.disabled/config.json";
+            let canonical = "SPT/user/mods/Legacy/config.json";
+            let baseline = "a".repeat(32);
+            let addon_id = if addon_only {
+                let addon = db
+                    .insert_addon(8003, id, 1, "LegacyAddon", None, "1", None)
+                    .unwrap();
+                db.set_addon_disabled(addon, true).unwrap();
+                db.insert_addon_file(addon, old, Some(&baseline), Some(3))
+                    .unwrap();
+                Some(addon)
+            } else {
+                db.set_mod_disabled(id, true).unwrap();
+                db.insert_file(id, old, Some(&baseline), Some(3)).unwrap();
+                None
+            };
+            let target = dirs.spt_server.join(old);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"old").unwrap();
+            let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
+            let busy = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+            let config = crate::config::Config {
+                server_host: Some("127.0.0.1".into()),
+                server_port: Some(1),
+                ..Default::default()
+            };
+            assert!(
+                super::prepare_mod_files_for_startup(db.clone(), &dirs, &config, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            assert!(!dirs.disabled_dir().join(canonical).exists());
+            drop(busy);
+            let prepared = super::prepare_mod_files_for_startup(db.clone(), &dirs, &config, None)
+                .await
+                .unwrap();
+            assert!(prepared.is_some());
+            assert!(!target.exists());
+            assert_eq!(
+                std::fs::read(dirs.disabled_dir().join(canonical)).unwrap(),
+                b"old"
+            );
+            let files = match addon_id {
+                Some(addon) => db.lock().get_files_for_addon(addon).unwrap(),
+                None => db.lock().get_files_for_mod(id).unwrap(),
+            };
+            assert_eq!(files[0].file_path, canonical);
+            assert_eq!(files[0].file_hash.as_deref(), Some(baseline.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_disabled_hash_remains_unverified_during_web_startup() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = crate::dirs::QumaDirs::from_root(temp.path().to_path_buf());
         let old_db = crate::db::schema::tests::database_at_version(21);
@@ -993,8 +1434,17 @@ mod startup_tests {
 
         let db = crate::db::Database::open(&dirs.db_path()).unwrap();
         assert_eq!(db.pending_file_rehashes().unwrap().len(), 1);
-        super::prepare_mod_files_for_startup(&db, &dirs).unwrap();
+        let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
+        super::prepare_mod_files_for_startup(
+            db.clone(),
+            &dirs,
+            &crate::config::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
 
+        let db = db.lock();
         let files = db.get_files_for_mod(mod_id).unwrap();
         let canonical = "SPT_Runtime/user/mods/Test/config.json";
         assert_eq!(files[0].file_path, canonical);
@@ -1040,7 +1490,7 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     // db is already Arc<Mutex<Database>> from serve.rs
     let db_arc = db;
 
-    prepare_mod_files_for_startup(&db_arc.lock(), &dirs)?;
+    prepare_mod_files_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
 
     // Remove orphaned queued archives (no matching pending operation)
     crate::queue::sweep_orphaned_archives(&dirs, &db_arc.lock());

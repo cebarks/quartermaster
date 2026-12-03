@@ -6,6 +6,79 @@ use std::sync::{
     Arc,
 };
 
+#[tokio::test]
+async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
+    use spt_quartermaster::server_transition;
+    for layout in ["SPT", "SPT_Runtime"] {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.spt_server.join(layout)).unwrap();
+        std::fs::write(dirs.spt_server.join(layout).join("SPT.Server.exe"), b"").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let parent = db
+            .insert_mod(Some(100), Some(1), "Parent", None, "1", "forge", None, None)
+            .unwrap();
+        let addon = db
+            .insert_addon(200, parent, 1, "Addon", None, "1", None)
+            .unwrap();
+        db.set_addon_disabled(addon, true).unwrap();
+        let path = format!("{layout}/user/mods/Addon/new.json");
+        let target = dirs.disabled_dir().join(&path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"new").unwrap();
+        let hash = spt_quartermaster::spt::mods::compute_hash_public(b"new");
+        let files = serde_json::to_string(&vec![spt_quartermaster::spt::mods::ExtractedFile {
+            path: path.clone(),
+            hash: hash.clone(),
+            size: 3,
+        }])
+        .unwrap();
+        db.insert_pending_addon_update(addon, 2, "2", &files, "[]", 200)
+            .unwrap();
+        let config = Config {
+            server_host: Some("127.0.0.1".into()),
+            server_port: Some(1),
+            ..Config::default()
+        };
+        let guard = server_transition::acquire(&dirs).await.unwrap();
+        let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
+            .await
+            .unwrap();
+        ops::recover_pending_updates(&prepared, &db, &dirs).unwrap();
+        assert!(db.list_pending_updates().unwrap().is_empty());
+        let record = db.get_addon(addon).unwrap().unwrap();
+        assert_eq!(record.version, "2");
+        assert!(record.disabled);
+        let files = db.get_files_for_addon(addon).unwrap();
+        assert_eq!(files[0].file_path, path);
+        assert_eq!(files[0].file_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(std::fs::read(target).unwrap(), b"new");
+        assert!(!dirs.mod_overlay().join(path).exists());
+    }
+}
+
+#[tokio::test]
+async fn runtime_recovery_rejects_foreign_preparation_before_marker_repair() {
+    use spt_quartermaster::server_transition;
+    let owner = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let owner_dirs = QumaDirs::from_root(owner.path().into());
+    let other_dirs = QumaDirs::from_root(other.path().into());
+    let db = Database::open_in_memory().unwrap();
+    db.insert_pending_update(999, 2, "2", "[]", "[]").unwrap();
+    let config = Config {
+        server_host: Some("127.0.0.1".into()),
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let guard = server_transition::acquire(&owner_dirs).await.unwrap();
+    let prepared = server_transition::prepare_update(guard, &config, &owner_dirs, None, None)
+        .await
+        .unwrap();
+    assert!(ops::recover_pending_updates(&prepared, &db, &other_dirs).is_err());
+    assert_eq!(db.list_pending_updates().unwrap().len(), 1);
+}
+
 #[test]
 #[ignore = "requires disposable local FUSE mount permissions, fuse-overlayfs and fusermount3"]
 fn runtime_update_real_fuse() {
@@ -274,6 +347,61 @@ fn real_fuse_child() {
     );
     overlay.unmount().expect("disposable FUSE teardown failed");
     assert!(!overlay.is_mounted().unwrap());
+
+    // Crash-recovery regression: warm a partial new file in a real mount, then
+    // require stopped-state unmount before recovery removes the partial copy.
+    let partial = "SPT/user/mods/TestMod/partial.json";
+    std::fs::write(dirs.mod_overlay().join(partial), b"partial").unwrap();
+    let files = vec![
+        spt_quartermaster::spt::mods::ExtractedFile {
+            path: partial.into(),
+            hash: spt_quartermaster::spt::mods::compute_hash_public(b"partial"),
+            size: 7,
+        },
+        spt_quartermaster::spt::mods::ExtractedFile {
+            path: "SPT/user/mods/TestMod/missing.json".into(),
+            hash: spt_quartermaster::spt::mods::compute_hash_public(b"missing"),
+            size: 7,
+        },
+    ];
+    db.insert_pending_update(
+        id,
+        202,
+        "3",
+        &serde_json::to_string(&files).unwrap(),
+        &serde_json::to_string(&vec![path]).unwrap(),
+    )
+    .unwrap();
+    overlay.mount().unwrap();
+    assert_eq!(
+        std::fs::read(dirs.spt_runtime().join(partial)).unwrap(),
+        b"partial"
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let guard = server_transition::acquire(&dirs).await.unwrap();
+        let prepared = server_transition::prepare_update(guard, &config, &dirs, Some(&mgr), None)
+            .await
+            .unwrap();
+        assert!(!overlay.is_mounted().unwrap());
+        ops::recover_pending_updates(&prepared, &db, &dirs).unwrap();
+        assert!(!dirs.mod_overlay().join(partial).exists());
+        assert!(db.list_pending_updates().unwrap().is_empty());
+        assert_eq!(db.get_mod(id).unwrap().unwrap().version, "2");
+        server_transition::start_prepared(
+            prepared,
+            &dirs,
+            &mgr,
+            config.server_container.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    });
+    assert!(!dirs.spt_runtime().join(partial).exists());
+    assert_eq!(
+        std::fs::read(dirs.spt_runtime().join(path)).unwrap(),
+        b"new"
+    );
+    overlay.unmount().expect("recovery FUSE teardown failed");
 }
 
 fn archive(bytes: &[u8]) -> tempfile::NamedTempFile {

@@ -216,6 +216,27 @@ async fn start_prepared_inner(
 }
 
 #[cfg(test)]
+pub(crate) async fn test_prepare_stopped(
+    guard: Arc<TransitionGuard>,
+    dirs: &QumaDirs,
+    managed: bool,
+    running: bool,
+    mounted: bool,
+    unmount: impl FnOnce(&QumaDirs) -> Result<()> + Send + 'static,
+) -> Result<PreparedUpdate> {
+    prepare_stopped(
+        guard,
+        dirs,
+        managed,
+        running,
+        None,
+        move |_| Ok(mounted),
+        unmount,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) fn test_prepared(dirs: &QumaDirs) -> PreparedUpdate {
     let guard = TransitionGuard::try_acquire(dirs).unwrap();
     tokio::runtime::Runtime::new()
