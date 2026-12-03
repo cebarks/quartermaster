@@ -428,8 +428,8 @@ pub async fn join_submit(
     }
 }
 
-/// Serve the full filtered client pack after validating the invite.
-pub async fn mod_archive(
+/// Serve only installed Convoy after validating the invite.
+pub async fn convoy_archive(
     query: web::Query<JoinQuery>,
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -454,9 +454,8 @@ pub async fn mod_archive(
         ));
     }
 
-    // The complete filtered instance pack contains Fika and dependencies too.
-    // Reuse setup's disk cache/Range behavior, while retaining invite validation.
-    let response = crate::web::handlers::setup::setup_mods_zip(state, req).await?;
+    // Share the restricted payload builder while retaining invite validation.
+    let response = crate::web::handlers::setup::setup_convoy_zip(state, req).await?;
     Ok(referrer_policy(response))
 }
 
@@ -505,7 +504,7 @@ pub async fn bootstrap_bash(
     let spt_server_url = build_spt_server_url(&external_url);
 
     let archive_url = format!(
-        "{}/quma/join/mods.zip?code={}",
+        "{}/quma/join/convoy.zip?code={}",
         external_url.trim_end_matches('/'),
         code
     );
@@ -568,7 +567,7 @@ pub async fn bootstrap_powershell(
     let spt_server_url = build_spt_server_url(&external_url);
 
     let archive_url = format!(
-        "{}/quma/join/mods.zip?code={}",
+        "{}/quma/join/convoy.zip?code={}",
         external_url.trim_end_matches('/'),
         code
     );
@@ -595,6 +594,7 @@ pub(crate) fn build_spt_server_url(external_url: &str) -> String {
     format!("https://{}", without_scheme)
 }
 
+#[cfg(test)] // Retained full-pack archive regressions until cache removal.
 pub(crate) fn build_mod_zip(
     dirs: &crate::dirs::QumaDirs,
     files: &[crate::db::mods::InstalledFile],

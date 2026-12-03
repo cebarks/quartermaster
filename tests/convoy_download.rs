@@ -132,6 +132,25 @@ async fn v2_cutover_and_setup_independence() {
                 max_store_bytes: if broken { 0 } else { 1024 },
                 ..Default::default()
             }));
+            // Seed before publishing: later DB mutations independently trigger reconciliation.
+            let bootstrap_files = spt_quartermaster::web::convoy_bootstrap::CONVOY_BOOTSTRAP_FILES;
+            let convoy = app
+                .db
+                .lock()
+                .insert_mod(Some(2806), None, "Convoy", None, "1", "forge", None, None)
+                .unwrap();
+            for path in bootstrap_files {
+                write_file(&app.dirs().mod_overlay(), path, CONTENT);
+                app.db
+                    .lock()
+                    .insert_file(
+                        convoy,
+                        path,
+                        Some(&checksum(CONTENT)),
+                        Some(CONTENT.len() as i64),
+                    )
+                    .unwrap();
+            }
             let publisher = app.app_state.convoy_publisher.clone();
             let mut status = publisher.subscribe();
             publisher.refresh(PublishMode::Managed);
@@ -154,7 +173,12 @@ async fn v2_cutover_and_setup_independence() {
                 assert_eq!(catalog.status(), StatusCode::OK);
                 let json: serde_json::Value = test::read_body_json(catalog).await;
                 assert_eq!(json["protocol"], 3);
-                let files = json["groups"][0]["mods"][0]["files"].as_array().unwrap();
+                let mods = json["groups"][0]["mods"].as_array().unwrap();
+                let fixture = mods
+                    .iter()
+                    .find(|m| m["files"][0]["path"] == RECEIPT)
+                    .unwrap();
+                let files = fixture["files"].as_array().unwrap();
                 assert_eq!(files.len(), 1);
                 assert_eq!(files[0]["path"], RECEIPT);
             } else {
@@ -199,6 +223,7 @@ async fn v2_cutover_and_setup_independence() {
                 }
             }
 
+            // Bootstrap stays independent of the publisher and full-pack cache.
             let cache = app.app_state.mod_zip_cache.clone();
             for warm in [false, true] {
                 if warm {
@@ -213,28 +238,21 @@ async fn v2_cutover_and_setup_independence() {
                 }
                 assert_eq!(cache.get().is_some(), warm);
                 let before = publisher.status();
-                let response = app.get("/quma/setup/mods.zip").await;
+                let response = app.get("/quma/setup/convoy.zip").await;
                 assert_eq!(response.status(), StatusCode::OK);
-                assert_eq!(
-                    response.headers().contains_key("ETag"),
-                    warm,
-                    "warm uses NamedFile; cold builds in the handler"
-                );
+                assert!(!response.headers().contains_key("ETag"));
                 let body = test::read_body(response).await;
-                if warm {
-                    assert_eq!(body.as_ref(), std::fs::read(cache.get().unwrap()).unwrap());
-                }
                 let mut zip = ZipArchive::new(Cursor::new(body)).unwrap();
-                assert_eq!(zip.len(), expected.len());
-                for (path, bytes) in expected {
+                assert_eq!(zip.len(), bootstrap_files.len());
+                for path in bootstrap_files {
                     let mut got = Vec::new();
                     zip.by_name(path).unwrap().read_to_end(&mut got).unwrap();
-                    assert_eq!(got, bytes);
+                    assert_eq!(got, CONTENT);
                 }
                 assert_eq!(publisher.status(), before);
                 println!(
                     "governed={governed} publisher={before:?} setup warm={warm} exact {:?}",
-                    expected.map(|(path, bytes)| (path, bytes.len()))
+                    bootstrap_files.map(|path| (path, CONTENT.len()))
                 );
             }
             let report = app.send_raw(test::TestRequest::post().uri("/quma/convoy/report")
@@ -294,11 +312,11 @@ async fn v2_cutover_and_setup_independence() {
                 // cannot produce the expected contrast even if the ZIP looks right.
                 for _ in 0..6 {
                     assert_eq!(
-                        app.get("/quma/setup/mods.zip").await.status(),
+                        app.get("/quma/setup/convoy.zip").await.status(),
                         StatusCode::OK
                     );
                 }
-                let actual = app.get("/quma/setup/mods.zip").await.status();
+                let actual = app.get("/quma/setup/convoy.zip").await.status();
                 assert_eq!(
                     actual,
                     if governed {

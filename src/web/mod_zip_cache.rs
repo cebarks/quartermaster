@@ -204,6 +204,7 @@ impl ModZipCache {
     }
 
     /// Returns the cached ZIP path if it exists on disk.
+    #[allow(dead_code)] // Retained for cache regressions until full-pack cache removal.
     pub fn get(&self) -> Option<PathBuf> {
         if self.inner.cache_path.exists() {
             Some(self.inner.cache_path.clone())

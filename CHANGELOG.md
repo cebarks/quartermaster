@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking
+
+- Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
+
 ### Changed
 
 - Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.

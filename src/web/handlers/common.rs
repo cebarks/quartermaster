@@ -1,6 +1,7 @@
 use crate::forge::client::ForgeClient;
 use crate::forge::models::FikaCompat;
 
+#[cfg(test)] // Retained full-pack cache response regression until cache removal.
 pub(crate) async fn open_named_file(
     path: std::path::PathBuf,
 ) -> std::io::Result<actix_files::NamedFile> {

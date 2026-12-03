@@ -1,6 +1,7 @@
 pub mod api_auth;
 pub mod auth;
 pub(crate) mod bootstrap;
+pub mod convoy_bootstrap;
 pub mod csrf;
 pub mod error;
 pub mod flash;
@@ -162,9 +163,9 @@ pub fn configure_app(
                     .route(web::post().to(handlers::join::join_submit)),
             )
             .service(
-                web::resource("/join/mods.zip")
+                web::resource("/join/convoy.zip")
                     .wrap(Governor::new(gov))
-                    .route(web::get().to(handlers::join::mod_archive)),
+                    .route(web::get().to(handlers::join::convoy_archive)),
             )
             .service(
                 web::resource("/join/bootstrap.sh")
@@ -177,9 +178,9 @@ pub fn configure_app(
                     .route(web::get().to(handlers::join::bootstrap_powershell)),
             )
             .service(
-                web::resource("/setup/mods.zip")
+                web::resource("/setup/convoy.zip")
                     .wrap(Governor::new(gov))
-                    .route(web::get().to(handlers::setup::setup_mods_zip)),
+                    .route(web::get().to(handlers::setup::setup_convoy_zip)),
             );
     } else {
         // Same routes without rate limiting (for tests)
@@ -195,7 +196,10 @@ pub fn configure_app(
             )
             .route("/join", web::get().to(handlers::join::join_page))
             .route("/join", web::post().to(handlers::join::join_submit))
-            .route("/join/mods.zip", web::get().to(handlers::join::mod_archive))
+            .route(
+                "/join/convoy.zip",
+                web::get().to(handlers::join::convoy_archive),
+            )
             .route(
                 "/join/bootstrap.sh",
                 web::get().to(handlers::join::bootstrap_bash),
@@ -205,8 +209,8 @@ pub fn configure_app(
                 web::get().to(handlers::join::bootstrap_powershell),
             )
             .route(
-                "/setup/mods.zip",
-                web::get().to(handlers::setup::setup_mods_zip),
+                "/setup/convoy.zip",
+                web::get().to(handlers::setup::setup_convoy_zip),
             );
     }
 
