@@ -22,6 +22,22 @@ fn metadata_str(metadata: Option<&str>, key: &str) -> Option<String> {
 /// All install/update ops are expected to have `archive_path` set (pre-staged by
 /// the queue/staging functions). No Forge API calls are made at apply time.
 pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    drain_all_under_transition(ctx, guard).await
+}
+
+pub async fn drain_all_under_transition(
+    ctx: &CliContext,
+    guard: std::sync::Arc<crate::server_transition::TransitionGuard>,
+) -> Result<usize> {
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
     let pending = ctx.db.list_pending_ops()?;
     let mut applied = 0;
 
@@ -39,8 +55,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                         Some(id) => id,
                         None => {
                             println!("    Skipped — no version ID for install operation");
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
 
@@ -51,15 +66,13 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                                 "    Error: queued addon install for {} has no archive_path",
                                 op.mod_name
                             );
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
                     let archive = std::path::Path::new(archive_path);
                     if !archive.exists() {
                         eprintln!("    Error: queued archive not found at {archive_path}");
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
 
                     // Skip if already installed
@@ -71,17 +84,18 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                     }
 
                     // Extract parent mod ID and version from metadata
-                    let parent_forge_mod_id =
-                        match metadata_i64(op.metadata.as_deref(), "parent_forge_mod_id") {
-                            Some(id) => id,
-                            None => {
-                                eprintln!(
-                                    "    Error: addon op missing parent_forge_mod_id in metadata"
-                                );
-                                ctx.db.delete_pending_op(op.id)?;
-                                continue;
-                            }
-                        };
+                    let parent_forge_mod_id = match metadata_i64(
+                        op.metadata.as_deref(),
+                        "parent_forge_mod_id",
+                    ) {
+                        Some(id) => id,
+                        None => {
+                            eprintln!(
+                                "    Error: addon op missing parent_forge_mod_id in metadata"
+                            );
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
+                        }
+                    };
 
                     let parent = match ctx.db.get_mod_by_forge_id(parent_forge_mod_id)? {
                         Some(p) => p,
@@ -90,8 +104,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                                 "    Error: parent mod not installed (forge_id {})",
                                 parent_forge_mod_id
                             );
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
 
@@ -131,8 +144,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                         Some(id) => id,
                         None => {
                             println!("    Skipped — no version ID for update operation");
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
 
@@ -140,8 +152,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                         Some(a) => a,
                         None => {
                             println!("    Skipped — addon not found in database");
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
 
@@ -152,15 +163,13 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                                 "    Error: queued addon update for {} has no archive_path",
                                 op.mod_name
                             );
-                            ctx.db.delete_pending_op(op.id)?;
-                            continue;
+                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                         }
                     };
                     let archive = std::path::Path::new(archive_path);
                     if !archive.exists() {
                         eprintln!("    Error: queued archive not found at {archive_path}");
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
 
                     let version_str =
@@ -170,6 +179,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                         metadata_str(op.metadata.as_deref(), "mod_version_constraint");
 
                     if let Err(e) = crate::ops::update_addon_from_archive(
+                        &prepared,
                         &ctx.db,
                         &ctx.dirs,
                         &ctx.config,
@@ -226,15 +236,13 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                             "    Error: queued install for {} has no archive_path",
                             op.mod_name
                         );
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
                 };
                 let archive = std::path::Path::new(archive_path);
                 if !archive.exists() {
                     eprintln!("    Error: queued archive not found at {archive_path}");
-                    ctx.db.delete_pending_op(op.id)?;
-                    continue;
+                    anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                 }
 
                 let forge_mod_id = op.forge_mod_id;
@@ -355,16 +363,14 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                     Some(id) => id,
                     None => {
                         eprintln!("    Error: update op missing forge_mod_id");
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
                 };
                 let version_id = match op.forge_version_id {
                     Some(id) => id,
                     None => {
                         println!("    Skipped — mod not found or no version ID");
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
                 };
 
@@ -372,8 +378,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                     Some(m) => m,
                     None => {
                         println!("    Skipped — mod not found in database");
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
                 };
 
@@ -384,15 +389,13 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                             "    Error: queued update for {} has no archive_path",
                             op.mod_name
                         );
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
+                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                     }
                 };
                 let archive = std::path::Path::new(archive_path);
                 if !archive.exists() {
                     eprintln!("    Error: queued archive not found at {archive_path}");
-                    ctx.db.delete_pending_op(op.id)?;
-                    continue;
+                    anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
                 }
 
                 let version_str =
@@ -400,6 +403,7 @@ pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
                         .unwrap_or_else(|| "unknown".to_string());
 
                 if let Err(e) = crate::ops::update_mod_from_archive(
+                    &prepared,
                     &ctx.db,
                     &ctx.dirs,
                     &ctx.config,

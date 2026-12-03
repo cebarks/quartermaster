@@ -115,7 +115,15 @@ Options:
   -V, --version              Print version
 ```
 
-Mods can be referenced by name, Forge slug, or numeric Forge ID. Use `--force` on install/update/remove to bypass the change queue and apply immediately.
+Mods can be referenced by name, Forge slug, or numeric Forge ID. `--force` bypasses queue admission, but never authorizes updating beneath an active server or mounted runtime.
+
+### Safe server-runtime updates
+
+Updates (including update-triggered dependencies and queued updates) share installation-scoped ownership with CLI/web Start, Stop, and Restart. A competing operation fails fast with a busy error; retry after the current operation finishes. Slow dependency downloads can extend this busy window. Different installations remain independent.
+
+For a managed server, Quartermaster inspects the container again before applying an update. It refuses running or unknown states. A stopped container can still have a mounted runtime: Quartermaster automatically unmounts it before any update backup, pending marker, dependency installation, or file replacement, and leaves it unmounted until the next Start/Restart. Required unmount failure stops the operation; it does not continue to drain the queue or start the server.
+
+Without a managed container, a failed HTTP ping does **not** authorize automatic unmount. Mounted-runtime updates are refused: stop the server and explicitly unmount its runtime first. Already-unmounted and flat legacy installations retain best-effort HTTP running detection. Quartermaster's lock coordinates its own operations, not external container or mount commands. Successfully installed dependencies are retained if the later parent update fails.
 
 ### Headless mod exclusions
 

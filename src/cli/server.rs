@@ -1,4 +1,6 @@
+use crate::server_transition::TransitionGuard;
 use anyhow::{bail, Result};
+use std::sync::Arc;
 
 use crate::container::{ContainerManager, SPT_SERVER_IMAGE};
 use crate::spt::server::SptClient;
@@ -18,37 +20,45 @@ pub async fn run(action: &ServerAction, ctx: &CliContext) -> Result<()> {
 
 async fn start(ctx: &CliContext, timeout_secs: u64) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    let _prepared = crate::server_transition::prepare_update(
+        guard.clone(),
+        &ctx.config,
+        &ctx.dirs,
+        Some(mgr),
+        None,
+    )
+    .await?;
 
     if ctx.config.auto_drain_on_lifecycle {
-        drain_if_pending(ctx).await?;
-    }
-
-    if !ctx.dirs.is_legacy() {
-        crate::overlay::check_prerequisites()?;
-        ctx.dirs.spt_overlay().mount()?;
+        drain_if_pending(ctx, guard.clone()).await?;
     }
 
     println!("Starting SPT server container...");
-    mgr.start(container).await?;
+    crate::server_transition::start_prepared(_prepared, &ctx.dirs, mgr, container).await?;
 
     wait_for_ping(ctx, timeout_secs).await
 }
 
 async fn stop(ctx: &CliContext) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
 
     println!("Stopping SPT server container...");
     mgr.stop(container).await?;
     println!("Server stopped.");
 
-    if !ctx.dirs.is_legacy() {
-        if let Err(e) = ctx.dirs.spt_overlay().unmount() {
-            tracing::warn!(err = %e, "failed to unmount SPT overlay");
-        }
-    }
+    let _prepared = crate::server_transition::prepare_update(
+        guard.clone(),
+        &ctx.config,
+        &ctx.dirs,
+        Some(mgr),
+        None,
+    )
+    .await?;
 
     if ctx.config.auto_drain_on_lifecycle {
-        drain_if_pending(ctx).await?;
+        drain_if_pending(ctx, guard.clone()).await?;
     }
 
     Ok(())
@@ -56,16 +66,20 @@ async fn stop(ctx: &CliContext) -> Result<()> {
 
 async fn restart(ctx: &CliContext, force_drain: bool, skip_queue: bool) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
 
     println!("Stopping SPT server container...");
     mgr.stop(container).await?;
     println!("Server stopped.");
 
-    if !ctx.dirs.is_legacy() {
-        if let Err(e) = ctx.dirs.spt_overlay().unmount() {
-            tracing::warn!(err = %e, "failed to unmount SPT overlay");
-        }
-    }
+    let _prepared = crate::server_transition::prepare_update(
+        guard.clone(),
+        &ctx.config,
+        &ctx.dirs,
+        Some(mgr),
+        None,
+    )
+    .await?;
 
     let should_drain = if skip_queue {
         false
@@ -76,16 +90,11 @@ async fn restart(ctx: &CliContext, force_drain: bool, skip_queue: bool) -> Resul
     };
 
     if should_drain {
-        drain_if_pending(ctx).await?;
-    }
-
-    if !ctx.dirs.is_legacy() {
-        crate::overlay::check_prerequisites()?;
-        ctx.dirs.spt_overlay().mount()?;
+        drain_if_pending(ctx, guard.clone()).await?;
     }
 
     println!("Starting SPT server container...");
-    mgr.start(container).await?;
+    crate::server_transition::start_prepared(_prepared, &ctx.dirs, mgr, container).await?;
 
     wait_for_ping(ctx, 60).await
 }
@@ -151,9 +160,10 @@ fn require_container(ctx: &CliContext) -> Result<(&ContainerManager, &str)> {
 async fn recreate(ctx: &CliContext, pull: bool) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
     let container_name = container.to_string();
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
 
     if ctx.config.auto_drain_on_lifecycle {
-        drain_if_pending(ctx).await?;
+        drain_if_pending(ctx, guard.clone()).await?;
     }
 
     match mgr.stop(&container_name).await {
@@ -178,12 +188,12 @@ async fn recreate(ctx: &CliContext, pull: bool) -> Result<()> {
     Ok(())
 }
 
-async fn drain_if_pending(ctx: &CliContext) -> Result<()> {
+async fn drain_if_pending(ctx: &CliContext, guard: Arc<TransitionGuard>) -> Result<()> {
     let pending = ctx.db.list_pending_ops()?;
     if pending.is_empty() {
         return Ok(());
     }
     println!("\nDraining {} pending operation(s)...", pending.len());
-    crate::cli::apply::drain_all(ctx).await?;
+    crate::cli::apply::drain_all_under_transition(ctx, guard).await?;
     Ok(())
 }

@@ -10,6 +10,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Coordinate mod/addon updates and their dependencies with server lifecycle and queue application. Safely unmount stopped managed runtimes before updates, leave them unmounted until Start, and refuse mounted unmanaged updates or unsafe/contending operations instead of exposing stale runtime bytes.
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.
 
 ## [0.6.0] - 2026-11-26

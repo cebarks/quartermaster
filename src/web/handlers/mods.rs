@@ -1748,6 +1748,98 @@ fn require_unmounted_overlay(state: &AppState) -> Result<(), WebError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod runtime_update_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn runtime_update_github_svm_transition_db_order() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_legacy(root.path().into());
+        let relative = "SPT/user/mods/TestMod/package.json";
+        std::fs::create_dir_all(root.path().join("SPT/user/mods/TestMod")).unwrap();
+        std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
+        std::fs::write(root.path().join(relative), b"old").unwrap();
+        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let id = db
+            .lock()
+            .insert_mod(
+                None,
+                None,
+                "TestMod",
+                None,
+                "1",
+                "url",
+                Some("https://github.com/example/repo/releases/download/v1/mod.zip"),
+                None,
+            )
+            .unwrap();
+        db.lock()
+            .insert_file(id, relative, Some("old-hash"), Some(3))
+            .unwrap();
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        let mut zip = zip::ZipWriter::new(archive.reopen().unwrap());
+        zip.start_file(relative, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"new").unwrap();
+        zip.finish().unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        let svm = parking_lot::RwLock::new(None);
+        apply_github_archive_under_svm(&prepared, &dirs, &svm, || {
+            assert!(crate::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
+            assert!(
+                svm.try_write().is_none(),
+                "GitHub application holds the existing SVM write guard before acquiring DB"
+            );
+            let db = db.lock();
+            crate::ops::update_mod_from_archive(
+                &prepared,
+                &db,
+                &dirs,
+                &crate::config::Config::default(),
+                id,
+                None,
+                "2",
+                archive.path(),
+                Some("https://github.com/example/repo/releases/download/v2/mod.zip"),
+            )
+        })
+        .unwrap();
+        assert!(
+            svm.try_write().is_some(),
+            "refresh callbacks run after the SVM guard is released"
+        );
+        assert_eq!(std::fs::read(root.path().join(relative)).unwrap(), b"new");
+        assert_eq!(db.lock().get_mod(id).unwrap().unwrap().version, "2");
+    }
+}
+
+async fn prepare_runtime_update(
+    state: &AppState,
+) -> anyhow::Result<crate::server_transition::PreparedUpdate> {
+    let guard = crate::server_transition::acquire(&state.dirs).await?;
+    crate::server_transition::prepare_update(
+        guard,
+        &state.config_cloned(),
+        &state.dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+}
+
+fn apply_github_archive_under_svm(
+    prepared: &crate::server_transition::PreparedUpdate,
+    dirs: &crate::dirs::QumaDirs,
+    svm: &parking_lot::RwLock<Option<crate::svm::SvmManager>>,
+    apply_archive: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    prepared.validate(dirs)?;
+    let _overlay_guard = svm.write();
+    apply_archive()
+}
+
 /// Update a mod that was installed from a GitHub release.
 async fn update_mod_from_github(
     state: &Data<AppState>,
@@ -1777,21 +1869,26 @@ async fn update_mod_from_github(
     let config = state.config_cloned();
     let version = rel.version.clone();
     let url = rel.download_url.clone();
+    let prepared = prepare_runtime_update(state)
+        .await
+        .map_err(WebError::from)?;
     let state_guard = state.clone();
     web::block(move || {
-        let _overlay_guard = state_guard.svm.write();
-        require_unmounted_overlay(&state_guard)?;
-        let db = db.lock();
-        crate::ops::update_mod_from_archive(
-            &db,
-            &dirs,
-            &config,
-            mod_db_id,
-            None,
-            &version,
-            &archive_path,
-            Some(&url),
-        )
+        apply_github_archive_under_svm(&prepared, &dirs, &state_guard.svm, || {
+            let _archive_owner = tmp_dir;
+            let db = db.lock();
+            crate::ops::update_mod_from_archive(
+                &prepared,
+                &db,
+                &dirs,
+                &config,
+                mod_db_id,
+                None,
+                &version,
+                &archive_path,
+                Some(&url),
+            )
+        })
         .map_err(WebError::from)
     })
     .await
@@ -1902,7 +1999,9 @@ pub async fn update_mod(
 
     tokio::spawn(async move {
         let result = async {
-            let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
+            let prepared = prepare_runtime_update(&state_clone).await?;
+            let (dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps_for_update(
+                prepared.clone(),
                 &forge,
                 &db,
                 &dirs,
@@ -1912,46 +2011,60 @@ pub async fn update_mod(
             )
             .await?;
 
-            tasks.update_message(task_id, "Downloading update…".to_string());
+            let parent_result = async {
+                tasks.update_message(task_id, "Downloading update…".to_string());
 
-            let link = version
-                .link
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("version has no download link"))?;
-            let tmp_dir = tempfile::tempdir()?;
-            let archive_path = tmp_dir.path().join("mod.zip");
-            forge.download_file(link, &archive_path).await?;
+                let link = version
+                    .link
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("version has no download link"))?;
+                let tmp_dir = tempfile::tempdir()?;
+                let archive_path = tmp_dir.path().join("mod.zip");
+                forge.download_file(link, &archive_path).await?;
 
-            tasks.update_message(task_id, "Extracting update…".to_string());
+                tasks.update_message(task_id, "Extracting update…".to_string());
 
-            // Extract to staging on the same filesystem so rename() works
-            let staging_dir = crate::ops::staging_tempdir(&dirs)?;
-            let staging_path = staging_dir.path().to_path_buf();
-            let archive = archive_path.clone();
-            let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-            let extracted = actix_web::web::block(move || {
-                crate::spt::mods::extract_mod_for_layout(&archive, &staging_path, layout)
+                // Extract to staging on the same filesystem so rename() works
+                let staging_dir = crate::ops::staging_tempdir(&dirs)?;
+                let staging_path = staging_dir.path().to_path_buf();
+                let archive = archive_path.clone();
+                let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
+                let extracted = actix_web::web::block(move || {
+                    crate::spt::mods::extract_mod_for_layout(&archive, &staging_path, layout)
+                })
+                .await??;
+
+                crate::ops::apply_mod_update(
+                    prepared.clone(),
+                    db.clone(),
+                    dirs.as_ref().clone(),
+                    config.clone(),
+                    staging_dir.path().to_path_buf(),
+                    extracted,
+                    mod_db_id,
+                    version.id,
+                    version.version.clone(),
+                )
+                .await?;
+
+                crate::ops::record_dep_edges_from_tree(&db, mod_db_id, &dep_nodes);
+
+                // Regenerate convoy catalog if enabled
+                state_clone.regenerate_convoy();
+
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            parent_result.map_err(|e| {
+                if dep_db_ids.is_empty() {
+                    e
+                } else {
+                    anyhow::anyhow!(
+                        "{e:#}; {} dependency installation(s) completed and were retained",
+                        dep_db_ids.len()
+                    )
+                }
             })
-            .await??;
-
-            crate::ops::apply_mod_update(
-                db.clone(),
-                dirs.as_ref().clone(),
-                config.clone(),
-                staging_dir.path().to_path_buf(),
-                extracted,
-                mod_db_id,
-                version.id,
-                version.version.clone(),
-            )
-            .await?;
-
-            crate::ops::record_dep_edges_from_tree(&db, mod_db_id, &dep_nodes);
-
-            // Regenerate convoy catalog if enabled
-            state_clone.regenerate_convoy();
-
-            Ok::<_, anyhow::Error>(())
         }
         .await;
 
@@ -2288,7 +2401,9 @@ pub async fn update_all_mods(
                 })
                 .await??;
 
+                let prepared = prepare_runtime_update(&state_clone).await?;
                 crate::ops::apply_mod_update(
+                    prepared,
                     db.clone(),
                     dirs.as_ref().clone(),
                     config.clone(),
@@ -3063,7 +3178,9 @@ pub async fn update_addon(
             })
             .await??;
 
+            let prepared = prepare_runtime_update(&state_clone).await?;
             crate::ops::apply_addon_update(
+                prepared,
                 db,
                 dirs.as_ref().clone(),
                 config,
