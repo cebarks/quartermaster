@@ -10,6 +10,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Changed
 
+- Make Linux and Windows bootstrap scripts Convoy-only installers, including offline ZIPs. Preserve launcher settings and transactional backups; launch SPT afterward, approve Convoy's in-game sync and restart if requested. Script generation refuses unavailable Convoy builds.
 - Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
 
 ### Fixed

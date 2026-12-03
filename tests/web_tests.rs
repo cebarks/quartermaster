@@ -25,6 +25,27 @@ fn embedded_bootstrap_config(script: &str) -> serde_json::Value {
     .unwrap()
 }
 
+fn seed_bootstrap_convoy(app: &common::TestApp) {
+    let db = app.db.lock();
+    let id = db
+        .get_mod_by_forge_id(2806)
+        .unwrap()
+        .map(|m| m.id)
+        .unwrap_or_else(|| {
+            db.insert_mod(Some(2806), None, "Convoy", None, "1", "forge", None, None)
+                .unwrap()
+        });
+    for path in [
+        "BepInEx/plugins/Convoy/Convoy.dll",
+        "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
+    ] {
+        db.insert_file(id, path, None, None).unwrap();
+        let target = app.dirs().spt_server.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, b"convoy fixture").unwrap();
+    }
+}
+
 #[actix_web::test]
 async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
     for (path, archive_path, authenticated) in [
@@ -48,6 +69,7 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
             .with_external_url("https://client.example.test:9190")
             .build()
             .await;
+        seed_bootstrap_convoy(&app);
         if authenticated {
             assert_eq!(app.get(path).await.status(), StatusCode::SEE_OTHER);
             app.login_as("bootstrap-player", "fixture-password-123")
@@ -65,10 +87,13 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
         );
         assert_eq!(config["spt_version"], "3.10.0");
         assert_eq!(config["tarkov_version"], "0.16.0.xxxxx");
-        assert!(config["required_files"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("BepInEx/plugins/Convoy/Convoy.dll")));
+        assert_eq!(
+            config["required_files"],
+            serde_json::json!([
+                "BepInEx/plugins/Convoy/Convoy.dll",
+                "BepInEx/plugins/Convoy/System.IO.Hashing.dll"
+            ])
+        );
         assert!(!script.contains("wine Fika-Installer.exe"));
         assert!(!script.contains("Invoke-WebRequest -Uri $FikaInstallerUrl"));
     }
@@ -306,6 +331,7 @@ async fn bootstrap_bash_returns_script_with_valid_code() {
         .build()
         .await;
 
+    seed_bootstrap_convoy(&app);
     let resp = app.get("/quma/join/bootstrap.sh?code=quma-testcode1").await;
     assert!(resp.status().is_success());
 
@@ -336,6 +362,7 @@ async fn bootstrap_powershell_returns_script_with_valid_code() {
         .build()
         .await;
 
+    seed_bootstrap_convoy(&app);
     let resp = app
         .get("/quma/join/bootstrap.ps1?code=quma-testcode1")
         .await;

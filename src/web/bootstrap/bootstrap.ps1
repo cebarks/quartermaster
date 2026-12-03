@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 <#
-Configure an existing matching SPT client; no game or system-runtime install.
+Install only Convoy into an existing matching SPT client; no game or system-runtime install.
+Launch afterward, approve Convoy's in-game sync and restart if requested.
+-ArchivePath accepts a Convoy-only ZIP containing Convoy.dll and System.IO.Hashing.dll.
 Example: .\quma-bootstrap.ps1 -SptDir 'C:\Games\SPT' -DryRun
 Then rerun without -DryRun and confirm, or use -Yes for an approved plan.
 #>
@@ -147,11 +149,6 @@ function Get-LauncherUpdate {
     return [PSCustomObject]@{ Relative = $relative; Bytes = $bytes; Snapshot = $snapshot }
 }
 
-function Test-EditableConfig {
-    param([string]$Name)
-    return $Name.ToLowerInvariant().StartsWith('bepinex/config/') -and [IO.Path]::GetExtension($Name).ToLowerInvariant() -in @('.cfg', '.ini', '.json', '.jsonc', '.yaml', '.yml', '.toml', '.xml')
-}
-
 function Get-FreeSpace {
     param([string]$Root)
     $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($Root))
@@ -180,6 +177,11 @@ function Get-ArchiveEntries {
         if ($kind -notin @(0, 16384, 32768)) { throw 'Links and special ZIP entries are not permitted' }
         $directory = $name.EndsWith('/') -or $kind -eq 16384
         $name = $parts -join '/'
+        $allowed = $Config.required_files -ccontains $name
+        if ($directory) {
+            $allowed = @($Config.required_files | Where-Object { $_.StartsWith($name + '/', [StringComparison]::Ordinal) }).Count -gt 0
+        }
+        if (-not $allowed) { throw "Non-Convoy ZIP entry is not permitted: $name" }
         if ($seen.ContainsKey($name)) { throw "Duplicate/case-colliding ZIP path: $name" }
         $seen.Add($name, $directory)
         if (-not $directory) { [void]$files.Add($name) }
@@ -187,7 +189,7 @@ function Get-ArchiveEntries {
         $entries.Add([PSCustomObject]@{ Entry = $entry; Name = $name; Directory = $directory })
         if (-not $directory) {
             $total += $entry.Length
-            if ([IO.File]::Exists($target) -and -not (Test-EditableConfig $name)) { $backups += (New-Object IO.FileInfo($target)).Length }
+            if ([IO.File]::Exists($target)) { $backups += (New-Object IO.FileInfo($target)).Length }
         }
     }
     if ($entries.Count -eq 0 -or $entries.Count -gt 100000) { throw 'Client ZIP is empty or has too many entries' }
@@ -409,10 +411,8 @@ function Test-InstalledFiles {
 function Install-StagedFiles {
     param([string]$Root, $Staged, $Launcher, [string]$Temporary)
     $changes = New-Object 'Collections.Generic.List[object]'
-    $preserved = 0
     foreach ($file in $Staged) {
         $target = Get-SafeTarget $Root $file.Name
-        if ([IO.File]::Exists($target) -and (Test-EditableConfig $file.Name)) { $preserved++; continue }
         if ([IO.File]::Exists($target) -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ceq (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash) { continue }
         $changes.Add($file)
     }
@@ -421,7 +421,7 @@ function Install-StagedFiles {
         [IO.File]::WriteAllBytes($path, $Launcher.Bytes)
         $changes.Add([PSCustomObject]@{ Name = $Launcher.Relative; Path = $path })
     }
-    if ($changes.Count -eq 0) { Test-InstalledFiles $Root $Launcher.Relative; Write-Host 'Client files and launcher are already configured.'; return $preserved }
+    if ($changes.Count -eq 0) { Test-InstalledFiles $Root $Launcher.Relative; Write-Host 'Client files and launcher are already configured.'; return }
     $parent = Get-SafeTarget $Root '.quma-bootstrap-backups' -Directory
     [void][IO.Directory]::CreateDirectory($parent)
     $backup = [IO.Path]::Combine($parent, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmss-') + [Guid]::NewGuid().ToString('N'))
@@ -467,7 +467,6 @@ function Install-StagedFiles {
         throw
     }
     Write-Host "Backups: $backup"
-    return $preserved
 }
 
 try {
@@ -487,7 +486,7 @@ try {
     Write-Host "Instance: $($Config.server_name) ($($Config.server_url))"
     Write-Host "Target: $Root"
     Write-Host "Required SPT: $($Config.spt_version); EFT compatibility: $($Config.tarkov_version)"
-    Write-Host 'Plan: install instance mods; preserve editable configs; back up replaced files; merge launcher server.'
+    Write-Host 'Plan: install only Convoy; back up replaced files; merge launcher server. Launch and approve in-game sync afterward.'
     if ($DryRun) { Write-Host 'Dry run: no files changed. Game installation and system runtimes are not configured.'; exit 0 }
     if (-not $Yes) {
         Write-Host 'Apply this plan? [y/N] ' -NoNewline
@@ -497,11 +496,11 @@ try {
     $TempDirectory = [IO.Path]::Combine($Root, '.quma-bootstrap-stage-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($TempDirectory)
     if (-not $ArchivePath) {
-        $ArchivePath = [IO.Path]::Combine($TempDirectory, 'client-pack.zip')
+        $ArchivePath = [IO.Path]::Combine($TempDirectory, 'convoy.zip')
         $uri = New-Object Uri($Config.archive_url)
         if ($uri.Scheme -ne 'https' -and -not ($uri.Scheme -eq 'http' -and $uri.IsLoopback)) { throw 'Archive download requires HTTPS' }
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Write-Host 'Downloading instance client pack (this can be several gigabytes)...'
+        Write-Host "Downloading the server's installed Convoy build..."
         $request = [Net.WebRequest]::Create($uri)
         $request.Timeout = 60000; $request.ReadWriteTimeout = 60000
         $response = $request.GetResponse()
@@ -536,11 +535,12 @@ try {
     $currentSnapshot = $null
     if ([IO.File]::Exists($settingsPath)) { $currentSnapshot = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash }
     if ($currentSnapshot -cne $Launcher.Snapshot -or (Get-ClientRuntime $Root) -cne $Runtime) { throw 'Client/launcher settings changed during setup; close the launcher and retry' }
-    $Preserved = Install-StagedFiles $Root $Staged $Launcher $TempDirectory
+    Install-StagedFiles $Root $Staged $Launcher $TempDirectory
 
-    Write-Host "Preserved editable configurations: $Preserved"
     Write-Host '=== Setup Complete ==='
+    Write-Host 'Convoy installed; server mods have not been synced yet.'
     Write-Host "Launch the existing SPT launcher and select $($Config.server_name)."
+    Write-Host 'In game, approve Convoy sync and restart if requested.'
     Write-Host 'System runtimes are unchanged; actual game startup is not tested by bootstrap.'
 } catch {
     Write-Host ('ERROR: ' + $_.Exception.Message)

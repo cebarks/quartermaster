@@ -109,6 +109,98 @@ async fn bootstrap_requires_both_enabled_tracked_files() {
 }
 
 #[actix_web::test]
+async fn bootstrap_scripts_require_bootstrappable_convoy() {
+    for case in [
+        "absent",
+        "disabled",
+        "untracked",
+        "missing",
+        "empty",
+        "whiteout",
+    ] {
+        let mut app = TestAppBuilder::new()
+            .with_nested_layout()
+            .with_external_url("https://example.test")
+            .with_invite("valid", None)
+            .build()
+            .await;
+        if case != "absent" {
+            let id = seed(&app);
+            match case {
+                "disabled" => {
+                    app.db.lock().set_mod_disabled(id, true).unwrap();
+                }
+                "untracked" => {
+                    app.db.lock().delete_files_for_mod(id).unwrap();
+                }
+                "missing" => std::fs::remove_file(app.dirs().spt_server.join(FILES[0])).unwrap(),
+                "empty" => write(&app.dirs().spt_server, FILES[0], b""),
+                "whiteout" => write(
+                    &app.dirs().runtime_upper(),
+                    "BepInEx/plugins/Convoy/.wh.Convoy.dll",
+                    b"",
+                ),
+                _ => unreachable!(),
+            }
+        }
+        for suffix in ["sh", "ps1"] {
+            let response = app
+                .get(&format!("/quma/join/bootstrap.{suffix}?code=valid"))
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{case}/{suffix}"
+            );
+            let body = test::read_body(response).await;
+            assert!(String::from_utf8_lossy(&body).contains("Convoy bootstrap is unavailable"));
+        }
+    }
+}
+
+#[actix_web::test]
+async fn bootstrap_scripts_require_only_convoy_and_use_invite_archive() {
+    use base64::Engine as _;
+    let mut app = TestAppBuilder::new()
+        .with_nested_layout()
+        .with_external_url("https://example.test")
+        .with_invite("valid", None)
+        .build()
+        .await;
+    seed(&app);
+    for suffix in ["sh", "ps1"] {
+        let response = app
+            .get(&format!("/quma/join/bootstrap.{suffix}?code=valid"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
+        let marker = if suffix == "sh" {
+            "base64.b64decode('"
+        } else {
+            "FromBase64String('"
+        };
+        let encoded = body
+            .split(marker)
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["required_files"], serde_json::json!(FILES));
+        assert!(config["archive_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/quma/join/convoy.zip?code=valid"));
+    }
+}
+
+#[actix_web::test]
 async fn bootstrap_obeys_overlay_whiteouts_and_rejects_unsafe_paths() {
     use std::os::unix::fs::symlink;
     for case in [

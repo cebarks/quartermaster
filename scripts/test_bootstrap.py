@@ -34,8 +34,7 @@ if 'powershell' in SHELLS and not shutil.which('pwsh') and not shutil.which('pow
     SHELLS.remove('powershell')
     print('SKIP PowerShell execution: no pwsh/powershell available', file=sys.stderr)
 
-REQUIRED = ['BepInEx/plugins/Fika/Fika.Core.dll',
-            'BepInEx/plugins/Convoy/Convoy.dll',
+REQUIRED = ['BepInEx/plugins/Convoy/Convoy.dll',
             'BepInEx/plugins/Convoy/System.IO.Hashing.dll']
 CONFIG = dict(server_name="Fixture ' Sanctuary", server_url='https://tarkov.example.test',
               archive_url='http://127.0.0.1:1/unreachable.zip', spt_version='4.1.6',
@@ -81,8 +80,6 @@ class BootstrapTests(unittest.TestCase):
             for name in REQUIRED:
                 if name != omit:
                     archive.writestr(name, ('fixture bytes: ' + name).encode())
-            archive.writestr('BepInEx/config/fixture.cfg', b'server default')
-            archive.writestr('BepInEx/config/VisitAPI/audio/fixture.ogg', b'new resource asset')
             for name, value in (extra or {}).items():
                 archive.writestr(name, value)
 
@@ -98,10 +95,14 @@ class BootstrapTests(unittest.TestCase):
             if shell == 'bash':
                 injection = ("_real_read_json = read_json\ndef read_json(path):\n    if path.name == 'LauncherSettings.json':\n        raise OSError('injected final readback IO failure')\n    return _real_read_json(path)\n" if fault == 'readback' else
                              "_real_disk_usage = shutil.disk_usage\ndef _limited_space(path):\n    return _real_disk_usage(path)._replace(free=MARGIN + " + str(capacity) + ")\nshutil.disk_usage = _limited_space\n")
+                if fault == 'replace-second':
+                    injection = ("_real_atomic_copy = atomic_copy\n_copy_count = 0\ndef atomic_copy(source, destination):\n    global _copy_count\n    _copy_count += 1\n    if _copy_count == 2:\n        raise OSError('injected second replacement failure')\n    return _real_atomic_copy(source, destination)\n")
                 source = source.replace("if __name__ == '__main__':", injection + "\nif __name__ == '__main__':")
             else:
                 injection = ("$OriginalReadJson = ${function:Read-JsonFile}\nfunction Read-JsonFile { param([string]$Path)\n if ([IO.Path]::GetFileName($Path) -eq 'LauncherSettings.json') { throw [IO.IOException]::new('injected final readback IO failure') }\n & $OriginalReadJson $Path\n}\n" if fault == 'readback' else
                              "function Get-FreeSpace { param([string]$Root) return ($Margin + " + str(capacity) + ") }\n")
+                if fault == 'replace-second':
+                    injection = ("$OriginalAtomicFile = ${function:Write-AtomicFile}\n$script:CopyCount = 0\nfunction Write-AtomicFile { param([string]$Source, [string]$Destination)\n $script:CopyCount++\n if ($script:CopyCount -eq 2) { throw [IO.IOException]::new('injected second replacement failure') }\n & $OriginalAtomicFile $Source $Destination\n}\n")
                 prefix, main = source.rsplit('\ntry {', 1)
                 source = prefix + '\n' + injection + '\ntry {' + main
         script.write_text(source, encoding='utf-8')
@@ -184,7 +185,7 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(json.loads(self.settings.read_text(encoding='utf-8-sig'))['Servers'][0]['IpAddress'], 'tarkov.example.test')
 
-    def test_config_preserved_and_changed_plugins_and_assets_backed_up(self):
+    def test_launcher_preserved_and_changed_convoy_backed_up(self):
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 config = self.root / 'BepInEx/config/fixture.cfg'
@@ -193,9 +194,6 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 plugin = self.root / REQUIRED[0]
                 plugin.parent.mkdir(parents=True, exist_ok=True)
                 plugin.write_bytes(b'old plugin')
-                asset = self.root / 'BepInEx/config/VisitAPI/audio/fixture.ogg'
-                asset.parent.mkdir(parents=True, exist_ok=True)
-                asset.write_bytes(b'old asset')
                 installer = self.root / 'Fika-Installer.exe'
                 installer.write_bytes(b'personal existing installer')
                 result = self.invoke(shell, self.yes(shell))
@@ -203,10 +201,12 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 self.assertEqual(config.read_bytes(), b'my customization')
                 self.assertEqual(installer.read_bytes(), b'personal existing installer')
                 self.assertEqual(plugin.read_bytes(), ('fixture bytes: ' + REQUIRED[0]).encode())
-                self.assertEqual(asset.read_bytes(), b'new resource asset')
+                saved = json.loads(self.settings.read_text(encoding='utf-8-sig'))
+                self.assertEqual(saved['LinuxSettings'], self.original['LinuxSettings'])
                 backup = self.root / '.quma-bootstrap-backups'
-                self.assertTrue(any(p.read_bytes() == b'old plugin' for p in backup.rglob('Fika.Core.dll')))
-                self.assertTrue(any(p.read_bytes() == b'old asset' for p in backup.rglob('fixture.ogg')))
+                self.assertTrue(any(p.read_bytes() == b'old plugin' for p in backup.rglob('Convoy.dll')))
+                self.assertTrue(any(json.loads(p.read_text()) == self.original
+                                    for p in backup.rglob('LauncherSettings.json')))
 
     def test_dry_run_does_not_change_client(self):
         for shell in SHELLS:
@@ -292,7 +292,7 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
     def test_unsafe_archive_names_and_case_collisions_fail(self):
         for name in ['../escape.txt', '/absolute.txt', 'C:/escape.txt', 'BepInEx/../escape.txt',
                      'BepInEx/plugins/data:stream', 'BepInEx/plugins/NUL.txt',
-                     'SPT_Runtime/user/profiles/fixture.json', 'BepInEx/plugins/fika/fika.core.dll']:
+                     'SPT_Runtime/user/profiles/fixture.json', 'BepInEx/plugins/convoy/convoy.dll']:
             self.write_zip(extra={name: b'UNSAFE FIXTURE'})
             for shell in SHELLS:
                 with self.subTest(shell=shell, name=name):
@@ -351,20 +351,16 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((self.root / REQUIRED[0]).read_bytes(), ('fixture bytes: ' + REQUIRED[0]).encode())
 
-    @unittest.skipIf(os.name == 'nt', 'POSIX permission failure fixture')
     def test_mid_apply_io_failure_restores_replaced_files(self):
         first = self.root / REQUIRED[0]
         first.parent.mkdir(parents=True)
         first.write_bytes(b'original plugin')
-        blocked = self.root / 'BepInEx/plugins/Convoy'
-        blocked.mkdir()
-        blocked.chmod(0o555)
-        self.addCleanup(lambda: blocked.chmod(0o755))
         before = self.settings.read_bytes()
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                result = self.invoke(shell, self.yes(shell))
+                result = self.invoke(shell, self.yes(shell), fault='replace-second')
                 self.assert_failure(result)
+                self.assertIn('injected second replacement failure', result.stdout)
                 self.assertEqual(first.read_bytes(), b'original plugin')
                 self.assertEqual(self.settings.read_bytes(), before)
                 manifests = list((self.root / '.quma-bootstrap-backups').glob('*/manifest.json'))
@@ -419,13 +415,44 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 self.assertEqual(json.loads(self.settings.read_text())['Language'], 'external-edit')
                 self.assertFalse((self.root / REQUIRED[0]).exists())
 
-    def test_instance_source_distribution_payload_is_supported(self):
-        self.write_zip(extra={'source/GamePanelHUD-src.zip': b'fixture source distribution'})
+    def test_bootstrap_rejects_non_convoy_payload(self):
+        for name in ['source/GamePanelHUD-src.zip', 'BepInEx/plugins/other.dll',
+                     'BepInEx/plugins/Fika/Fika.Core.dll', 'BepInEx/plugins/Convoy/extra.dll',
+                     'BepInEx/config/Convoy.json', 'SPT_Runtime/user/mods/extra.dll',
+                     'EscapeFromTarkov_Data/extra.dat', 'unrelated.txt',
+                     'BepInEx/config/', 'BepInEx/plugins/Other/',
+                     'BepInEx/plugins/Convoy/Convoy.dll/']:
+            self.write_zip(extra={name: b'unrelated payload'})
+            for shell in SHELLS:
+                with self.subTest(shell=shell, name=name):
+                    before = {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                              for p in self.root.rglob('*')}
+                    result = self.invoke(shell, self.yes(shell))
+                    self.assert_failure(result)
+                    after = {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                             for p in self.root.rglob('*')}
+                    self.assertEqual(before, after)
+
+    def test_bootstrap_accepts_only_ancestor_directory_records(self):
+        self.write_zip(extra={name: b'' for name in
+                             ['BepInEx/', 'BepInEx/plugins/', 'BepInEx/plugins/Convoy/']})
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 result = self.invoke(shell, self.yes(shell))
                 self.assertEqual(result.returncode, 0, result.stdout)
-                self.assertEqual((self.root / 'source/GamePanelHUD-src.zip').read_bytes(), b'fixture source distribution')
+
+    def test_bootstrap_success_explains_ingame_sync(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result = self.invoke(shell, self.yes(shell))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn('Convoy installed', result.stdout)
+                self.assertRegex(result.stdout.lower(), r'launch.*spt launcher')
+                self.assertIn('approve', result.stdout.lower())
+                self.assertIn('sync', result.stdout.lower())
+                self.assertIn('restart if requested', result.stdout.lower())
+                self.assertFalse((self.root / 'BepInEx/plugins/Fika').exists())
+                self.assertFalse((self.root / 'BepInEx/config').exists())
 
     def test_ambiguous_or_wrongly_typed_server_entries_fail_closed(self):
         cases = [
@@ -484,7 +511,7 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
             with self.subTest(shell=shell):
                 first.write_bytes(b'original plugin')
                 self.settings.write_bytes(before)
-                for name in REQUIRED[1:] + ['BepInEx/config/fixture.cfg', 'BepInEx/config/VisitAPI/audio/fixture.ogg']:
+                for name in REQUIRED[1:]:
                     (self.root / name).unlink(missing_ok=True)
                 shutil.rmtree(self.root / '.quma-bootstrap-backups', ignore_errors=True)
                 result = self.invoke(shell, self.yes(shell), fault='readback')
@@ -512,7 +539,9 @@ else { Copy-Item $env:FIXTURE_ARCHIVE $OutFile } }
                 self.assertFalse((self.root / '.quma-bootstrap-backups').exists())
 
     def test_peak_capacity_counts_staged_install_and_backup_copies(self):
-        self.write_zip(extra={'BepInEx/plugins/large.dll': b'x' * 65536})
+        with zipfile.ZipFile(self.archive, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(REQUIRED[0], b'x' * 65536)
+            archive.writestr(REQUIRED[1], b'hashing fixture')
         plugin = self.root / REQUIRED[0]
         plugin.parent.mkdir(parents=True)
         plugin.write_bytes(b'old' * 32768)
