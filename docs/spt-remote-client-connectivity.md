@@ -21,24 +21,48 @@ The SPT launcher reads the server URL from `SPT/user/launcher/config.json` and p
 
 On Linux, the Fika Installer CLI (`wine Fika-Installer.exe install fika`) crashes during shortcut generation (COM interop) but successfully applies the delta patches before that. The Fika client plugin must be installed manually afterward.
 
-## WebSocket Incompatibility with L7 Proxies
+## Current Notifier Proxy Evidence
 
-SPT's notifier WebSocket (`/notifierServer/getwebsocket/{sessionId}`) breaks under any L7 HTTP reverse proxy (Caddy, nginx http, npm, Quartermaster's actix-web proxy). The game hangs at "loading profile" and eventually shows "Backend error: Cannot connect to destination host". This was independently confirmed by other users in the Fika community.
+Historical SPT 4.0-era deployments reported notifier failures behind L7 reverse proxies, but that is not a universal limitation of the current stack. On December 2, 2026, the Mars deployment running SPT 4.1.6, Fika Server 2.4.2 and Quartermaster 0.6.0 passed a 90-second connection to the actual SPT notifier through Caddy and public WSS443. A separate authorized text-mail test delivered an SPT `new_message` application frame through the same public route in 36 ms.
 
-Fika also creates a separate WebSocket at `/fika/notification/` that exhibits the same behavior.
+The measured configuration defect was the advertised destination: `/client/notifier/channel/create` returned the public hostname with `:6969`, while the reachable notifier used public443. A successful public101 alone is insufficient evidence of upstream registration or application delivery; control pongs may also be proxy-local.
 
-The WebSocket handshake (101 Switching Protocols) succeeds, but the ongoing connection framing breaks under L7 proxying.
+These results do not establish compatibility with every client/version, frame pattern, or Fika's separate `/fika/notification/` socket. Actual in-game gift delivery with claimable attachments, reconnect recovery and managed-headless behavior remain rollout acceptance checks, not conclusions from the text-mail probe.
 
-## Solution: Split URL Routing
+## Public443 Notifier Routing
 
-Quartermaster's proxy rewrites the advertised backend URLs using different targets:
+Quartermaster selects response-rewrite targets by exact route membership:
 
-- **HTTP API endpoints** (`/launcher/server/connect`, `/client/game/mode`, `/client/game/config`): Rewrite to `proxy_rewrite_http_host` if set, otherwise to the `external_url` hostname, for L7 proxying on port 443. This preserves Quartermaster proxy features (raid tracking, metrics).
-- **WebSocket/notifier endpoint** (`/client/notifier/channel/create`): Rewrite to the `external_url` hostname with `proxy_rewrite_target_port` or the SPT server port (normally 6969), bypassing L7 proxies.
+- **`proxy_rewrite_http_paths`**: Rewrite to the hostname in `proxy_rewrite_http_host`, falling back to `external_url`, without a port. HTTPS/WSS therefore use public443. This preserves proxy features such as raid tracking and metrics.
+- **`proxy_rewrite_direct_paths`**: Rewrite to the `external_url` hostname with `proxy_rewrite_target_port` or the SPT server port (normally 6969). This remains an optional legacy deployment choice, not a prerequisite for notifier operation.
 
-When those services have different hostnames, set only `proxy_rewrite_http_host` to the player-facing HTTPS name. Leave the existing direct hostname and ports in place. Managed headless clients still receive loopback addresses, including when `proxy_auth = false` lets SPT and Fika handle their own authentication. That setting does not alter Quartermaster dashboard or API access.
+For a deployment where all external notifications must use public443, move `/client/notifier/channel/create` into the HTTP list and remove it from the direct list. For example:
 
-The TCP passthrough on port 6969 is handled via iptables DNAT on the reverse proxy machine:
+```toml
+external_url = "https://tarkov.example.com"
+proxy_rewrite_http_host = "tarkov.example.com"
+proxy_rewrite_http_paths = [
+  "/launcher/server/connect",
+  "/client/game/mode",
+  "/client/game/config",
+  "/client/notifier/channel/create",
+]
+proxy_rewrite_direct_paths = []
+```
+
+Preserve any unrelated route entries and keep the notifier path in exactly one list. The defaults still classify notifier creation as direct; this example is an explicit deployment configuration, not a global default change. Keep the internal SPT listener/backend port at 6969, and retain trusted public TLS and existing authentication settings. No new binary or speculative Caddy, DNS or firewall change is required for this path-list correction.
+
+Managed headless clients receive loopback addresses rather than public DNS. Moving notifier creation to the HTTP list changes their notifier authority from `127.0.0.1:<server_port>` to `127.0.0.1:<web_port>` (normally `127.0.0.1:9190`), which must be validated through the local proxy. Preserve the trusted-local identity and forwarded-header protections. This routing distinction also applies with `proxy_auth = false`; that setting does not alter Quartermaster dashboard or API access.
+
+Response rewriting supports both zlib-compressed and plain JSON metadata. Verify `server`, `notifierServer` and `ws`, along with unchanged channel IDs and paths, in both formats. Existing clients may retain the old destination until their notification channel is recreated.
+
+A disk edit alone does not refresh Quartermaster's in-memory configuration. Back up the configuration securely, establish a no-player/no-raid maintenance window, verify headless display isolation and lifecycle policy, and load the change through a controlled service restart or an existing authenticated configuration-persistence path. Verify SPT/headless identities and start times are unchanged. Roll back the exact configuration if health or acceptance fails.
+
+## Optional Legacy Direct Routing
+
+Deployments that independently require split routing can retain notifier creation in the direct list, with the HTTP endpoints in the HTTP list. If the services have different hostnames, use `proxy_rewrite_http_host` for the player-facing HTTPS hostname and `external_url` for the direct hostname.
+
+A legacy TCP passthrough on port 6969 can be handled via iptables DNAT on the reverse proxy machine:
 
 ```bash
 sudo iptables -t nat -A PREROUTING -p tcp --dport 6969 -j DNAT --to-destination <server_ip>:6969
@@ -46,11 +70,11 @@ sudo iptables -t nat -A POSTROUTING -p tcp -d <server_ip> --dport 6969 -j MASQUE
 sudo ufw route allow proto tcp to <server_ip> port 6969
 ```
 
-The response body may be zlib-compressed (SPT default) or plain JSON (if the client sends `responsecompressed: 0`). The rewrite handles both formats.
+Direct routing is not a fallback for a deployment that requires external traffic on public443. It requires its own reachability and certificate configuration; do not disable TLS verification or authentication to make it work.
 
 ## Alternative: Full Direct Connection
 
-If L7 proxy features aren't needed, clients can connect directly to the SPT server on port 6969 (e.g., `https://hostname:6969` in the launcher config). This bypasses all proxies and avoids the WebSocket issue entirely, but loses Quartermaster's proxy-based features.
+If deployment policy permits direct access and L7 proxy features are not needed, clients can connect directly to SPT on port 6969 (e.g., `https://hostname:6969` in the launcher config). This bypasses Quartermaster's HTTP/WebSocket proxy and loses its proxy-based features. It is an optional topology, not a requirement established by the current notifier tests.
 
 ## Client Setup Requirements
 
