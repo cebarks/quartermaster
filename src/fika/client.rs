@@ -127,11 +127,11 @@ impl FikaClient {
         Ok(())
     }
 
-    /// GET /fika/api/items — list all sendable items
+    /// GET /fika/api/data — read sendable items from the Fika catalogue
     pub async fn get_items(&self) -> Result<FikaGetItemsResponse> {
         let resp = self
             .http
-            .get(self.api_url("/fika/api/items"))
+            .get(self.api_url("/fika/api/data"))
             .bearer_auth(&self.api_key)
             .header("requestcompressed", "0")
             .send()
@@ -281,4 +281,82 @@ pub struct FikaSendItemToAllRequest {
     pub message: String,
     pub fir: bool,
     pub expiration_days: i32,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn get_items_reads_current_fika_catalogue() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/fika/api/data"))
+            .and(header("Authorization", "Bearer test-key"))
+            .and(header("requestcompressed", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": {
+                    "544fb45d4bdc2dee738b4568": {
+                        "name": "Salewa first aid kit",
+                        "description": "Medical kit",
+                        "stackable": 10
+                    }
+                },
+                "quests": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = FikaClient::new(&server.uri(), "test-key".to_string()).unwrap();
+        let response = client.get_items().await.unwrap();
+
+        assert_eq!(response.items.len(), 1);
+        let item = &response.items["544fb45d4bdc2dee738b4568"];
+        assert_eq!(item.name, "Salewa first aid kit");
+        assert_eq!(item.description, "Medical kit");
+        assert_eq!(item.stack_amount, 10);
+    }
+
+    #[tokio::test]
+    async fn get_items_accepts_empty_catalogue() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/fika/api/data"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": {},
+                "quests": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = FikaClient::new(&server.uri(), "test-key".to_string()).unwrap();
+        assert!(client.get_items().await.unwrap().items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_items_propagates_http_errors_without_legacy_fallback() {
+        for status in [401, 404, 500] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/fika/api/data"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("catalogue failed"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = FikaClient::new(&server.uri(), "test-key".to_string()).unwrap();
+            let error = client.get_items().await.unwrap_err().to_string();
+            assert!(error.contains(&status.to_string()), "{error}");
+            assert!(error.contains("catalogue failed"), "{error}");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url.path(), "/fika/api/data");
+        }
+    }
 }
