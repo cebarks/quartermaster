@@ -21,6 +21,10 @@ All notable changes to Quartermaster will be documented in this file.
 ### Fixed
 
 - Prevent read-only database validation from silently releasing SQLite locks and allowing another process to remove a live WAL, which can cause database corruption. Preserve locks on refused opens as well as successful ones.
+- Submit exact SPT edition identifiers during invite registration: `Prepare To Escape`, `Edge Of Darkness`, and `Unheard` (#391).
+- Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
+- Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.
+- Coordinate mod/addon updates and their dependencies with server lifecycle and queue application. Safely unmount stopped managed runtimes before updates, leave them unmounted until Start, and refuse mounted unmanaged updates or unsafe/contending operations instead of exposing stale runtime bytes.
 - Restore Give Items search with current Fika by fetching the item catalogue from `/fika/api/data` instead of the retired `/fika/api/items` endpoint.
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.
 

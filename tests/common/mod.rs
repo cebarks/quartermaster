@@ -171,7 +171,8 @@ impl TestAppBuilder {
             tls_enabled: false,
             proxy_enabled: self.proxy_auth,
             proxy_auth: true,
-            server_port: self.proxy_auth.then_some(1),
+            // Never discover or queue against a developer's live SPT server.
+            server_port: Some(1),
             external_url: self.external_url.clone(),
             ..Config::default()
         };
