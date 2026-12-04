@@ -44,6 +44,77 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
+      - name: Native namespace diagnostics (read-only)
+        run: |
+          python3 - <<'PY'
+          import os, pwd, shutil, stat
+          uid = os.getuid()
+          try:
+              account = pwd.getpwuid(uid).pw_name
+          except KeyError:
+              account = str(uid)
+          print(f"kernel={os.uname().release} uid={uid} euid={os.geteuid()} gid={os.getgid()} egid={os.getegid()}")
+          paths = (
+              "/etc/os-release", "/proc/self/uid_map", "/proc/self/gid_map",
+              "/proc/self/setgroups", "/proc/self/attr/current", "/proc/self/status",
+              "/proc/sys/kernel/unprivileged_userns_clone",
+              "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+              "/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined",
+              "/proc/sys/user/max_user_namespaces", "/etc/subuid", "/etc/subgid",
+          )
+          for path in paths:
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as source:
+                      text = source.read(4097)
+                  truncated = len(text) > 4096
+                  lines = text[:4096].splitlines()
+                  if path == "/proc/self/status":
+                      lines = [line for line in lines if line.startswith(("Uid:", "Gid:", "Groups:", "Cap", "NoNewPrivs:", "Seccomp"))]
+                  if path in ("/etc/subuid", "/etc/subgid"):
+                      lines = [line for line in lines if line.split(":", 1)[0] in (account, str(uid))]
+                      if not lines:
+                          lines = ["no matching account/UID entry within inspected prefix"]
+                  print(f"{path} (truncated={truncated}):\n" + "\n".join(lines))
+              except OSError as error:
+                  print(f"{path}: unavailable: {str(error)[:512]}")
+          for name in ("unshare", "newuidmap", "newgidmap", "podman", "ip"):
+              path = shutil.which(name)
+              if path is None:
+                  print(f"{name}: missing")
+                  continue
+              try:
+                  info = os.stat(path)
+                  print(f"{name}: path={path} realpath={os.path.realpath(path)} mode={stat.S_IMODE(info.st_mode):04o} uid={info.st_uid} gid={info.st_gid}")
+                  try:
+                      print(f"{name}: security.capability={os.getxattr(path, 'security.capability').hex()}")
+                  except OSError as error:
+                      print(f"{name}: capability metadata unavailable: {str(error)[:512]}")
+              except OSError as error:
+                  print(f"{name}: metadata unavailable: {str(error)[:512]}")
+          packages = ("util-linux", "uidmap", "podman", "iproute2")
+          versions = {}
+          try:
+              limit = 4 * 1024 * 1024
+              with open("/var/lib/dpkg/status", encoding="utf-8", errors="replace") as source:
+                  text = source.read(limit + 1)
+              truncated = len(text) > limit
+              blocks = text[:limit].split("\n\n")
+              if truncated:
+                  blocks = blocks[:-1]
+              for block in blocks:
+                  fields = dict(line.split(": ", 1) for line in block.splitlines() if line.startswith(("Package: ", "Version: ", "Status: ")))
+                  if fields.get("Package") in packages:
+                      versions[fields["Package"]] = fields
+              print(f"package metadata: /var/lib/dpkg/status truncated={truncated}; packaged versions, not shadowed binary versions")
+          except OSError as error:
+              print(f"package metadata: unavailable: {str(error)[:512]}")
+          for name in packages:
+              fields = versions.get(name)
+              if fields is None:
+                  print(f"package {name}: not found in inspected complete stanzas")
+              else:
+                  print(f"package {name}: version={fields.get('Version', 'unavailable')[:512]} status={fields.get('Status', 'unavailable')[:512]}")
+          PY
       - run: cargo test
 
   audit:
