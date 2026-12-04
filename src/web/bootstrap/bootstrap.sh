@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Quartermaster client setup for an existing matching SPT installation.
+# Install only Convoy into an existing matching SPT installation.
+# Launch afterward, approve Convoy's in-game sync and restart if requested.
+# --archive accepts only a Convoy ZIP containing Convoy.dll and System.IO.Hashing.dll.
 # Run: bash quma-bootstrap.sh --spt-dir /path/to/SPT --dry-run
 # Then rerun without --dry-run and confirm, or use --yes for an approved plan.
 set -euo pipefail

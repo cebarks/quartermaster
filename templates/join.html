@@ -11,9 +11,10 @@
     </p>
     {% if !convoy_installed %}
     <div class="card" style="border-left: 3px solid var(--warning); margin-bottom: 1rem">
-        <p><strong>Note:</strong> The Convoy mod sync plugin is not installed on this server. New players will need to install mods manually.</p>
+        <p><strong>Note:</strong> The Convoy mod sync plugin is not installed on this server. Ask the administrator to install and enable Convoy before downloading bootstrap scripts.</p>
     </div>
     {% endif %}
+    <p class="text-muted text-sm">Client bootstrap requires an existing matching SPT/BepInEx installation and installs only the server's Convoy DLLs, not the full mod pack. With Convoy delivery configured and published, launch SPT, approve in-game sync, and restart if requested.</p>
     {% if let Some(error) = error %}
     <div class="alert alert-error">{{ error }}</div>
     {% endif %}

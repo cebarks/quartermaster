@@ -5,6 +5,7 @@
 use base64::Engine as _;
 use serde::Serialize;
 
+use crate::web::convoy_bootstrap::{build_convoy_bootstrap, CONVOY_BOOTSTRAP_FILES};
 use crate::web::error::WebError;
 use crate::web::state::AppState;
 
@@ -25,27 +26,38 @@ pub(crate) async fn for_instance(
     server_url: String,
 ) -> Result<BootstrapConfig, WebError> {
     let db = state.db.clone();
-    let convoy_installed = actix_web::web::block(move || db.lock().is_forge_mod_installed(2806))
+    let files = actix_web::web::block(move || {
+        let db = db.lock();
+        match db
+            .get_mod_by_forge_id(2806)?
+            .filter(|convoy| !convoy.disabled)
+        {
+            Some(convoy) => db.get_files_for_mod(convoy.id),
+            None => Ok(Vec::new()),
+        }
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    let dirs = state.dirs.clone();
+    // Validate the same ownership and layered-file contract as the download,
+    // without holding the database lock during scoped I/O or compression.
+    actix_web::web::block(move || build_convoy_bootstrap(&dirs, &files))
         .await
         .map_err(WebError::from)?
-        .map_err(WebError::from)?;
-    let mut required_files = Vec::new();
-    if state.fika_installed {
-        required_files.push("BepInEx/plugins/Fika/Fika.Core.dll");
-    }
-    if convoy_installed {
-        required_files.extend([
-            "BepInEx/plugins/Convoy/Convoy.dll",
-            "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
-        ]);
-    }
+        .map_err(|_| {
+            WebError::UnprocessableEntity(
+                "Convoy bootstrap is unavailable; install and enable Convoy with both required DLLs"
+                    .into(),
+            )
+        })?;
     Ok(BootstrapConfig {
         server_name,
         archive_url,
         server_url,
         spt_version: state.spt_info.spt_version.clone(),
         tarkov_version: state.spt_info.tarkov_version.clone(),
-        required_files,
+        required_files: CONVOY_BOOTSTRAP_FILES.to_vec(),
     })
 }
 
@@ -73,11 +85,11 @@ mod tests {
     fn config() -> BootstrapConfig {
         BootstrapConfig {
             server_name: "Untrusted '\nQUMA_BOOTSTRAP_PYTHON\n$(touch injected)".into(),
-            archive_url: "https://example.test/quma/join/mods.zip?code=fixture".into(),
+            archive_url: "https://example.test/quma/join/convoy.zip?code=fixture".into(),
             server_url: "https://example.test".into(),
             spt_version: "4.1.6".into(),
             tarkov_version: "0.16.9.40743".into(),
-            required_files: vec!["BepInEx/plugins/Fika/Fika.Core.dll"],
+            required_files: CONVOY_BOOTSTRAP_FILES.to_vec(),
         }
     }
 

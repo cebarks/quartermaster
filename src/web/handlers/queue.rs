@@ -402,7 +402,6 @@ pub(super) async fn drain_under_transition(
 
     // Regenerate convoy catalog after all operations
     state_clone.regenerate_convoy();
-    state_clone.mod_zip_cache.invalidate();
     state_clone.integrity_cache.invalidate();
 
     state.clear_fika_items();

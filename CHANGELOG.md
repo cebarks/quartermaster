@@ -4,8 +4,14 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking
+
+- Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
+
 ### Changed
 
+- Remove automatic full-mod-pack ZIP warmup/rebuilds and the retired `[setup_zip]` filtering settings (old TOML sections are accepted and ignored). Setup no longer offers a manual full-pack download; standalone bootstrap requires matching SPT/BepInEx and installs only the server's Convoy DLLs before in-game synchronization.
+- Make Linux and Windows bootstrap scripts Convoy-only installers, including offline ZIPs. Preserve launcher settings and transactional backups; launch SPT afterward, approve Convoy's in-game sync and restart if requested. Script generation refuses unavailable Convoy builds.
 - Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
 
 ### Fixed
@@ -13,6 +19,7 @@ All notable changes to Quartermaster will be documented in this file.
 - Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.
 - Coordinate mod/addon updates and their dependencies with server lifecycle and queue application. Safely unmount stopped managed runtimes before updates, leave them unmounted until Start, and refuse mounted unmanaged updates or unsafe/contending operations instead of exposing stale runtime bytes.
+- Restore Give Items search with current Fika by fetching the item catalogue from `/fika/api/data` instead of the retired `/fika/api/items` endpoint.
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.
 
 ## [0.6.0] - 2026-11-26

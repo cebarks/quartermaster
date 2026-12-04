@@ -10,8 +10,8 @@
 {% if external_url_configured %}
 <div class="card" style="margin-bottom: 1.5rem">
     <h3>Automatic Client Bootstrap</h3>
-    <p>These scripts install this instance's client mod pack{% if fika_installed %}, including its matching Fika client{% endif %}, and add the server to your current SPT launcher. No separate Fika Installer is needed.</p>
-    <p>Linux requires Bash and Python 3; Windows requires Windows PowerShell 5.1 or PowerShell 7. Your SPT/game installation and Linux Wine/Proton setup must already exist and match this server.</p>
+    <p>These scripts install only this server's Convoy client DLLs and add the server to your current SPT launcher, not Fika or the full mod pack. The server must have Convoy installed and enabled with its bootstrap DLLs available, and Convoy delivery configured and published for in-game sync.</p>
+    <p>Linux requires Bash and Python 3; Windows requires Windows PowerShell 5.1 or PowerShell 7. Your SPT/BepInEx and game installation must already exist and match this server; Linux Wine/Proton setup is also a prerequisite.</p>
     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem">
         <a href="/quma/setup/bootstrap.ps1" class="btn btn-sm">{% call icons::download() %}{% endcall %} PowerShell Script (Windows)</a>
         <a href="/quma/setup/bootstrap.sh" class="btn btn-sm btn-outline">{% call icons::download() %}{% endcall %} Bash Script (Linux)</a>
@@ -19,14 +19,12 @@
     <p>Review the downloaded script, then preview without changing your client. On Windows, the command below sets execution policy only for that PowerShell process; it does not change system policy or override organization policy:</p>
     <pre><code>bash quma-bootstrap.sh --spt-dir "/path/to/SPT" --dry-run
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\quma-bootstrap.ps1 -SptDir 'C:\Games\SPT' -DryRun</code></pre>
-    <p>Remove <code>--dry-run</code> / <code>-DryRun</code> and confirm to apply. Run from the SPT directory to omit the target argument. Existing editable mod configs and other launcher servers/profiles are preserved; replaced files are backed up under <code>.quma-bootstrap-backups/</code>. The pack can be large, so allow room for downloading, staging and backups.</p>
+    <p>Remove <code>--dry-run</code> / <code>-DryRun</code> and confirm to apply. Run from the SPT directory to omit the target argument. Existing editable mod configs and other launcher servers/profiles are preserved; replaced files are backed up under <code>.quma-bootstrap-backups/</code>. Then launch SPT, approve Convoy's in-game mod sync, and restart if requested. Bootstrap success does not mean the full mod pack has been synchronized.</p>
 </div>
 
 <div class="card" style="margin-bottom: 1.5rem">
-    <h3>Manual Alternative</h3>
-    <p>The same instance mod archive is available below. Manual extraction does not provide the bootstrap's configuration-preservation and backup checks.</p>
-    <a href="/quma/setup/mods.zip" class="btn btn-sm">{% call icons::download() %}{% endcall %} Download Client Mods</a>
-    <p>Add this address as a server in the SPT launcher:</p>
+    <h3>Server Connection</h3>
+    <p>If your launcher requires manual server configuration, use this address:</p>
     <code>{{ spt_server_url }}</code>
 </div>
 {% else %}

@@ -1,6 +1,7 @@
 pub mod api_auth;
 pub mod auth;
 pub(crate) mod bootstrap;
+pub mod convoy_bootstrap;
 pub mod csrf;
 pub mod error;
 pub mod flash;
@@ -8,7 +9,6 @@ pub mod handlers;
 pub mod install;
 pub mod integrity_cache;
 pub mod invite;
-pub mod mod_zip_cache;
 pub mod nav;
 pub mod proxy;
 pub mod proxy_metrics;
@@ -162,9 +162,9 @@ pub fn configure_app(
                     .route(web::post().to(handlers::join::join_submit)),
             )
             .service(
-                web::resource("/join/mods.zip")
+                web::resource("/join/convoy.zip")
                     .wrap(Governor::new(gov))
-                    .route(web::get().to(handlers::join::mod_archive)),
+                    .route(web::get().to(handlers::join::convoy_archive)),
             )
             .service(
                 web::resource("/join/bootstrap.sh")
@@ -177,9 +177,9 @@ pub fn configure_app(
                     .route(web::get().to(handlers::join::bootstrap_powershell)),
             )
             .service(
-                web::resource("/setup/mods.zip")
+                web::resource("/setup/convoy.zip")
                     .wrap(Governor::new(gov))
-                    .route(web::get().to(handlers::setup::setup_mods_zip)),
+                    .route(web::get().to(handlers::setup::setup_convoy_zip)),
             );
     } else {
         // Same routes without rate limiting (for tests)
@@ -195,7 +195,10 @@ pub fn configure_app(
             )
             .route("/join", web::get().to(handlers::join::join_page))
             .route("/join", web::post().to(handlers::join::join_submit))
-            .route("/join/mods.zip", web::get().to(handlers::join::mod_archive))
+            .route(
+                "/join/convoy.zip",
+                web::get().to(handlers::join::convoy_archive),
+            )
             .route(
                 "/join/bootstrap.sh",
                 web::get().to(handlers::join::bootstrap_bash),
@@ -205,8 +208,8 @@ pub fn configure_app(
                 web::get().to(handlers::join::bootstrap_powershell),
             )
             .route(
-                "/setup/mods.zip",
-                web::get().to(handlers::setup::setup_mods_zip),
+                "/setup/convoy.zip",
+                web::get().to(handlers::setup::setup_convoy_zip),
             );
     }
 
@@ -1519,12 +1522,6 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
         .build()
         .expect("failed to build proxy HTTP client");
 
-    let mod_zip_cache = crate::web::mod_zip_cache::ModZipCache::new(
-        dirs.clone(),
-        db_arc.clone(),
-        config_handle.clone(),
-    );
-
     // Initialize FikaClient if fika.jsonc exists and has an API key
     let fika_client = if fika_installed {
         let fika_config_path = crate::fika::config::fika_config_path(&dirs)?;
@@ -1624,7 +1621,6 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
         game_data,
         proxy_metrics: crate::web::proxy_metrics::ProxyMetrics::new(),
         proxy_client,
-        mod_zip_cache,
         log_level_counts,
         fika_client,
         fika_config_lock,
@@ -1633,9 +1629,6 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
         headless_service,
         sse_connections: std::sync::atomic::AtomicUsize::new(0),
     });
-
-    // Pre-warm mod ZIP cache in background
-    app_state.mod_zip_cache.invalidate();
 
     // Poll Forge + GitHub for mod updates and announce them (no-op without a webhook).
     crate::notify::spawn(

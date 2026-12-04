@@ -1025,6 +1025,73 @@ mod tests {
     }
 
     #[test]
+    fn configured_notifier_uses_public_proxy_authority() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+            external_url = "https://tarkov.example.com"
+            proxy_rewrite_http_host = "tarkov.example.com"
+            proxy_rewrite_http_paths = ["/client/notifier/channel/create"]
+            proxy_rewrite_direct_paths = []
+            "#,
+        )
+        .unwrap();
+        for (managed, expected) in [(false, "tarkov.example.com"), (true, "127.0.0.1:9190")] {
+            assert_eq!(
+                backend_rewrite_for_path(&cfg, "/client/notifier/channel/create", 6969, managed)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn notifier_metadata_rewrites_all_authorities() {
+        let channel = "0123456789abcdef01234567";
+        let metadata = serde_json::json!({
+            "err": 0,
+            "errmsg": null,
+            "data": {
+                "server": "127.0.0.1:6969",
+                "notifierServer": "https://127.0.0.1:6969/notifierServer/get/0123456789abcdef01234567",
+                "ws": "wss://127.0.0.1:6969/notifierServer/getwebsocket/0123456789abcdef01234567",
+                "channel_id": channel
+            }
+        });
+        let plain = serde_json::to_vec(&metadata).unwrap();
+        for authority in ["tarkov.example.com", "127.0.0.1:9190"] {
+            for compressed in [false, true] {
+                let input = if compressed {
+                    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(&plain).unwrap();
+                    encoder.finish().unwrap()
+                } else {
+                    plain.clone()
+                };
+                let rewritten = rewrite_backend_url(&input, authority).unwrap();
+                let decoded: serde_json::Value = if compressed {
+                    serde_json::from_reader(ZlibDecoder::new(rewritten.as_slice())).unwrap()
+                } else {
+                    serde_json::from_slice(&rewritten).unwrap()
+                };
+                assert_eq!(
+                    decoded,
+                    serde_json::json!({
+                        "err": 0,
+                        "errmsg": null,
+                        "data": {
+                            "server": authority,
+                            "notifierServer": format!("https://{authority}/notifierServer/get/{channel}"),
+                            "ws": format!("wss://{authority}/notifierServer/getwebsocket/{channel}"),
+                            "channel_id": channel
+                        }
+                    }),
+                    "authority={authority}, compressed={compressed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rewrite_replaces_loopback_origin() {
         let body = br#"{"backendUrl":"https://127.0.0.1:6969/api","ws":"wss://127.0.0.1:6969/ws"}"#;
         let result = rewrite_backend_url(body, "tarkov.example.com").unwrap();

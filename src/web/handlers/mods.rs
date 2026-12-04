@@ -1354,7 +1354,6 @@ async fn install_mod_from_url(
     let url_owned = url.to_string();
     let mod_name_task = mod_name.clone();
     let update_cache = state.update_cache.clone();
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let state_clone = state.clone();
 
     // ponytail: use 0 as placeholder forge_mod_id for URL installs
@@ -1388,7 +1387,6 @@ async fn install_mod_from_url(
                 tracing::info!(url = url_owned, "mod installed from URL successfully");
                 state_clone.refresh_svm();
                 update_cache.invalidate();
-                mod_zip_cache.invalidate();
                 state_clone.regenerate_convoy();
                 state_clone.clear_fika_items();
                 tasks.complete(task_id, "Mod installed from URL".to_string());
@@ -1663,7 +1661,6 @@ pub async fn install_mod(
     let mod_name = mod_info.name.clone();
     let mod_slug = mod_info.slug.clone();
     let update_cache = state.update_cache.clone();
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -1702,7 +1699,6 @@ pub async fn install_mod(
             Ok(()) => {
                 tracing::info!(mod_id, "mod installed successfully");
                 update_cache.invalidate();
-                mod_zip_cache.invalidate();
                 integrity_cache.invalidate();
                 if mod_id == crate::svm::SVM_FORGE_ID {
                     state_clone.refresh_svm();
@@ -1993,7 +1989,6 @@ pub async fn update_mod(
     let config = state.config_cloned();
     let version = version.clone();
     let update_cache = state.update_cache.clone();
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -2073,7 +2068,6 @@ pub async fn update_mod(
                 state_clone.refresh_svm();
                 tracing::info!(mod_db_id, "mod updated successfully");
                 update_cache.invalidate();
-                mod_zip_cache.invalidate();
                 integrity_cache.invalidate();
                 state_clone.clear_fika_items();
                 tasks.complete(task_id, "Mod updated successfully".to_string());
@@ -2148,7 +2142,6 @@ pub async fn remove_mod(
     .map_err(WebError::from)??;
 
     state.update_cache.invalidate();
-    state.mod_zip_cache.invalidate();
     state.integrity_cache.invalidate();
     state.regenerate_convoy();
     state.clear_fika_items();
@@ -2204,7 +2197,6 @@ pub async fn toggle_disable(
     .await
     .map_err(WebError::from)??;
 
-    state.mod_zip_cache.invalidate();
     state.integrity_cache.invalidate();
     state.regenerate_convoy();
     state.clear_fika_items();
@@ -2352,7 +2344,6 @@ pub async fn update_all_mods(
     let config = state.config_cloned();
     let installed = installed.clone();
     let update_cache = state.update_cache.clone();
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -2432,7 +2423,6 @@ pub async fn update_all_mods(
         state_clone.regenerate_convoy();
 
         update_cache.invalidate();
-        mod_zip_cache.invalidate();
         integrity_cache.invalidate();
 
         if success_count == total {
@@ -2945,7 +2935,6 @@ pub async fn install_addon(
     let version = version.clone();
     let addon_name = addon_info.name.clone();
     let addon_slug = addon_info.slug.clone();
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -2989,7 +2978,6 @@ pub async fn install_addon(
             Ok(_) => {
                 state_clone.clear_fika_items();
                 tasks.complete(task_id, "Addon installed successfully".to_string());
-                mod_zip_cache.invalidate();
                 integrity_cache.invalidate();
                 state_clone.regenerate_convoy();
             }
@@ -3150,7 +3138,6 @@ pub async fn update_addon(
     let version = latest_version.clone();
     let addon_name = addon.name.clone();
     let parent_mod_id = addon.parent_mod_id;
-    let mod_zip_cache = state.mod_zip_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -3201,7 +3188,6 @@ pub async fn update_addon(
             Ok(_) => {
                 state_clone.clear_fika_items();
                 tasks.complete(task_id, "Addon updated successfully".to_string());
-                mod_zip_cache.invalidate();
                 integrity_cache.invalidate();
                 state_clone.regenerate_convoy();
             }
@@ -3295,7 +3281,6 @@ pub async fn remove_addon(
     match result {
         Ok(_) => {
             set_flash(&session, "Addon removed successfully", FlashType::Success);
-            state.mod_zip_cache.invalidate();
             state.integrity_cache.invalidate();
             state.regenerate_convoy();
             state.clear_fika_items();
@@ -3380,7 +3365,6 @@ pub async fn toggle_addon_disable(
                 "Addon disabled successfully"
             };
             set_flash(&session, msg, FlashType::Success);
-            state.mod_zip_cache.invalidate();
             state.integrity_cache.invalidate();
             state.regenerate_convoy();
             state.clear_fika_items();

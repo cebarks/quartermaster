@@ -403,38 +403,6 @@ fn default_restart_required() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SetupZipConfig {
-    #[serde(default = "default_true")]
-    pub exclude_server_files: bool,
-
-    #[serde(default = "default_true")]
-    pub exclude_non_essential: bool,
-
-    #[serde(default)]
-    pub exclude_patterns: Vec<String>,
-
-    #[serde(default)]
-    pub include_patterns: Vec<String>,
-}
-
-impl Default for SetupZipConfig {
-    fn default() -> Self {
-        Self {
-            exclude_server_files: true,
-            exclude_non_essential: true,
-            exclude_patterns: Vec::new(),
-            include_patterns: Vec::new(),
-        }
-    }
-}
-
-impl SetupZipConfig {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BackupConfig {
     #[serde(default = "default_auto_backup")]
     pub auto_backup: bool,
@@ -1013,10 +981,6 @@ pub struct Config {
     pub backup: BackupConfig,
 
     #[serde(default)]
-    #[serde(skip_serializing_if = "SetupZipConfig::is_default")]
-    pub setup_zip: SetupZipConfig,
-
-    #[serde(default)]
     #[serde(skip_serializing_if = "ScannerGuardConfig::is_default")]
     pub scanner_guard: ScannerGuardConfig,
 
@@ -1094,7 +1058,6 @@ impl Default for Config {
             convoy: None,
             logging: LoggingConfig::default(),
             backup: BackupConfig::default(),
-            setup_zip: SetupZipConfig::default(),
             scanner_guard: ScannerGuardConfig::default(),
             tls_enabled: true,
             tls_cert: None,
@@ -2158,54 +2121,25 @@ format = "text"
     }
 
     #[test]
-    fn setup_zip_config_defaults() {
-        let config: Config = toml::from_str("").expect("empty config");
-        assert!(config.setup_zip.exclude_server_files);
-        assert!(config.setup_zip.exclude_non_essential);
-        assert!(config.setup_zip.exclude_patterns.is_empty());
-        assert!(config.setup_zip.include_patterns.is_empty());
-    }
-
-    #[test]
-    fn setup_zip_config_deserialization() {
-        let toml_str = r#"
+    fn retired_setup_zip_configuration_still_loads() {
+        let config: Config = toml::from_str(
+            r#"
+web_port = 9290
 [setup_zip]
 exclude_server_files = false
 exclude_non_essential = false
-exclude_patterns = ["**/*.pdb", "BepInEx/plugins/debug/**"]
-include_patterns = ["user/mods/special/**"]
-"#;
-        let config: Config = toml::from_str(toml_str).expect("should parse");
-        assert!(!config.setup_zip.exclude_server_files);
-        assert!(!config.setup_zip.exclude_non_essential);
-        assert_eq!(
-            config.setup_zip.exclude_patterns,
-            vec!["**/*.pdb", "BepInEx/plugins/debug/**"]
-        );
-        assert_eq!(
-            config.setup_zip.include_patterns,
-            vec!["user/mods/special/**"]
-        );
-    }
-
-    #[test]
-    fn setup_zip_config_skip_serializing_when_default() {
-        let config = Config::default();
-        let serialized = toml::to_string_pretty(&config).unwrap();
+exclude_patterns = ["**/*.pdb"]
+include_patterns = ["private/**"]
+"#,
+        )
+        .expect("retired setup_zip must not break existing installations");
+        assert_eq!(config.web_port, 9290);
         assert!(
-            !serialized.contains("[setup_zip]"),
-            "default setup_zip should not be serialized"
+            !toml::to_string_pretty(&config)
+                .unwrap()
+                .contains("[setup_zip]"),
+            "retired settings must be ignored, not saved again"
         );
-    }
-
-    #[test]
-    fn setup_zip_config_roundtrip() {
-        let mut config = Config::default();
-        config.setup_zip.exclude_server_files = false;
-        config.setup_zip.exclude_patterns = vec!["**/*.pdb".to_string()];
-        let serialized = toml::to_string_pretty(&config).unwrap();
-        let reloaded: Config = toml::from_str(&serialized).unwrap();
-        assert_eq!(config.setup_zip, reloaded.setup_zip);
     }
 
     #[test]
