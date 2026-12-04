@@ -8,6 +8,7 @@ pub mod runtime;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) use reconcile::destroy_private_overlay;
+pub(crate) use reconcile::provisioning_preflight;
 pub(crate) use reconcile::resume_overlay_retirement;
 pub use reconcile::{check_private_overlay, reconcile_private_overlay, ReconcileReport};
 
@@ -171,6 +172,7 @@ pub struct PolicyFile {
     pub excluded: bool,
     pub hash: Option<String>,
     pub size: Option<i64>,
+    pub legacy_pending: bool,
 }
 
 /// A single SQLite read transaction captures group, mod, addon and file state.
@@ -180,6 +182,17 @@ pub struct PolicySnapshot {
 }
 
 impl PolicySnapshot {
+    /// Tracked, included direct Managed dependencies only; no vanilla directory walk.
+    pub(crate) fn managed_dependencies(&self) -> impl Iterator<Item = (&PathBuf, &PolicyFile)> {
+        self.files.iter().filter_map(|(path, file)| {
+            let name = path.to_str()?;
+            (!file.excluded
+                && name.starts_with("EscapeFromTarkov_Data/Managed/")
+                && crate::convoy::catalog::is_client_path(name))
+            .then_some((path, file))
+        })
+    }
+
     pub fn load(db: &Database) -> Result<Self> {
         let tx = db.begin_transaction()?;
         let groups: HashMap<_, _> = db
@@ -217,13 +230,14 @@ impl PolicySnapshot {
                 _ => bail!("ambiguous file ownership"),
             };
             let excluded = *mods.get(&owner).context("orphaned file owner")?;
-            if let Some(previous) = files.get(&path) {
+            if let Some(previous) = files.get_mut(&path) {
                 if previous.excluded != excluded
                     || previous.hash != file.file_hash
                     || previous.size != file.file_size
                 {
                     bail!("conflicting owners for tracked client path");
                 }
+                previous.legacy_pending |= file.legacy_pending;
             } else {
                 files.insert(
                     path,
@@ -231,6 +245,7 @@ impl PolicySnapshot {
                         excluded,
                         hash: file.file_hash,
                         size: file.file_size,
+                        legacy_pending: file.legacy_pending,
                     },
                 );
             }

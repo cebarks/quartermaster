@@ -1443,14 +1443,18 @@ mod startup_tests {
         let db = crate::db::Database::open(&dirs.db_path()).unwrap();
         assert_eq!(db.pending_file_rehashes().unwrap().len(), 1);
         let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
-        super::prepare_mod_files_for_startup(
-            db.clone(),
-            &dirs,
-            &crate::config::Config::default(),
-            None,
-        )
-        .await
-        .unwrap();
+        let config = crate::config::Config {
+            server_host: Some("127.0.0.1".into()),
+            server_port: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::server_detect::resolve_server_addr(&config, &dirs),
+            ("127.0.0.1".to_owned(), 0)
+        );
+        super::prepare_mod_files_for_startup(db.clone(), &dirs, &config, None)
+            .await
+            .unwrap();
 
         let db = db.lock();
         let files = db.get_files_for_mod(mod_id).unwrap();

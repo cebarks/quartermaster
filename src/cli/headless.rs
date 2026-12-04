@@ -22,6 +22,17 @@ impl std::error::Error for ClientInRaidError {}
 
 #[derive(Subcommand)]
 pub enum HeadlessAction {
+    /// Inspect a running/stopped client or backfill a stopped client's private payload
+    Prepare {
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        client: u32,
+        /// Read-only: do not create a lock, receipt or payload
+        #[arg(long)]
+        check: bool,
+        /// Rehash all placed files instead of using cached evidence
+        #[arg(long)]
+        full: bool,
+    },
     /// Reconcile tracked headless exclusions offline (never stops or starts clients)
     ReconcileExclusions {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
@@ -240,7 +251,19 @@ impl HeadlessApiClient {
     }
 }
 
-pub async fn run(action: &HeadlessAction, dirs: &crate::dirs::QumaDirs) -> Result<()> {
+pub async fn run(
+    action: &HeadlessAction,
+    dirs: &crate::dirs::QumaDirs,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
+    if let HeadlessAction::Prepare {
+        client,
+        check,
+        full,
+    } = action
+    {
+        return cmd_prepare(dirs, config_path, *client, *check, *full).await;
+    }
     if let HeadlessAction::ReconcileExclusions { client, check } = action {
         return cmd_reconcile_exclusions(dirs, *client, *check).await;
     }
@@ -270,8 +293,52 @@ pub async fn run(action: &HeadlessAction, dirs: &crate::dirs::QumaDirs) -> Resul
         HeadlessAction::Rename { client, name } => cmd_rename(&api, *client, name).await,
         HeadlessAction::Logs { client, follow } => cmd_logs(&api, *client, *follow).await,
         HeadlessAction::Rebuild => cmd_rebuild(&api).await,
-        HeadlessAction::ReconcileExclusions { .. } => bail!("offline command dispatch invariant"),
+        HeadlessAction::ReconcileExclusions { .. } | HeadlessAction::Prepare { .. } => {
+            bail!("offline command dispatch invariant")
+        }
     }
+}
+
+async fn cmd_prepare(
+    dirs: &crate::dirs::QumaDirs,
+    config_path: Option<&std::path::Path>,
+    client: u32,
+    check: bool,
+    full: bool,
+) -> Result<()> {
+    use crate::headless::{
+        exclusions::{lifecycle, runtime, PolicySnapshot},
+        provisioning::VerificationMode,
+    };
+    let mode = if full {
+        VerificationMode::Full
+    } else {
+        VerificationMode::Cached
+    };
+    let guard = if check {
+        None
+    } else {
+        Some(lifecycle::acquire(dirs, client)?)
+    };
+    let path = crate::config::Config::resolve_path(config_path, Some(&dirs.root));
+    let config = crate::config::Config::load_read_only_with_env(&path)?;
+    let (host, port) = crate::server_detect::resolve_server_addr(&config, dirs);
+    let spt = crate::spt::server::SptClient::new(&host, port)?;
+    let db = crate::db::Database::open_read_only(&dirs.db_path())?;
+    let policy = PolicySnapshot::load(&db)?;
+    let manager = crate::container::ContainerManager::new(30)?;
+    if let Some(guard) = guard {
+        runtime::prepare_stopped_client_with_mode(
+            &manager, dirs, &spt, policy, client, guard, mode,
+        )
+        .await?;
+        println!("Private preparation completed for client {client}");
+    } else {
+        let report =
+            runtime::check_preparation_client(&manager, dirs, &spt, policy, client, mode).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    Ok(())
 }
 
 async fn cmd_reconcile_exclusions(
@@ -299,7 +366,7 @@ async fn cmd_reconcile_exclusions(
     // No config/API token/profile/Forge construction is needed for inspection.
     let manager = crate::container::ContainerManager::new(30)?;
     let report = if let Some(guard) = guard {
-        runtime::prepare_stopped_client(&manager, dirs, policy, client, guard).await?
+        runtime::reconcile_stopped_exclusions(&manager, dirs, policy, client, guard).await?
     } else {
         runtime::check_stopped_client(&manager, dirs, policy, client).await?
     };

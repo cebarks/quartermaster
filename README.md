@@ -135,6 +135,8 @@ Interrupted-update recovery and necessary legacy disabled-file migration run bef
 
 Mod groups marked `exclude_headless` are reconciled in each managed client's private overlay before its next safe first boot, start, restart or recovery. Saving a group does not interrupt a running client. Player/server payloads and per-client configuration are not removed; re-inclusion uses verified current published files rather than an obsolete quarantined copy.
 
+Cold preparation also copies effective published plugins, patchers, already tracked direct `EscapeFromTarkov_Data/Managed/*.dll` dependencies, and missing configuration defaults into the private client upper, and verifies SPT bundle CRC/size before placing each bundle in its cache. Managed DLLs must have recorded XXH3-128 and size evidence matching the current canonical bytes; vanilla, untracked, and nested-tree DLLs are not exported. Preparation stays additive and preserves existing private config; explicit full overlay/Wine-prefix rebuilds remain destructive. An incomplete inventory or conflicting private file prevents start instead of overwriting user data; retry after resolving the conflict. Both `SPT_Runtime/` and legacy `SPT/` layouts are supported. Running clients are not rewritten on observation ticks; see [headless preparation and exclusions](docs/headless-exclusions.md) for the stopped-client diagnostic.
+
 For an already stopped original managed client, inspect or apply policy offline:
 
 ```sh
@@ -226,7 +228,7 @@ Single Rust binary — the CLI and actix-web server share the same codebase.
 | `src/fika/` | Fika API client, fika.jsonc config, headless session stats |
 | `src/spt/` | SPT directory interaction, archive extraction, profiles, game data |
 | `src/client/` | Fika headless client supervisor and convergence |
-| `src/headless/` | Headless client service layer (scaling, lifecycle, operation tracking) |
+| `src/headless/` | Headless service, guarded private preparation and exclusion reconciliation |
 | `src/svm/` | Server Value Modifier browsing and configuration |
 | `src/config_mgmt/` | Git-backed mod config history and diffing |
 | `src/ops.rs` | Core mod operations (install/update/remove) |
@@ -236,7 +238,6 @@ Single Rust binary — the CLI and actix-web server share the same codebase.
 | `src/convoy/` | Convoy mod distribution catalog, downloads, and migration |
 | `src/container.rs` | Podman container management |
 | `src/dirs.rs` | Directory layout resolution (`QumaDirs`) with legacy migration |
-| `src/headless_sync.rs` | Fika headless file sync to client overlays |
 | `src/numa.rs` | NUMA-aware container CPU pinning |
 | `src/logging/` | Structured logging (console, file, SQLite, SSE broadcast) |
 | `src/config.rs` | Config types, TOML serialization, `QUMA_*` env overrides |

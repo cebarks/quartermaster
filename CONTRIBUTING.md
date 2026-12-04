@@ -40,6 +40,19 @@ just test                       # run all tests
 cargo test <test_name>          # run a specific test
 ```
 
+The ordinary Linux test suite includes real native container fixtures. Run it only
+in an approved, capable environment with working local Podman and its OCI runtime
+and overlay helpers, `unshare` (util-linux), `ip` (iproute2), a C compiler and libc
+development files for the normal dynamic toolchain, `ldd`, and `tar`. The fixtures
+also require Linux namespace/private-mount capabilities and the ability to create
+an actual character-device 0:0 overlay whiteout. Missing capabilities fail visibly;
+these tests are not silently skipped. This is not an instruction to change host
+security policy to make them run.
+
+The native fixtures use a synthetic observer, not real Wine or EFT. Passing them
+does not qualify gameplay, host-rootless operation, or quota enforcement. Manual
+project validation gates remain required.
+
 Write tests for new features and bug fixes. Integration tests often provide more value than unit tests.
 
 ### Security audits

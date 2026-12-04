@@ -133,7 +133,7 @@ impl ClientSupervisor {
         self.config.read().headless.clone()
     }
 
-    async fn tick(&self) -> anyhow::Result<()> {
+    pub(crate) async fn tick(&self) -> anyhow::Result<()> {
         // Reload config from disk so out-of-band changes (e.g. CLI scale) are picked up.
         // This is the same Arc the web UI reads, so both stay in sync.
         match Config::load_with_env(&self.config_path) {
@@ -299,6 +299,7 @@ impl ClientSupervisor {
             crate::headless::exclusions::runtime::prepare_stopped_client(
                 &self.container_mgr,
                 &self.dirs,
+                &self.spt_client,
                 policy,
                 index,
                 guard.clone(),
@@ -703,9 +704,15 @@ async fn exit_watcher_loop(
         let restart = async {
             let guard = crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index)?;
             let policy = crate::headless::exclusions::lifecycle::current_policy(&ctx.db)?;
+            let (host, port) = {
+                let config = ctx.config.read();
+                crate::server_detect::resolve_server_addr(&config, &ctx.dirs)
+            };
+            let spt = SptClient::new(&host, port)?;
             crate::headless::exclusions::runtime::prepare_stopped_client(
                 &ctx.container_mgr,
                 &ctx.dirs,
+                &spt,
                 policy,
                 index,
                 guard.clone(),

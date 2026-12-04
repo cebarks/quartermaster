@@ -78,6 +78,13 @@ fn generation(dirs: &QumaDirs, client: u32) -> Result<Generation> {
         upper_proof: proof::read(&Scope::open(&dirs.headless_upper(client))?)?,
     })
 }
+
+/// Snapshot read-only generation proofs and journal identity across a diagnostic.
+pub(crate) fn diagnostic_generation(dirs: &QumaDirs, client: u32) -> Result<Vec<u8>> {
+    let root = Scope::open(&dirs.root)?;
+    let journal = load(&root, client)?;
+    Ok(serde_json::to_vec(&(generation(dirs, client)?, journal))?)
+}
 struct Scope {
     dir: Dir,
     scoped: ScopedDir,
@@ -708,6 +715,22 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
     }
     Ok((j, actions))
 }
+/// Read-only prerequisite before private seeding; never adopt old journal entries.
+pub(crate) fn provisioning_preflight(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+) -> Result<std::collections::BTreeSet<PathBuf>> {
+    let (journal, _) = plan(dirs, policy, client)?;
+    Ok(policy
+        .files
+        .iter()
+        .filter(|(_, f)| f.excluded)
+        .map(|(p, _)| p.clone())
+        .chain(journal.entries.keys().cloned())
+        .collect())
+}
+
 fn published(dirs: &QumaDirs, path: &Path, p: &super::PolicyFile) -> Result<Vec<u8>> {
     let text = path.to_str().context("non UTF8 path")?;
     let resolved = dirs.resolve_mod_file(text);

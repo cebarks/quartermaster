@@ -28,6 +28,7 @@ pub struct TestAppBuilder {
     api_token: Option<String>,
     proxy_auth: bool,
     nested_layout: bool,
+    headless_service: bool,
 }
 
 impl TestAppBuilder {
@@ -41,6 +42,7 @@ impl TestAppBuilder {
             api_token: None,
             proxy_auth: false,
             nested_layout: false,
+            headless_service: false,
         }
     }
 
@@ -91,6 +93,12 @@ impl TestAppBuilder {
 
     pub fn with_nested_layout(mut self) -> Self {
         self.nested_layout = true;
+        self
+    }
+
+    /// Opt in to a real service wired to the test process's disposable Docker socket.
+    pub fn with_headless_service(mut self) -> Self {
+        self.headless_service = true;
         self
     }
 
@@ -203,6 +211,26 @@ impl TestAppBuilder {
         let log_level_counts = Arc::new(parking_lot::RwLock::new(
             db_arc.lock().log_counts_by_level().unwrap_or_default(),
         ));
+        let container_mgr = self
+            .headless_service
+            .then(|| Arc::new(spt_quartermaster::container::ContainerManager::new(1).unwrap()));
+        let headless_service = container_mgr.as_ref().map(|mgr| {
+            let states = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+            spt_quartermaster::headless::HeadlessService::new(
+                (**mgr).clone(),
+                config_arc.clone(),
+                config_path.clone(),
+                Arc::new(parking_lot::Mutex::new(())),
+                Arc::new(dirs.clone()),
+                db_arc.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                states,
+                None,
+                Arc::new(parking_lot::Mutex::new(())),
+                forge.clone(),
+                events_tx.clone(),
+            )
+        });
         let app_state = web::Data::new(AppState {
             db: db_arc.clone(),
             forge,
@@ -220,12 +248,12 @@ impl TestAppBuilder {
             events: events_tx,
             log_broadcast: Arc::new(spt_quartermaster::logging::LogBroadcast::new(1000)),
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
-            container_mgr: None,
+            container_mgr,
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fika_installed: false,
             fika_client: None,
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
-            headless_service: None,
+            headless_service,
             fika_items: Arc::new(parking_lot::Mutex::new(None)),
             svm: Arc::new(parking_lot::RwLock::new(None)),
             server_transition: Arc::new(parking_lot::Mutex::new(None)),

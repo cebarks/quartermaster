@@ -22,7 +22,7 @@ Native SQLite reader-lock and existing-SHM bookkeeping is allowed. Quma migratio
 
 ## Resource lifetime and callers
 
-Parking deliberately retains one descriptor per successfully raw-opened MAIN, including calls that later refuse. The two current publisher startup readers normally retain two descriptors per daemon startup; the offline reconciliation command is the other production caller. The registry is **not intrinsically bounded**. Do not move this API into a request loop or repeatedly retry it without a lifetime/resource design review. There is no safe generic “clear registry” operation while SQLite connections remain open.
+Parking deliberately retains one descriptor per successfully raw-opened MAIN, including calls that later refuse. The current publisher startup readers normally retain two descriptors per daemon startup; offline headless preparation and exclusion-reconciliation commands are the other production callers. Each CLI retains its validation descriptors until that CLI process exits. The registry is **not intrinsically bounded**. Do not move this API into a request loop or repeatedly retry it without a lifetime/resource design review. There is no safe generic “clear registry” operation while SQLite connections remain open.
 
 ## Startup diagnostics
 

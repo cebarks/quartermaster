@@ -163,7 +163,7 @@ async fn main() -> Result<()> {
         Command::Headless { action } => {
             init_early_logging(&cli, &reload_handles);
             let dirs = dirs::QumaDirs::detect(cli.effective_quma_dir(), None)?;
-            cli::headless::run(action, &dirs).await
+            cli::headless::run(action, &dirs, cli.config.as_deref()).await
         }
         Command::Spt { action } => {
             let ctx = init_context(&cli, &reload_handles)?;
