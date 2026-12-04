@@ -116,9 +116,17 @@ Expected: all new and existing database tests pass. In particular all four origi
 Run: `cargo test --offline --lib convoy::publisher`
 Expected: new startup/logging tests and existing publisher suite pass. Save the observed wiring RED and GREEN outputs.
 
-- [ ] **Step 3: Final gates and changelog.** Run `just fmt`, `just clippy`, `just check`, full `cargo test --offline`, and `just lint`. Generate `CHANGELOG.md` via `just changelog` and inspect the diff so unrelated new-main release notes are preserved. If the generated entry requires the feature commit to exist, run it after Task 1 and before this commit. Run the documentation audit skill. Commit the tripwire, tests and changelog as one green slice.
+- [x] **Step 3: Final gates and changelog.** Run `just fmt`, `just clippy`, `just check`, full `cargo test --offline`, and `just lint`. Generate `CHANGELOG.md` via `just changelog` and inspect the diff so unrelated new-main release notes are preserved. If the generated entry requires the feature commit to exist, run it after Task 1 and before this commit. Run the documentation audit skill. Commit the tripwire, tests and changelog as one green slice.
 
-- [ ] **Step 4: Independent whole-branch review and handoff.** Review the full branch against the spec, recorded RED/GREEN evidence, existing security checks and Review Focus. Address confirmed important findings with tests and rerun the full gates. Record commit IDs, full-suite result and saved trace paths. Do not merge, push, release or deploy as part of this authorization. Leave the fix branch/worktree ready for the user's integration decision.
+- [x] **Step 4: Independent whole-branch review and handoff.** Review the full branch against the spec, recorded RED/GREEN evidence, existing security checks and Review Focus. Address confirmed important findings with tests and rerun the full gates. Record commit IDs, full-suite result and saved trace paths. Do not merge, push, release or deploy as part of this authorization. Leave the fix branch/worktree ready for the user's integration decision.
+
+## Completion record
+
+- Implementation commits: `74871e8f` (lock-safe opener) and `b4b619e1` (startup tripwire and inode-local audit). The original exclusion/opener test module remains byte-identical to base `4f01f00a`.
+- Fresh final `just fmt`, `just clippy`, `just check`, `cargo test --offline` and `just lint` passed. Full suite: **2,248 passed, 0 failed, 11 ignored across 28 targets**. Targeted database/publisher suites: 176/0 and 16/0. No new warning messages versus the first slice.
+- Independent fresh-context whole-branch review of `4f01f00a..b4b619e1`: no Critical, Important or Minor findings. All five source hashes still match the verified/reviewed source; this closure changes documentation only.
+- Saved evidence: `.superpowers/sdd/2026-12-03-sqlite-lock-safe-readonly-open/`. Complete review: `final-review.md`; final gates: `final-*.log` and `final-verified-summary.json`; corrected-source summary: `task2-verified-summary.json`; parking/audit syscall traces: `fdinfo-*.strace`. Actual RED/GREEN logs and the kernel probe remain alongside them. The ignored evidence workspace is retained for inspection rather than destroyed.
+- Branch and worktree retained for integration. No production database, service/client lifecycle, mount, merge, push, release or deployment operation was performed. Phase 7 remains separately authorized.
 
 ## Phase 7: Release and Mars remediation — NOT AUTHORIZED
 
