@@ -123,6 +123,42 @@ class AuditCliTests(unittest.TestCase):
                 self.assertIn(vulnerability["advisory"]["id"], result.stdout)
                 self.assertIn("1 blocked", result.stdout)
 
+    def test_cookie_nonforking_exception_is_visible_and_succeeds(self):
+        cookie = finding(name="cookie", version="0.16.2", advisory="RUSTSEC-2026-0594")
+        result = self.audit(report([cookie]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Accepted (not applicable: no fork-without-exec)", result.stdout)
+        self.assertIn("RUSTSEC-2026-0594", result.stdout)
+        self.assertIn("cookie 0.16.2", result.stdout)
+        self.assertIn("1 accepted, 0 blocked", result.stdout)
+
+    def test_cookie_exception_is_scoped_to_exact_identity(self):
+        changes = [
+            {"version": "0.16.3"},
+            {"version": "0.18.2"},
+            {"source": "git+https://example.invalid/cookie"},
+            {"source": None},
+            {"name": "other-package"},
+            {"advisory": "RUSTSEC-2026-9999"},
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                identity = dict(name="cookie", version="0.16.2", advisory="RUSTSEC-2026-0594")
+                identity.update(change)
+                result = self.audit(report([finding(**identity)]))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("0 accepted, 1 blocked", result.stdout)
+
+    def test_both_exceptions_do_not_hide_an_additional_finding(self):
+        accepted = [finding(), finding(name="cookie", version="0.16.2", advisory="RUSTSEC-2026-0594")]
+        result = self.audit(report(accepted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 accepted, 0 blocked", result.stdout)
+        result = self.audit(report(accepted + [finding(name="other-package")]))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("2 accepted, 1 blocked", result.stdout)
+        self.assertIn("Blocked", result.stdout)
+
     def test_exception_does_not_hide_an_additional_finding(self):
         result = self.audit(report([finding(), finding(name="rustls", version="0.23.42", advisory="RUSTSEC-2026-0285")]))
         self.assertEqual(result.returncode, 1, result.stderr)

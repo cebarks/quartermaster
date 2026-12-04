@@ -1,5 +1,5 @@
 [advisories]
 ignore = [
     # Keep advisory-wide ignores empty, including in .cargo/audit.toml.
-    # The version-scoped h2 risk acceptance lives in scripts/audit.py.
+    # Version- and source-scoped h2/cookie exceptions live in scripts/audit.py.
 ]
