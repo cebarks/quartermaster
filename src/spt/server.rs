@@ -178,6 +178,13 @@ impl SptClient {
 }
 
 #[cfg(test)]
+pub(crate) fn test_client(base_url: String) -> Result<SptClient> {
+    let mut client = SptClient::new("127.0.0.1", 6969)?;
+    client.base_url = base_url;
+    Ok(client)
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 //! Real private Podman storage + service, real native FUSE; no existing client.
 #![allow(clippy::unwrap_used)]
 use crate::{
-    container::{ContainerManager, CreateContainerOpts, OverlayMount},
+    container::{ContainerManager, CreateContainerOpts, SelinuxLabel, VolumeMount},
     db::Database,
     dirs::QumaDirs,
 };
@@ -56,17 +56,19 @@ fn native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspe
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let manager = ContainerManager::new(1).unwrap();
+            let transition = crate::server_transition::acquire(&dirs).await.unwrap();
             let guard = Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1).unwrap());
             let opts = CreateContainerOpts {
                 name: "fika-headless-1".into(),
                 image: "localhost/quma-task2-fixture:latest".into(),
                 env: vec![],
-                volumes: vec![],
-                overlay_mounts: vec![OverlayMount {
-                    lower_dir: dirs.headless_base.clone(),
-                    upper_dir: dirs.headless_upper(1),
-                    work_dir: dirs.headless_work(1),
+                volumes: vec![VolumeMount {
+                    host_path: dirs.headless_runtime(1),
+                    container_path: "/opt/tarkov".into(),
+                    read_only: false,
+                    selinux: SelinuxLabel::Private,
                 }],
+                overlay_mounts: vec![],
                 ports: vec![],
                 labels: vec![
                     ("quma.managed-by".into(), "quartermaster-clients".into()),
@@ -80,32 +82,61 @@ fn native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspe
                 cpuset_mems: None,
                 network_mode: Some("none".into()),
             };
-            let created =
-                super::runtime::create_owned_client(&manager, &dirs, 1, opts, guard.clone())
-                    .await
-                    .unwrap();
-            let info = manager.inspect("fika-headless-1").await.unwrap();
-            assert!(
-                info.host_config
+            let result = super::runtime::create_owned_client(
+                &manager,
+                &dirs,
+                1,
+                opts,
+                super::PolicySnapshot::load(&db).unwrap(),
+                guard.clone(),
+                transition.clone(),
+            )
+            .await;
+            let native = manager.inspect("fika-headless-1").await;
+            let created = result.unwrap_or_else(|error| {
+                panic!(
+                    "native creation failed: {error:#}; binds={:?}; mounts={:?}",
+                    native
+                        .as_ref()
+                        .ok()
+                        .and_then(|info| info.host_config.as_ref())
+                        .and_then(|host| host.binds.as_ref()),
+                    native.as_ref().ok().and_then(|info| info.mounts.as_ref())
+                )
+            });
+            let info = native.unwrap();
+            let missing_bindings = info
+                .host_config
+                .as_ref()
+                .unwrap()
+                .binds
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+                && info
+                    .host_config
                     .as_ref()
                     .unwrap()
-                    .binds
+                    .mounts
                     .as_ref()
-                    .is_none_or(Vec::is_empty),
-                "native fixture must exercise empty preboot bindings"
-            );
-            assert!(
-                super::runtime::inspect_stopped_client(&manager, &dirs, 1)
-                    .await
-                    .is_err(),
-                "existing-container inspection must remain strict"
-            );
+                    .is_none_or(Vec::is_empty)
+                && info.mounts.as_ref().is_none_or(Vec::is_empty);
+            let inspected = super::runtime::inspect_stopped_client(&manager, &dirs, 1).await;
+            if missing_bindings {
+                assert!(
+                    inspected.is_err(),
+                    "existing-container inspection must not borrow creation authority"
+                );
+            } else {
+                inspected.unwrap();
+            }
             super::runtime::prepare_created_client(
                 &manager,
                 &dirs,
                 super::PolicySnapshot::load(&db).unwrap(),
                 1,
+                false,
                 created,
+                |_| Ok(()),
             )
             .await
             .unwrap();
@@ -187,6 +218,14 @@ fn native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspe
         std::fs::read_to_string(tmp.path().join("podman.log")).unwrap()
     );
     let out=Command::new(std::env::current_exe().unwrap()).args(["--exact","headless::exclusions::native_tests::native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspection","--nocapture"]).env("QUMA_NATIVE_TASK2_ROOT",tmp.path()).env("DOCKER_HOST",format!("unix://{}",socket.display())).output().unwrap();
+    let dirs = QumaDirs::from_root(tmp.path().join("installation"));
+    if let Err(error) = dirs.headless_overlay_mount(1).unmount() {
+        let preserved = tmp.keep();
+        panic!(
+            "native fixture unmount failed; preserving {}: {error:#}",
+            preserved.display()
+        );
+    }
     assert!(
         out.status.success(),
         "native creation: {}\n{}\nservice: {}",

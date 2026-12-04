@@ -414,7 +414,7 @@ fn destroy_private_overlay_with(
     save(&state, &j)
 }
 
-fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
+pub(super) fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
     // A retry of a partially removed generation may have lost either directory.
     let resolve = |p: PathBuf| -> Result<PathBuf> {
         match p.canonicalize() {
@@ -426,7 +426,7 @@ fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
     let upper = resolve(dirs.headless_upper(client))?;
     let work = resolve(dirs.headless_work(client))?;
     // mountinfo escapes spaces/backslashes; reject ambiguous option delimiters up front.
-    for p in [&upper, &work, &dirs.headless_base] {
+    for p in [&upper, &work, &dirs.headless_base, &dirs.mod_overlay()] {
         if p.to_string_lossy()
             .chars()
             .any(|c| matches!(c, ':' | ',' | '\\' | '\n' | ' '))
@@ -481,6 +481,39 @@ fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
     }
     Ok(())
 }
+/// Read-only equivalent of the two lower layers used by the native headless view.
+/// A shared whiteout or opaque ancestor must stop lookup before the clean base.
+struct HeadlessLower {
+    shared: Scope,
+    base: Scope,
+}
+impl HeadlessLower {
+    fn open(dirs: &QumaDirs) -> Result<Self> {
+        Ok(Self {
+            shared: Scope::open(&dirs.mod_overlay())?,
+            base: Scope::open(&dirs.headless_base)?,
+        })
+    }
+    fn validate(&self, path: &Path) -> Result<()> {
+        self.shared.validate(path)?;
+        self.base.validate(path)
+    }
+    fn data(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let shared = self.shared.data(path)?;
+        if shared.is_some() || self.shared.scoped.blocks_lower_layer(path)? {
+            return Ok(shared);
+        }
+        self.base.data(path)
+    }
+    fn identity(&self, path: &Path) -> Result<Option<Identity>> {
+        let shared = self.shared.identity(path)?;
+        if shared.is_some() || self.shared.scoped.blocks_lower_layer(path)? {
+            return Ok(shared);
+        }
+        self.base.identity(path)
+    }
+}
+
 #[derive(Clone)]
 struct Action {
     path: PathBuf,
@@ -493,7 +526,7 @@ struct Action {
 }
 fn restoration_destination(
     upper: &Scope,
-    lower: &Scope,
+    lower: &HeadlessLower,
     path: &Path,
     up: &Option<Vec<u8>>,
     entry: &Entry,
@@ -541,6 +574,7 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
         bail!("private headless reconciliation requires the managed directory layout");
     }
     let backing = [
+        dirs.mod_overlay().canonicalize()?,
         dirs.headless_base.canonicalize()?,
         dirs.headless_upper(client).canonicalize()?,
         dirs.headless_work(client).canonicalize()?,
@@ -559,7 +593,7 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
     let root = Scope::open(&dirs.root)?;
     root.validate(&state_path(client))?;
     let upper = Scope::open(&dirs.headless_upper(client))?;
-    let lower = Scope::open(&dirs.headless_base)?;
+    let lower = HeadlessLower::open(dirs)?;
     Scope::open(&dirs.headless_work(client))?;
     refuse_busy(dirs, client)?;
     let j = load(&root, client)?;
@@ -781,7 +815,7 @@ impl Mounted {
         }
         let options = format!(
             "lowerdir={},upperdir={},workdir={},squash_to_uid={},squash_to_gid={}",
-            dirs.headless_base.display(),
+            dirs.headless_overlay_mount(client).lowerdir_arg(),
             dirs.headless_upper(client).display(),
             work.display(),
             unsafe { libc::geteuid() },

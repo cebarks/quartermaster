@@ -39,34 +39,10 @@ pub fn cleanup_queued_archive(op: &crate::db::users::PendingOperation) {
     }
 }
 
-/// Remove orphaned archive files from the queue directory.
-/// An archive is orphaned if no pending operation references it.
-pub fn sweep_orphaned_archives(dirs: &QumaDirs, db: &crate::db::Database) {
-    let queue_dir = dirs.queue_dir();
-    if !queue_dir.exists() {
-        return;
-    }
-    let pending = match db.list_pending_ops() {
-        Ok(ops) => ops,
-        Err(_) => return,
-    };
-    let known_paths: HashSet<String> = pending
-        .iter()
-        .filter_map(|op| op.archive_path.clone())
-        .collect();
-
-    if let Ok(entries) = std::fs::read_dir(&queue_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(path_str) = path.to_str() {
-                if !known_paths.contains(path_str) {
-                    tracing::debug!(path = path_str, "removing orphaned queued archive");
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-}
+/// Defer unowned archive cleanup: a download exists before its queue row does,
+/// and transition ownership does not cover that download. Successful application
+/// and explicit cancellation still clean up their own queued archives.
+pub fn sweep_orphaned_archives(_dirs: &QumaDirs, _db: &crate::db::Database) {}
 
 // ── Metadata helpers ─────────────────────────────────────────────────
 
@@ -644,6 +620,30 @@ pub async fn stage_and_queue_addon(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn startup_sweep_preserves_download_before_queue_row_insertion() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let db = Database::open_in_memory().unwrap();
+        std::fs::create_dir_all(dirs.queue_dir()).unwrap();
+        let download = dirs.queue_dir().join("in-flight.zip");
+        std::fs::write(&download, b"partially downloaded archive").unwrap();
+        let _guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        assert!(db.list_pending_ops().unwrap().is_empty());
+
+        sweep_orphaned_archives(&dirs, &db);
+
+        assert!(
+            download.is_file(),
+            "startup cannot infer download ownership from the absence of a queue row"
+        );
+        assert_eq!(
+            std::fs::read(download).unwrap(),
+            b"partially downloaded archive"
+        );
+        assert!(db.list_pending_ops().unwrap().is_empty());
+    }
 
     #[test]
     fn should_queue_disabled_in_config() {

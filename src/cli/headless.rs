@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -284,8 +284,15 @@ async fn cmd_reconcile_exclusions(
     if client == 0 {
         bail!("headless client indices start at 1");
     }
+    let transition = if check {
+        None
+    } else {
+        Some(crate::server_transition::acquire(dirs).await?)
+    };
+    let retained = transition.clone();
     let owned = dirs.clone();
     let (policy, guard) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _installation = retained;
         let guard = if check {
             None
         } else {
@@ -299,7 +306,16 @@ async fn cmd_reconcile_exclusions(
     // No config/API token/profile/Forge construction is needed for inspection.
     let manager = crate::container::ContainerManager::new(30)?;
     let report = if let Some(guard) = guard {
-        runtime::prepare_stopped_client(&manager, dirs, policy, client, guard).await?
+        runtime::prepare_stopped_client(
+            &manager,
+            dirs,
+            policy,
+            client,
+            None,
+            guard,
+            transition.context("missing installation ownership")?,
+        )
+        .await?
     } else {
         runtime::check_stopped_client(&manager, dirs, policy, client).await?
     };

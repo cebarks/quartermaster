@@ -210,6 +210,30 @@ mod tests {
     // preparation would consume the archive on a failed authoritative inspection.
     async fn recreation_case(initial: &str, create_fails: bool, preparation_fails: bool) {
         let http = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(
+                r"^(?:/v[0-9]+\.[0-9]+)?/containers/json$",
+            ))
+            .and(wiremock::matchers::query_param("all", "true"))
+            .and(wiremock::matchers::query_param(
+                "filters",
+                r#"{"label":["quma.managed-by=quartermaster-clients"]}"#,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&http)
+            .await;
+        for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path_regex(format!(
+                    r"^(?:/v[0-9]+\.[0-9]+)?/containers/fika-headless-{index}/json$"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_json(serde_json::json!({"message":"headless client absent"})),
+                )
+                .mount(&http)
+                .await;
+        }
         let created = Arc::new(AtomicBool::new(false));
         let created_response = created.clone();
         Mock::given(wiremock::matchers::method("POST"))

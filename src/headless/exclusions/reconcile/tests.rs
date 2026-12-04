@@ -692,14 +692,78 @@ impl Fixture {
         m.unmount().unwrap();
         b
     }
+    // Retain old base-only destination scenarios separately from clean/shared
+    // fixtures: publication remains verifiable but is not a headless lower.
+    fn server_only_publication(&self) {
+        let destination = self.dirs.runtime_upper().join(REL);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::rename(self.dirs.mod_overlay().join(REL), destination).unwrap();
+    }
     fn include_current(&mut self) {
-        std::fs::write(self.dirs.mod_overlay().join(REL), b"current-v2").unwrap();
+        let runtime = self.dirs.runtime_upper().join(REL);
+        let destination = if runtime.exists() {
+            runtime
+        } else {
+            self.dirs.mod_overlay().join(REL)
+        };
+        std::fs::write(destination, b"current-v2").unwrap();
         let p = self.policy.files.get_mut(Path::new(REL)).unwrap();
         p.excluded = false;
         p.hash = Some(hash(b"current-v2"));
         p.size = Some(10);
     }
 }
+#[test]
+fn clean_base_shared_plugins_visible_before_first_boot() {
+    let f = Fixture::new(false, false);
+    let plugins = ["Fika.Core.dll", "Fika.Headless.dll", "Included.dll"];
+    for name in plugins {
+        std::fs::write(
+            f.dirs.mod_overlay().join("BepInEx/plugins").join(name),
+            name.as_bytes(),
+        )
+        .unwrap();
+    }
+    let state = f.dirs.root.join(state_path(1));
+    create_private_state(&state);
+    let mut mounted = Mounted::new(&f.dirs, 1, &state).unwrap();
+    for name in plugins {
+        let relative = Path::new("BepInEx/plugins").join(name);
+        assert_eq!(
+            Scope::open(&mounted.path).unwrap().data(&relative).unwrap(),
+            Some(name.as_bytes().to_vec()),
+            "shared-only plugin must be visible before any game writes"
+        );
+        assert_eq!(
+            std::fs::read(f.dirs.mod_overlay().join(&relative)).unwrap(),
+            name.as_bytes()
+        );
+        assert!(!f.dirs.headless_base.join(&relative).exists());
+        assert!(!f.dirs.headless_upper(1).join(&relative).exists());
+    }
+    mounted.unmount().unwrap();
+}
+
+#[test]
+fn shared_only_excluded_plugin_is_masked() {
+    let f = Fixture::new(false, false);
+    f.apply().unwrap();
+    assert_eq!(f.visible(), None);
+    let journal = load(&Scope::open(&f.dirs.root).unwrap(), 1).unwrap();
+    assert!(
+        journal
+            .entries
+            .get(Path::new(REL))
+            .is_some_and(|entry| entry.mask.is_some()),
+        "shared-only exclusion needs an owned mask, not accidental absence from the old lower"
+    );
+    assert_eq!(
+        std::fs::read(f.dirs.mod_overlay().join(REL)).unwrap(),
+        b"published"
+    );
+    assert!(!f.dirs.headless_base.join(REL).exists());
+}
+
 #[test]
 fn existing_upper_exclusion_removes_observed_payload() {
     let mut f = Fixture::new(true, false);
@@ -760,6 +824,7 @@ fn modified_late_target_refuses_before_mutation() {
 #[test]
 fn readonly_absent_and_symlink_refusal() {
     let f = Fixture::new(false, false);
+    std::fs::remove_file(f.dirs.mod_overlay().join(REL)).unwrap();
     assert_eq!(
         check_private_overlay(&f.dirs, &f.policy, 1)
             .unwrap()
@@ -994,6 +1059,7 @@ fn i1_upper_deletion_then_lower_current_and_current_v2_reinclusion() {
 }
 fn i1_upper_deletion_then_lower_reinclusion(lower: &[u8]) {
     let mut f = Fixture::new(true, false);
+    f.server_only_publication();
     f.apply().unwrap();
     assert_eq!(f.visible(), None);
     add_lower(&f, lower);
@@ -1031,6 +1097,7 @@ fn persist_pending_hide(f: &Fixture) {
 #[test]
 fn i1_pending_lower_hide_reversed_directly_to_current_included() {
     let mut f = Fixture::new(false, true);
+    f.server_only_publication();
     persist_pending_hide(&f);
     f.include_current();
     assert_eq!(f.visible(), Some(b"published".to_vec()));
@@ -1045,6 +1112,7 @@ fn i1_pending_lower_hide_reversed_directly_to_current_included() {
 #[test]
 fn i1_unknown_visible_lower_is_refused_in_complete_plan() {
     let mut f = Fixture::new(true, false);
+    f.server_only_publication();
     f.apply().unwrap();
     add_lower(&f, b"custom-lower");
     f.include_current();
@@ -1094,6 +1162,7 @@ fn i1_pending_hide_does_not_authorize_custom_upper() {
 #[test]
 fn i1_unsupported_visible_lower_refuses_without_mutation() {
     let mut f = Fixture::new(true, false);
+    f.server_only_publication();
     f.apply().unwrap();
     f.include_current();
     let lower = f.dirs.headless_base.join(REL);

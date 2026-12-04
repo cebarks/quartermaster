@@ -4,6 +4,118 @@ use actix_web::http::StatusCode;
 use common::TestAppBuilder;
 
 #[actix_web::test]
+async fn immediate_addon_application_keeps_async_executor_responsive() {
+    use std::io::{Cursor, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "BepInEx/plugins/Addon.dll",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"addon bytes").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    Mock::given(method("GET")).and(path("/addon/901"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {"id": 901, "name": "Addon", "slug": "addon", "mod_id": 900}})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/addon/901/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [{"id": 902, "version": "1", "link": format!("{}/addon.zip", server.uri())}]})))
+        .mount(&server).await;
+    let (download_tx, download_rx) = std::sync::mpsc::channel();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let locked_rx = Arc::new(Mutex::new(locked_rx));
+    Mock::given(method("GET"))
+        .and(path("/addon.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            download_tx.send(()).unwrap();
+            locked_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            ResponseTemplate::new(200).set_body_bytes(bytes.clone())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut app = TestAppBuilder::new()
+        .with_user("admin", "pass", "admin")
+        .with_mod(900, "Parent", "1")
+        .with_nested_layout()
+        .with_mock_server(server)
+        .build()
+        .await;
+    app.app_state.config.write().queue_changes = false;
+    app.login_as("admin", "pass").await;
+    let id = app.db.lock().get_mod_by_forge_id(900).unwrap().unwrap().id;
+    let csrf = app.csrf_token_from("/quma/mods").await;
+    let svm = app.app_state.svm.clone();
+    let dirs = app.dirs().clone();
+    let (heartbeat_tx, heartbeat_rx) = std::sync::mpsc::channel();
+    let gate = std::thread::spawn(move || {
+        download_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _svm = svm.write();
+        assert!(spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
+        locked_tx.send(()).unwrap();
+        heartbeat_rx.recv_timeout(Duration::from_secs(1)).is_ok()
+    });
+
+    let response = app
+        .post_form(
+            &format!("/quma/mods/{id}/install-addon"),
+            &format!("addon_id=901&csrf_token={csrf}"),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tasks = app.app_state.tasks.task_views();
+            if tasks
+                .iter()
+                .any(|task| task.is_running && task.message.starts_with("Extracting"))
+            {
+                let _ = heartbeat_tx.send(());
+                break;
+            }
+            if tasks.iter().any(|task| !task.is_running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("addon application did not reach extraction");
+    let responsive = gate.join().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.app_state.tasks.has_active() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("addon application did not finish after releasing SVM");
+    let tasks = app.app_state.tasks.task_views();
+    assert_eq!(tasks.len(), 1);
+    assert!(
+        tasks[0].message.contains("successfully"),
+        "{}",
+        tasks[0].message
+    );
+    assert_eq!(
+        std::fs::read(app.dirs().mod_overlay().join("BepInEx/plugins/Addon.dll")).unwrap(),
+        b"addon bytes"
+    );
+    assert!(
+        responsive,
+        "immediate addon application blocked the async executor while waiting for SVM"
+    );
+}
+
+#[actix_web::test]
 async fn mods_page_requires_auth() {
     let mut app = TestAppBuilder::new().build().await;
     let resp = app.get("/quma/mods").await;

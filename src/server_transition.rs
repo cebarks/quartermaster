@@ -9,6 +9,20 @@ use anyhow::{bail, Context, Result};
 
 type Svm = Arc<parking_lot::RwLock<Option<crate::svm::SvmManager>>>;
 
+/// An unmanaged runtime must be explicitly unmounted before update preparation.
+#[derive(Debug)]
+pub(crate) struct UnmanagedMountedRuntime;
+
+impl std::fmt::Display for UnmanagedMountedRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "unmanaged runtime is mounted; stop the server and explicitly unmount it before updating",
+        )
+    }
+}
+
+impl std::error::Error for UnmanagedMountedRuntime {}
+
 #[derive(Debug)]
 pub struct TransitionGuard {
     root: PathBuf,
@@ -85,10 +99,13 @@ fn validate_lock_metadata(meta: &std::fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+/// Stopped/unmounted server-runtime preparation only. Ordinary lifecycle and
+/// private edits use this narrower proof; shared writers need PreparedPublication.
 #[derive(Clone)]
 pub struct PreparedUpdate {
     guard: Arc<TransitionGuard>,
     svm: Option<Svm>,
+    requires_client_inspection: bool,
 }
 
 impl PreparedUpdate {
@@ -99,6 +116,137 @@ impl PreparedUpdate {
     pub(crate) fn svm(&self) -> Option<&Svm> {
         self.svm.as_ref()
     }
+}
+
+/// Stopped/unmounted shared-publication authority, separate from ordinary server
+/// lifecycle. Retains installation -> complete ascending client leases and actual
+/// inspected consumer identities; path preflight refuses unknown private shadows.
+#[derive(Clone)]
+pub struct PreparedPublication {
+    prepared: PreparedUpdate,
+    guards: Vec<Arc<crate::headless::exclusions::PolicyOperationGuard>>,
+    consumers: Vec<(u32, crate::headless::exclusions::runtime::StoppedClient)>,
+}
+
+impl PreparedPublication {
+    pub fn validate(&self, dirs: &QumaDirs) -> Result<()> {
+        self.prepared.validate(dirs)?;
+        validate_publication_guards(dirs, self.guards())?;
+        for (index, consumer) in &self.consumers {
+            consumer.validate_backing(dirs, *index)?;
+            crate::headless::exclusions::runtime::refuse_busy(dirs, *index)?;
+        }
+        Ok(())
+    }
+
+    pub fn guards(&self) -> &[Arc<crate::headless::exclusions::PolicyOperationGuard>] {
+        &self.guards
+    }
+
+    pub(crate) fn prepared_update(&self) -> &PreparedUpdate {
+        &self.prepared
+    }
+
+    pub(crate) fn svm(&self) -> Option<&Svm> {
+        self.prepared.svm()
+    }
+
+    /// Unknown private copies are never inferred to be managed from names/bytes.
+    /// Refuse before publication rather than silently leaving stale copied-up data.
+    pub(crate) fn validate_paths<'a>(
+        &self,
+        dirs: &QumaDirs,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        self.validate(dirs)?;
+        let paths = paths.into_iter().collect::<Vec<_>>();
+        for (index, _) in &self.consumers {
+            let upper = crate::spt::scoped::ScopedDir::open(&dirs.headless_upper(*index))?;
+            for path in &paths {
+                let relative = crate::spt::scoped::relative_path(path)?;
+                upper.require_unaliased_directories(&relative)?;
+                match upper.read_overlay_file(&relative) {
+                    Ok(Some(_)) => bail!("private headless client {index} shadows publication {path}; publication refused before mutation"),
+                    Ok(None) => (),
+                    Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_publication_guards(
+    dirs: &QumaDirs,
+    guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
+) -> Result<()> {
+    if guards.len() != crate::config::MAX_HEADLESS_CLIENTS as usize {
+        bail!("incomplete publication consumer guard set");
+    }
+    for (offset, guard) in guards.iter().enumerate() {
+        guard.validate(dirs, (offset + 1) as u32)?;
+    }
+    Ok(())
+}
+
+pub async fn prepare_publication(
+    prepared: PreparedUpdate,
+    dirs: &QumaDirs,
+    manager: Option<&ContainerManager>,
+) -> Result<PreparedPublication> {
+    let owned = dirs.clone();
+    let retained = prepared.clone();
+    let guards = tokio::task::spawn_blocking(move || {
+        retained.validate(&owned)?;
+        crate::headless::exclusions::lifecycle::acquire_all(&owned)
+    })
+    .await??;
+    prepare_publication_with_guards(prepared, dirs, manager, guards).await
+}
+
+/// Reuse the caller's complete ascending guard set without recursive acquisition.
+/// Never stops consumers: active/unknown inspection or failed safe unmount refuses.
+pub async fn prepare_publication_with_guards(
+    prepared: PreparedUpdate,
+    dirs: &QumaDirs,
+    manager: Option<&ContainerManager>,
+    guards: Vec<Arc<crate::headless::exclusions::PolicyOperationGuard>>,
+) -> Result<PreparedPublication> {
+    prepared.validate(dirs)?;
+    validate_publication_guards(dirs, &guards)?;
+    if manager.is_none() && prepared.requires_client_inspection {
+        bail!("Podman inspection unavailable for configured managed headless clients; publication refused");
+    }
+    let consumers =
+        crate::headless::exclusions::runtime::inspect_publication_consumers(dirs, manager).await?;
+    let publication = PreparedPublication {
+        prepared,
+        guards,
+        consumers,
+    };
+    let held = publication.clone();
+    let owned = dirs.clone();
+    tokio::task::spawn_blocking(move || {
+        held.prepared.validate(&owned)?;
+        validate_publication_guards(&owned, &held.guards)?;
+        for (index, consumer) in &held.consumers {
+            consumer.validate_backing(&owned, *index)?;
+            owned
+                .headless_overlay_mount(*index)
+                .unmount()
+                .context("failed to unmount stopped headless runtime; publication not applied")?;
+        }
+        held.validate(&owned)
+    })
+    .await??;
+    let after =
+        crate::headless::exclusions::runtime::inspect_publication_consumers(dirs, manager).await?;
+    if after != publication.consumers {
+        bail!("headless consumers changed during publication preparation");
+    }
+    publication.validate(dirs)?;
+    Ok(publication)
 }
 
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.
@@ -136,7 +284,7 @@ pub async fn prepare_update(
     } else {
         crate::server_detect::is_server_running(config, dirs, container_mgr).await?
     };
-    prepare_stopped(
+    let mut prepared = prepare_stopped(
         guard,
         dirs,
         managed,
@@ -145,7 +293,12 @@ pub async fn prepare_update(
         |dirs| Ok(!dirs.is_legacy() && dirs.spt_overlay().is_mounted()?),
         |dirs| dirs.spt_overlay().unmount(),
     )
-    .await
+    .await?;
+    prepared.requires_client_inspection = config
+        .headless
+        .as_ref()
+        .is_some_and(|headless| headless.client_count() > 0);
+    Ok(prepared)
 }
 
 async fn prepare_stopped(
@@ -162,17 +315,25 @@ async fn prepare_stopped(
         bail!("server is running; stop it or queue the update before applying");
     }
     let dirs = dirs.clone();
-    let prepared = PreparedUpdate { guard, svm };
+    let prepared = PreparedUpdate {
+        guard,
+        svm,
+        requires_client_inspection: false,
+    };
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm.as_ref().map(|s| s.write());
         if mounted(&dirs)? {
-            if !managed { bail!("unmanaged runtime is mounted; stop the server and explicitly unmount it before updating"); }
-            unmount(&dirs).context("failed to unmount stopped server runtime; update not applied")?;
+            if !managed {
+                bail!(UnmanagedMountedRuntime);
+            }
+            unmount(&dirs)
+                .context("failed to unmount stopped server runtime; update not applied")?;
         }
         drop(_svm);
         Ok(prepared)
-    }).await?
+    })
+    .await?
 }
 
 /// Mount only after stopped-state preparation, retaining ownership through container Start.
@@ -192,7 +353,11 @@ pub async fn start_prepared(
             }
             Ok(())
         },
-        mgr.start(container),
+        {
+            let mgr = mgr.clone();
+            let container = container.to_owned();
+            async move { mgr.start(&container).await }
+        },
     )
     .await
 }
@@ -201,18 +366,27 @@ async fn start_prepared_inner(
     prepared: PreparedUpdate,
     dirs: &QumaDirs,
     mount: impl FnOnce(&QumaDirs) -> Result<()> + Send + 'static,
-    start: impl std::future::Future<Output = Result<()>>,
+    start: impl std::future::Future<Output = Result<()>> + Send + 'static,
 ) -> Result<()> {
     prepared.validate(dirs)?;
     let ownership = prepared.clone();
-    let dirs = dirs.clone();
+    let mount_dirs = dirs.clone();
     tokio::task::spawn_blocking(move || {
-        ownership.validate(&dirs)?;
+        ownership.validate(&mount_dirs)?;
         let _svm = ownership.svm().map(|s| s.write());
-        mount(&dirs)
+        mount(&mount_dirs)
     })
     .await??;
-    start.await
+    // Preparation never detaches a late Start. Once committed, native Start
+    // retains installation ownership until its RPC completes, even on cancellation.
+    let dirs = dirs.clone();
+    tokio::spawn(async move {
+        prepared.validate(&dirs)?;
+        let result = start.await;
+        drop(prepared);
+        result
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -237,6 +411,45 @@ pub(crate) async fn test_prepare_stopped(
 }
 
 #[cfg(test)]
+pub(crate) fn test_publication(dirs: &QumaDirs) -> PreparedPublication {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let guard = acquire(dirs).await.unwrap();
+                        let prepared = test_prepare_stopped(
+                            guard,
+                            dirs,
+                            false,
+                            false,
+                            !dirs.is_legacy() && dirs.spt_overlay().is_mounted().unwrap(),
+                            |dirs| dirs.spt_overlay().unmount(),
+                        )
+                        .await
+                        .unwrap();
+                        prepare_publication(prepared, dirs, None).await.unwrap()
+                    })
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn test_publication_with_consumer(dirs: &QumaDirs) -> PreparedPublication {
+    let mut prepared = test_publication(dirs);
+    let stopped = crate::headless::exclusions::runtime::test_stopped_consumer(dirs, 1);
+    prepared.consumers.push((1, stopped));
+    prepared.validate(dirs).unwrap();
+    prepared
+}
+
+#[cfg(test)]
 pub(crate) fn test_prepared(dirs: &QumaDirs) -> PreparedUpdate {
     let guard = TransitionGuard::try_acquire(dirs).unwrap();
     tokio::runtime::Runtime::new()
@@ -257,6 +470,72 @@ pub(crate) fn test_prepared(dirs: &QumaDirs) -> PreparedUpdate {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    async fn stopped_proof(dirs: &QumaDirs) -> PreparedUpdate {
+        test_prepare_stopped(
+            TransitionGuard::try_acquire(dirs).unwrap(),
+            dirs,
+            false,
+            false,
+            false,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publication_without_headless_or_socket_preserves_unmanaged_compatibility() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let publication = prepare_publication(stopped_proof(&dirs).await, &dirs, None)
+            .await
+            .unwrap();
+        publication.validate(&dirs).unwrap();
+        assert_eq!(
+            publication.guards().len(),
+            crate::config::MAX_HEADLESS_CLIENTS as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_unknown_footprint_without_inspection_refuses_before_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.headless_overlay(1)).unwrap();
+        std::fs::create_dir_all(dirs.mod_overlay()).unwrap();
+        let sentinel = dirs.mod_overlay().join("publication");
+        std::fs::write(&sentinel, b"original").unwrap();
+        let result = prepare_publication(stopped_proof(&dirs).await, &dirs, None).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn publication_held_peer_guard_refuses_and_reuses_complete_owned_set() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let prepared = stopped_proof(&dirs).await;
+        let peer = crate::headless::exclusions::lifecycle::acquire(&dirs, 2).unwrap();
+        assert!(prepare_publication(prepared.clone(), &dirs, None)
+            .await
+            .is_err());
+        drop(peer);
+        let guards = crate::headless::exclusions::lifecycle::acquire_all(&dirs).unwrap();
+        assert!(prepare_publication_with_guards(
+            prepared.clone(),
+            &dirs,
+            None,
+            guards[..1].to_vec()
+        )
+        .await
+        .is_err());
+        let publication = prepare_publication_with_guards(prepared, &dirs, None, guards.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&publication.guards()[1], &guards[1]));
+        publication.validate(&dirs).unwrap();
+    }
 
     #[tokio::test]
     async fn runtime_update_stopped_mounted_then_start_uses_new_bytes() {
@@ -320,7 +599,9 @@ mod tests {
         std::fs::create_dir_all(staging.path().join("SPT/user/mods/TestMod")).unwrap();
         std::fs::write(staging.path().join(path), b"new").unwrap();
         ops::apply_mod_update(
-            prepared.clone(),
+            prepare_publication(prepared.clone(), &dirs, None)
+                .await
+                .unwrap(),
             db.clone(),
             dirs.clone(),
             Config::default(),
@@ -362,6 +643,95 @@ mod tests {
         assert_eq!(
             *events.lock(),
             ["inspect_stopped", "unmount", "mount", "container_start"]
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_server_start_retains_lease_after_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let prepared = stopped_proof(&dirs).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let start_entered = entered.clone();
+        let start_release = release.clone();
+        let start_finished = finished.clone();
+        let mut operation = Box::pin(start_prepared_inner(
+            prepared,
+            &dirs,
+            |_| Ok(()),
+            async move {
+                start_entered.notify_one();
+                start_release.notified().await;
+                start_finished.notify_one();
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            _ = entered.notified() => (),
+            result = &mut operation => panic!("Start ended before cancellation boundary: {result:?}"),
+        }
+        drop(operation);
+        let retained = TransitionGuard::try_acquire(&dirs).is_err();
+        release.notify_one();
+        assert!(
+            retained,
+            "committed server Start lost installation lease after caller cancellation"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), finished.notified())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_server_mount_cannot_detach_a_late_start() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let prepared = stopped_proof(&dirs).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mount_entered = entered.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start_observed = started.clone();
+        let mut operation = Box::pin(start_prepared_inner(
+            prepared,
+            &dirs,
+            move |_| {
+                mount_entered.notify_one();
+                wait.recv().unwrap();
+                Ok(())
+            },
+            async move {
+                start_observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            _ = entered.notified() => (),
+            result = &mut operation => panic!("mount ended before cancellation boundary: {result:?}"),
+        }
+        drop(operation);
+        let retained = TransitionGuard::try_acquire(&dirs).is_err();
+        release.send(()).unwrap();
+        assert!(
+            retained,
+            "blocking mount lost installation lease after caller cancellation"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(guard) = TransitionGuard::try_acquire(&dirs) {
+                    drop(guard);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "cancelled preparation detached a late Start"
         );
     }
 
@@ -496,6 +866,11 @@ mod tests {
             )
             .await;
             assert!(result.is_err());
+            let error = result.err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<UnmanagedMountedRuntime>().is_some(),
+                !managed && !running,
+            );
             TransitionGuard::try_acquire(&dirs).unwrap();
         }
     }
@@ -569,6 +944,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let prepared = prepare_publication(prepared, &dirs, None).await.unwrap();
         let db = crate::db::Database::open_in_memory().unwrap();
         let result = crate::ops::update_mod_from_archive(
             &prepared,

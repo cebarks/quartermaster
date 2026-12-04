@@ -104,7 +104,11 @@ fn record_extracted_addon_files(
 ///
 /// For each file, attempts `rename` first (fast, same-filesystem move), falling
 /// back to `copy` if the staging dir is on a different mount.
-fn move_staged_files(staging_dir: &Path, dest_root: &Path, files: &[ExtractedFile]) -> Result<()> {
+pub(crate) fn move_staged_files(
+    staging_dir: &Path,
+    dest_root: &Path,
+    files: &[ExtractedFile],
+) -> Result<()> {
     for file in files {
         let src = staging_dir.join(&file.path);
         let dst = dest_root.join(&file.path);
@@ -243,7 +247,13 @@ pub struct InstallAddonRequest<'a> {
     pub source_url: Option<&'a str>,
 }
 
-pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
+/// Publish under retained stopped-consumer authority, refusing unknown private
+/// shadows before migration, inventory insertion or shared file replacement.
+pub fn install_mod_from_archive(
+    prepared: &crate::server_transition::PreparedPublication,
+    req: &InstallRequest<'_>,
+) -> Result<i64> {
+    prepared.validate(req.dirs)?;
     tracing::info!(
         mod_name = req.name,
         mod_id = ?req.forge_mod_id,
@@ -260,6 +270,9 @@ pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
         staging_dir.path(),
         crate::spt::layout::detect_layout(&req.dirs.spt_server)?,
     )?;
+
+    prepared.validate_paths(req.dirs, extracted.iter().map(|file| file.path.as_str()))?;
+    migrate_disabled_to_stash(prepared, req.db, req.dirs)?;
 
     let tx = req.db.begin_transaction()?;
     let db_id = req.db.insert_mod(
@@ -301,7 +314,12 @@ pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
     Ok(db_id)
 }
 
-pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> {
+/// Addon publication has the same stopped-consumer/path preflight as mod install.
+pub fn install_addon_from_archive(
+    prepared: &crate::server_transition::PreparedPublication,
+    req: &InstallAddonRequest<'_>,
+) -> Result<i64> {
+    prepared.validate(req.dirs)?;
     tracing::info!(
         addon_name = req.name,
         addon_id = ?req.forge_addon_id,
@@ -325,6 +343,9 @@ pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> 
     let version_id = req
         .version_id
         .ok_or_else(|| anyhow::anyhow!("addon installation requires version_id"))?;
+
+    prepared.validate_paths(req.dirs, extracted.iter().map(|file| file.path.as_str()))?;
+    migrate_disabled_to_stash(prepared, req.db, req.dirs)?;
 
     let tx = req.db.begin_transaction()?;
     let db_id = req.db.insert_addon(
@@ -353,10 +374,12 @@ pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> 
 /// Replace a mod's files from an archive.
 ///
 /// `version_id` is the Forge version; a mod installed from a URL has none, and
-/// passes its new download URL as `source_url` instead.
+/// passes its new download URL as `source_url` instead. Retained publication
+/// authority preflights old and new paths before backup, inventory or shared edits;
+/// matching private bytes alone never authorize deleting an unknown copy-up.
 #[allow(clippy::too_many_arguments)]
 pub fn update_mod_from_archive(
-    prepared: &crate::server_transition::PreparedUpdate,
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
@@ -381,6 +404,16 @@ pub fn update_mod_from_archive(
 
     let old_files = db.get_files_for_mod(mod_db_id)?;
     let old_paths: Vec<String> = old_files.into_iter().map(|f| f.file_path).collect();
+    prepared.validate_paths(
+        dirs,
+        old_paths
+            .iter()
+            .map(String::as_str)
+            .chain(extracted.iter().map(|file| file.path.as_str())),
+    )?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
+    let old_files = db.get_files_for_mod(mod_db_id)?;
+    let old_paths: Vec<String> = old_files.into_iter().map(|file| file.file_path).collect();
     tracing::debug!(
         old_file_count = old_paths.len(),
         new_file_count = extracted.len(),
@@ -413,7 +446,7 @@ pub fn update_mod_from_archive(
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_addon_from_archive(
-    prepared: &crate::server_transition::PreparedUpdate,
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
@@ -438,6 +471,16 @@ pub fn update_addon_from_archive(
 
     let old_files = db.get_files_for_addon(addon_db_id)?;
     let old_paths: Vec<String> = old_files.into_iter().map(|f| f.file_path).collect();
+    prepared.validate_paths(
+        dirs,
+        old_paths
+            .iter()
+            .map(String::as_str)
+            .chain(extracted.iter().map(|file| file.path.as_str())),
+    )?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
+    let old_files = db.get_files_for_addon(addon_db_id)?;
+    let old_paths: Vec<String> = old_files.into_iter().map(|file| file.file_path).collect();
     tracing::debug!(
         old_file_count = old_paths.len(),
         new_file_count = extracted.len(),
@@ -482,7 +525,7 @@ pub fn update_addon_from_archive(
 /// [`crate::spt::mods::extract_mod`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_mod_update(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     db: Arc<parking_lot::Mutex<Database>>,
     dirs: QumaDirs,
     config: crate::config::Config,
@@ -509,7 +552,7 @@ pub async fn apply_mod_update(
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_mod_update_with_swap(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     db: Arc<parking_lot::Mutex<Database>>,
     dirs: QumaDirs,
     config: crate::config::Config,
@@ -530,12 +573,32 @@ async fn apply_mod_update_with_swap(
     let config_backup = config;
     let version_str_step1 = version_str.clone();
     let new_files_json_step1 = new_files_json;
+    let new_paths = extracted
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
     prepared.validate(&dirs)?;
     let ownership = prepared.clone();
     let (old_paths, pending_id, is_disabled) = actix_web::web::block(move || {
         ownership.validate(&dirs_backup)?;
         let _svm = ownership.svm().map(|s| s.write());
         let db = db_step1.lock();
+        let mod_info = db
+            .get_mod(mod_db_id)?
+            .ok_or_else(|| anyhow::anyhow!("mod not found for update"))?;
+        let is_disabled = mod_info.disabled;
+        let files = db.get_files_for_mod(mod_db_id)?;
+        let old_paths: Vec<String> = files.into_iter().map(|file| file.file_path).collect();
+        ownership.validate_paths(
+            &dirs_backup,
+            old_paths
+                .iter()
+                .map(String::as_str)
+                .chain(new_paths.iter().map(String::as_str)),
+        )?;
+        migrate_disabled_to_stash(&ownership, &db, &dirs_backup)?;
+        let files = db.get_files_for_mod(mod_db_id)?;
+        let old_paths: Vec<String> = files.into_iter().map(|file| file.file_path).collect();
         crate::backup::auto_backup_mod(
             &db,
             &dirs_backup,
@@ -543,12 +606,6 @@ async fn apply_mod_update_with_swap(
             mod_db_id,
             "auto_update",
         )?;
-        let mod_info = db
-            .get_mod(mod_db_id)?
-            .ok_or_else(|| anyhow::anyhow!("mod not found for update"))?;
-        let is_disabled = mod_info.disabled;
-        let files = db.get_files_for_mod(mod_db_id)?;
-        let old_paths: Vec<String> = files.into_iter().map(|f| f.file_path).collect();
         let old_files_json =
             serde_json::to_string(&old_paths).context("failed to serialize old file paths")?;
 
@@ -627,7 +684,7 @@ async fn apply_mod_update_with_swap(
 #[allow(dead_code)] // Used in Task 7
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_addon_update(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     db: Arc<parking_lot::Mutex<Database>>,
     dirs: QumaDirs,
     config: crate::config::Config,
@@ -649,6 +706,10 @@ pub async fn apply_addon_update(
     let config_backup = config;
     let version_str_step1 = version_str.clone();
     let new_files_json_step1 = new_files_json;
+    let new_paths = extracted
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
     prepared.validate(&dirs)?;
     let ownership = prepared.clone();
     let (old_paths, pending_id, _parent_mod_id, is_disabled) = actix_web::web::block(move || {
@@ -659,6 +720,18 @@ pub async fn apply_addon_update(
             .get_addon(addon_db_id)?
             .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
         let is_disabled = addon.disabled;
+        let files = db.get_files_for_addon(addon_db_id)?;
+        let old_paths: Vec<String> = files.into_iter().map(|file| file.file_path).collect();
+        ownership.validate_paths(
+            &dirs_backup,
+            old_paths
+                .iter()
+                .map(String::as_str)
+                .chain(new_paths.iter().map(String::as_str)),
+        )?;
+        migrate_disabled_to_stash(&ownership, &db, &dirs_backup)?;
+        let files = db.get_files_for_addon(addon_db_id)?;
+        let old_paths: Vec<String> = files.into_iter().map(|file| file.file_path).collect();
         crate::backup::auto_backup_mod(
             &db,
             &dirs_backup,
@@ -666,8 +739,6 @@ pub async fn apply_addon_update(
             addon.parent_mod_id,
             "auto_update_addon",
         )?;
-        let files = db.get_files_for_addon(addon_db_id)?;
-        let old_paths: Vec<String> = files.into_iter().map(|f| f.file_path).collect();
         let old_files_json =
             serde_json::to_string(&old_paths).context("failed to serialize old file paths")?;
 
@@ -754,7 +825,7 @@ pub async fn apply_addon_update(
 /// This should be called once during server startup, before the HTTP server begins
 /// accepting requests.
 pub fn recover_pending_updates(
-    prepared: &crate::server_transition::PreparedUpdate,
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
 ) -> Result<()> {
@@ -769,6 +840,17 @@ pub fn recover_pending_updates(
         "found pending update markers — running recovery"
     );
 
+    for record in &pending {
+        let old_paths: Vec<String> = serde_json::from_str(&record.old_file_paths)?;
+        let new_files: Vec<ExtractedFile> = serde_json::from_str(&record.new_file_paths)?;
+        prepared.validate_paths(
+            dirs,
+            old_paths
+                .iter()
+                .map(String::as_str)
+                .chain(new_files.iter().map(|file| file.path.as_str())),
+        )?;
+    }
     for record in &pending {
         recover_single_update(db, dirs, record).with_context(|| {
             format!("failed to recover pending update {}; preserve recovery evidence and resolve the error before retrying startup", record.id)
@@ -1017,19 +1099,29 @@ fn recover_single_addon_update(
     Ok(())
 }
 
+/// Refuse private shadows across the mod and its child addons before any backup,
+/// migration, publication deletion or inventory change, reusing the same authority.
 pub fn remove_mod_by_id(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     mod_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
+    let child_addons = db.list_addons_for_mod(mod_db_id)?;
+    let mut affected = db.get_files_for_mod(mod_db_id)?;
+    for addon in &child_addons {
+        affected.extend(db.get_files_for_addon(addon.id)?);
+    }
+    prepared.validate_paths(dirs, affected.iter().map(|file| file.file_path.as_str()))?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
     tracing::info!(mod_db_id, "removing mod");
 
     // Remove child addons first
-    let child_addons = db.list_addons_for_mod(mod_db_id)?;
     for addon in &child_addons {
         tracing::info!(addon_name = %addon.name, "removing child addon before parent mod removal");
-        remove_addon_by_id(db, dirs, config, addon.id)?;
+        remove_addon_by_id(prepared, db, dirs, config, addon.id)?;
     }
 
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_remove")?;
@@ -1067,11 +1159,16 @@ pub fn remove_mod_by_id(
 /// This function backs up the addon files, deletes them from disk, and removes
 /// the database record.
 pub fn remove_addon_by_id(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     addon_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
+    let affected = db.get_files_for_addon(addon_db_id)?;
+    prepared.validate_paths(dirs, affected.iter().map(|file| file.file_path.as_str()))?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
     let addon = db
         .get_addon(addon_db_id)?
         .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
@@ -1129,7 +1226,7 @@ fn find_loose_files<'a>(file_paths: &'a [String], top_dirs: &[String]) -> Vec<&'
 }
 
 /// Resolve the filesystem root for a mod/addon based on disabled state.
-/// Enabled: files at `spt_server/<path>`. Disabled: files at the disabled stash.
+/// Enabled: files in the shared mod layer. Disabled: files at the disabled stash.
 pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
     if disabled {
         dirs.disabled_dir()
@@ -1140,22 +1237,74 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
 
 /// Legacy standalone migration, retaining its disabled-mod prerequisite.
 /// Addon-only migration is available only to prepared web/serve startup.
-pub fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
-    migrate_disabled_to_stash_inner(db, dirs, false)
+pub fn migrate_disabled_to_stash(
+    prepared: &crate::server_transition::PreparedPublication,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    migrate_disabled_to_stash_inner(prepared, db, dirs, false)
 }
 
 /// Migrate legacy disabled files, including addon-only installations, while
 /// startup owns a prepared stopped runtime. The caller retains SVM/DB ordering.
 pub(crate) fn migrate_disabled_to_stash_prepared(
-    prepared: &crate::server_transition::PreparedUpdate,
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
 ) -> Result<()> {
     prepared.validate(dirs)?;
-    migrate_disabled_to_stash_inner(db, dirs, true)
+    migrate_disabled_to_stash_inner(prepared, db, dirs, true)
+}
+
+pub(crate) fn canonical_disabled_path(path: &str) -> String {
+    path.replace(".disabled/", "/").replace(".disabled", "")
+}
+
+/// Check the complete migration before the first rename or inventory update.
+/// Returned physical paths also bound full-restore profile/config alias checks.
+pub(crate) fn preflight_disabled_to_stash(
+    prepared: &crate::server_transition::PreparedPublication,
+    db: &Database,
+    dirs: &QumaDirs,
+    include_addon_only: bool,
+) -> Result<Vec<PathBuf>> {
+    prepared.validate(dirs)?;
+    let mods: Vec<_> = db.list_mods()?.into_iter().filter(|m| m.disabled).collect();
+    if mods.is_empty() && !include_addon_only {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for m in mods {
+        files.extend(db.get_files_for_mod(m.id)?);
+    }
+    for addon in db.list_addons()?.into_iter().filter(|a| a.disabled) {
+        files.extend(db.get_files_for_addon(addon.id)?);
+    }
+    let root = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    let mut names = Vec::new();
+    let mut physical = Vec::new();
+    for file in files
+        .into_iter()
+        .filter(|file| file.file_path.contains(".disabled"))
+    {
+        let canonical = canonical_disabled_path(&file.file_path);
+        for path in [
+            dirs.spt_server.join(&file.file_path),
+            dirs.disabled_dir().join(&canonical),
+        ] {
+            root.require_file_or_absent(path.strip_prefix(&dirs.root)?)?;
+            physical.push(path);
+        }
+        names.push(file.file_path);
+        names.push(canonical);
+    }
+    prepared.validate_paths(dirs, names.iter().map(String::as_str))?;
+    Ok(physical)
 }
 
 fn migrate_disabled_to_stash_inner(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     include_addon_only: bool,
@@ -1165,6 +1314,7 @@ fn migrate_disabled_to_stash_inner(
     if disabled_mods.is_empty() && !include_addon_only {
         return Ok(());
     }
+    preflight_disabled_to_stash(prepared, db, dirs, include_addon_only)?;
     let stash = dirs.disabled_dir();
 
     for m in &disabled_mods {
@@ -1182,11 +1332,7 @@ fn migrate_disabled_to_stash_inner(
                 continue;
             }
 
-            // Compute canonical path by stripping .disabled from the path
-            let canonical = file
-                .file_path
-                .replace(".disabled/", "/")
-                .replace(".disabled", "");
+            let canonical = canonical_disabled_path(&file.file_path);
 
             // Update DB to canonical path
             db.rename_file_path(file.id, &canonical)?;
@@ -1254,10 +1400,7 @@ fn migrate_disabled_to_stash_inner(
                 continue;
             }
 
-            let canonical = file
-                .file_path
-                .replace(".disabled/", "/")
-                .replace(".disabled", "");
+            let canonical = canonical_disabled_path(&file.file_path);
 
             db.rename_file_path(file.id, &canonical)?;
 
@@ -1413,15 +1556,59 @@ fn rename_batch(renames: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)
     Ok(completed)
 }
 
+fn preflight_toggle_moves(
+    prepared: &crate::server_transition::PreparedPublication,
+    dirs: &QumaDirs,
+    renames: &[(PathBuf, PathBuf)],
+    enabling: bool,
+) -> Result<()> {
+    let root = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    let source_root = resolve_mod_root(dirs, enabling);
+    let destination_root = resolve_mod_root(dirs, !enabling);
+    let mut affected = Vec::new();
+    for (source, destination) in renames {
+        let source = source.strip_prefix(&dirs.root)?;
+        let destination = destination.strip_prefix(&dirs.root)?;
+        for (path, base) in [(source, &source_root), (destination, &destination_root)] {
+            let files = root.regular_files_in_tree(path)?;
+            for file in files {
+                let relative = file.strip_prefix(base.strip_prefix(&dirs.root)?)?;
+                affected.push(
+                    relative
+                        .to_str()
+                        .context("non-UTF-8 publication path")?
+                        .to_owned(),
+                );
+            }
+        }
+        if enabling {
+            let source_kind = root.entry_type(source)?;
+            let destination_kind = root.entry_type(destination)?;
+            if source_kind
+                .as_ref()
+                .zip(destination_kind.as_ref())
+                .is_some_and(|(a, b)| a.is_dir() != b.is_dir())
+                || (destination_kind.is_some_and(|kind| kind.is_dir())
+                    && !root.file_names(destination)?.is_empty())
+            {
+                anyhow::bail!("enable destination collision: {}", destination.display());
+            }
+        }
+    }
+    prepared.validate_paths(dirs, affected.iter().map(String::as_str))
+}
+
 /// Disable a mod by moving its files to the stash directory at
 /// `<spt_dir>/quartermaster/disabled/`, preserving relative paths.
 /// DB file paths are not modified — they always store the canonical location.
 pub fn disable_mod(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     mod_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     let mod_info = db
         .get_mod(mod_db_id)?
         .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
@@ -1431,13 +1618,11 @@ pub fn disable_mod(
 
     let files = db.get_files_for_mod(mod_db_id)?;
     let file_paths: Vec<String> = files.iter().map(|f| f.file_path.clone()).collect();
+    prepared.validate_paths(dirs, file_paths.iter().map(String::as_str))?;
     let top_dirs = find_top_level_mod_dirs(&file_paths);
     let loose = find_loose_files(&file_paths, &top_dirs);
 
     tracing::info!(mod_db_id, mod_name = %mod_info.name, "disabling mod");
-
-    // Backup runs before the move — files are still at canonical paths
-    crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_disable")?;
 
     // Detect shared directories — move individual files instead of whole dirs
     let (exclusive_dirs, shared_dirs) = filter_shared_dirs(db, mod_db_id, &top_dirs);
@@ -1465,6 +1650,10 @@ pub fn disable_mod(
     for file_path in &shared_files {
         renames.push((dirs.mod_overlay().join(file_path), stash.join(file_path)));
     }
+
+    preflight_toggle_moves(prepared, dirs, &renames, false)?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
+    crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_disable")?;
 
     // Handle stash collisions: remove stale stash entries before moving
     for (_, dst) in &renames {
@@ -1507,11 +1696,13 @@ pub fn disable_mod(
 /// first; if the stash dir doesn't exist (per-file disable), falls back to
 /// moving individual files.
 pub fn enable_mod(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     mod_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     let mod_info = db
         .get_mod(mod_db_id)?
         .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
@@ -1520,15 +1711,27 @@ pub fn enable_mod(
     }
 
     let files = db.get_files_for_mod(mod_db_id)?;
-    let file_paths: Vec<String> = files.iter().map(|f| f.file_path.clone()).collect();
+    let file_paths: Vec<String> = files
+        .iter()
+        .map(|f| canonical_disabled_path(&f.file_path))
+        .collect();
+    prepared.validate_paths(dirs, file_paths.iter().map(String::as_str))?;
     let top_dirs = find_top_level_mod_dirs(&file_paths);
     let loose = find_loose_files(&file_paths, &top_dirs);
+    let stash = dirs.disabled_dir();
+    let planned: Vec<_> = top_dirs
+        .iter()
+        .map(String::as_str)
+        .chain(loose.iter().copied())
+        .map(|path| (stash.join(path), dirs.mod_overlay().join(path)))
+        .collect();
+    preflight_toggle_moves(prepared, dirs, &planned, true)?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
+    let files = db.get_files_for_mod(mod_db_id)?;
 
     tracing::info!(mod_db_id, mod_name = %mod_info.name, "enabling mod");
 
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_enable")?;
-
-    let stash = dirs.disabled_dir();
 
     // Build renames: try whole-dir for top_dirs, fall back to per-file
     // if the stash doesn't have a whole directory (was disabled per-file)
@@ -1585,11 +1788,16 @@ pub fn enable_mod(
 /// Disable an addon by moving its files to the stash directory.
 /// DB file paths are not modified.
 pub fn disable_addon(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     addon_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
+    let affected = db.get_files_for_addon(addon_db_id)?;
+    prepared.validate_paths(dirs, affected.iter().map(|file| file.file_path.as_str()))?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
     let addon_info = db
         .get_addon(addon_db_id)?
         .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
@@ -1653,11 +1861,16 @@ pub fn disable_addon(
 
 /// Enable a previously disabled addon by moving files from stash back to canonical location.
 pub fn enable_addon(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     addon_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
+    let affected = db.get_files_for_addon(addon_db_id)?;
+    prepared.validate_paths(dirs, affected.iter().map(|file| file.file_path.as_str()))?;
+    migrate_disabled_to_stash(prepared, db, dirs)?;
     let addon_info = db
         .get_addon(addon_db_id)?
         .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
@@ -1738,6 +1951,7 @@ pub fn collect_all_reverse_deps(db: &Database, mod_db_id: i64) -> Result<Vec<Ins
 /// staging-directory safety and proper DB recording. Returns the DB IDs
 /// of installed dependencies and the raw `DependencyNode` tree for edge recording.
 pub async fn resolve_and_install_deps(
+    prepared: crate::server_transition::PreparedPublication,
     forge: &crate::forge::client::ForgeClient,
     db: &Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &QumaDirs,
@@ -1746,7 +1960,7 @@ pub async fn resolve_and_install_deps(
     selected_version: &crate::forge::models::ForgeVersion,
 ) -> Result<(Vec<i64>, Vec<crate::forge::models::DependencyNode>)> {
     resolve_and_install_deps_inner(
-        None,
+        prepared,
         forge,
         db,
         dirs,
@@ -1759,7 +1973,7 @@ pub async fn resolve_and_install_deps(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_and_install_deps_for_update(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     forge: &crate::forge::client::ForgeClient,
     db: &Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &QumaDirs,
@@ -1769,7 +1983,7 @@ pub async fn resolve_and_install_deps_for_update(
 ) -> Result<(Vec<i64>, Vec<crate::forge::models::DependencyNode>)> {
     prepared.validate(dirs)?;
     resolve_and_install_deps_inner(
-        Some(prepared),
+        prepared,
         forge,
         db,
         dirs,
@@ -1782,7 +1996,7 @@ pub async fn resolve_and_install_deps_for_update(
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_and_install_deps_inner(
-    prepared: Option<crate::server_transition::PreparedUpdate>,
+    prepared: crate::server_transition::PreparedPublication,
     forge: &crate::forge::client::ForgeClient,
     db: &Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &QumaDirs,
@@ -1852,20 +2066,15 @@ async fn resolve_and_install_deps_inner(
             version: &dep.version,
             guid: dep.guid.as_deref(),
         };
-        let db_id = if let Some(prepared) = &prepared {
-            crate::cli::install::download_and_install_for_update_with_arc(
-                prepared.clone(),
-                forge,
-                db,
-                dirs,
-                config,
-                &params,
-            )
-            .await?
-        } else {
-            crate::cli::install::download_and_install_with_arc(forge, db, dirs, config, &params)
-                .await?
-        };
+        let db_id = crate::cli::install::download_and_install_for_update_with_arc(
+            prepared.clone(),
+            forge,
+            db,
+            dirs,
+            config,
+            &params,
+        )
+        .await?;
 
         tracing::info!(
             dep.mod_id,
@@ -2007,20 +2216,23 @@ mod tests {
         let mut config = Config::default();
         config.backup.auto_backup = false;
         let archive = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{}")]);
-        let id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: archive.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: archive.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
         let relative = "SPT_Runtime/user/mods/TestMod/package.json";
         assert_eq!(db.get_files_for_mod(id).unwrap()[0].file_path, relative);
@@ -2029,9 +2241,23 @@ mod tests {
             .mod_overlay()
             .join("SPT/user/mods/TestMod/package.json")
             .exists());
-        disable_mod(&db, &dirs, &config, id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &config,
+            id,
+        )
+        .unwrap();
         assert!(dirs.disabled_dir().join(relative).is_file());
-        enable_mod(&db, &dirs, &config, id).unwrap();
+        enable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &config,
+            id,
+        )
+        .unwrap();
         assert!(dirs.mod_overlay().join(relative).is_file());
     }
 
@@ -2045,20 +2271,23 @@ mod tests {
             ("SPT/user/mods/TestMod/src/mod.ts", b"export class Mod {}"),
         ]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: Some("test-mod"),
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: Some("test-mod"),
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         let installed = db.get_mod(db_id).unwrap().unwrap();
@@ -2086,38 +2315,44 @@ mod tests {
 
         // First install succeeds
         let zip1 = create_test_zip(&[("SPT/user/mods/ModA/package.json", b"{\"name\":\"a\"}")]);
-        install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "ModA",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "ModA",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Second install with the SAME forge_mod_id should fail (UNIQUE constraint)
         let zip2 = create_test_zip(&[("SPT/user/mods/ModB/package.json", b"{\"name\":\"b\"}")]);
-        let result = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100), // same ID — triggers UNIQUE constraint
-            version_id: Some(300),
-            name: "ModB",
-            slug: None,
-            version: "2.0.0",
-            archive_path: zip2.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        });
+        let result = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100), // same ID — triggers UNIQUE constraint
+                version_id: Some(300),
+                name: "ModB",
+                slug: None,
+                version: "2.0.0",
+                archive_path: zip2.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        );
         assert!(result.is_err(), "duplicate forge_mod_id should fail");
 
         // ModB's files should NOT exist on disk (staging was cleaned up)
@@ -2146,20 +2381,23 @@ mod tests {
         };
         let db = Database::open_in_memory().unwrap();
         let old = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"old")]);
-        let id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1",
-            archive_path: old.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1",
+                archive_path: old.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
         let new = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"new")]);
         let staging = staging_tempdir(&dirs).unwrap();
@@ -2180,6 +2418,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let prepared = crate::server_transition::prepare_publication(prepared, &dirs, None)
+            .await
+            .unwrap();
         let db = Arc::new(parking_lot::Mutex::new(db));
         let observed_svm = svm.clone();
         let observed_db = db.clone();
@@ -2278,20 +2519,23 @@ mod tests {
 
         // Install v1
         let zip_v1 = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{\"v\":\"1\"}")]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Update to v2
@@ -2300,7 +2544,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_file.ts", b"new"),
         ]);
         update_mod_from_archive(
-            &crate::server_transition::test_prepared(&dirs),
+            &crate::server_transition::test_publication(&dirs),
             &db,
             &dirs,
             &Config::default(),
@@ -2335,20 +2579,23 @@ mod tests {
             ("SPT/user/mods/TestMod/old_only.ts", b"old content"),
             ("SPT/user/mods/TestMod/shared.json", b"{\"v\":\"1\"}"),
         ]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Verify v1 files exist
@@ -2367,7 +2614,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_only.ts", b"new content"),
         ]);
         update_mod_from_archive(
-            &crate::server_transition::test_prepared(&dirs),
+            &crate::server_transition::test_publication(&dirs),
             &db,
             &dirs,
             &Config::default(),
@@ -2421,20 +2668,23 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
 
         let zip = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{}")]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         assert!(spt_dir
@@ -2442,7 +2692,14 @@ mod tests {
             .join("SPT/user/mods/TestMod/package.json")
             .exists());
 
-        remove_mod_by_id(&db, &dirs, &Config::default(), db_id).unwrap();
+        remove_mod_by_id(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         assert!(!spt_dir
             .path()
@@ -2588,6 +2845,89 @@ mod tests {
         assert!(shared.is_empty());
     }
 
+    fn assert_toggle_refuses_untracked_nested_shadow(disable: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let db = Database::open_in_memory().unwrap();
+        let config = Config::default();
+        let tracked = "BepInEx/plugins/Toggle/tracked.dll";
+        let extra = "BepInEx/plugins/Toggle/nested/extra.dll";
+        let id = db
+            .insert_mod(Some(100), Some(1), "Toggle", None, "1", "forge", None, None)
+            .unwrap();
+        db.insert_file(id, tracked, Some("tracked-hash"), Some(7))
+            .unwrap();
+        db.set_mod_disabled(id, !disable).unwrap();
+        let source = if disable {
+            dirs.mod_overlay()
+        } else {
+            dirs.disabled_dir()
+        };
+        for (relative, bytes) in [
+            (tracked, b"tracked".as_slice()),
+            (extra, b"untracked".as_slice()),
+        ] {
+            let path = source.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let stale = dirs.disabled_dir().join("BepInEx/plugins/Toggle/stale.dll");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"stale stash").unwrap();
+        let legacy = db
+            .insert_mod(Some(200), Some(1), "Legacy", None, "1", "forge", None, None)
+            .unwrap();
+        db.set_mod_disabled(legacy, true).unwrap();
+        let old = "SPT_Runtime/user/mods/Legacy.disabled/config.json";
+        db.insert_file(legacy, old, Some("legacy-hash"), Some(6))
+            .unwrap();
+        let old_path = dirs.spt_server.join(old);
+        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        std::fs::write(&old_path, b"legacy").unwrap();
+        let prepared = crate::server_transition::test_publication_with_consumer(&dirs);
+        let shadow = dirs.headless_upper(1).join(extra);
+        std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+        std::fs::write(&shadow, b"private extra").unwrap();
+
+        let result = if disable {
+            disable_mod(&prepared, &db, &dirs, &config, id)
+        } else {
+            enable_mod(&prepared, &db, &dirs, &config, id)
+        };
+
+        assert!(
+            result.is_err(),
+            "an untracked nested consumer shadow must refuse the whole directory move"
+        );
+        assert_eq!(std::fs::read(source.join(tracked)).unwrap(), b"tracked");
+        assert_eq!(std::fs::read(source.join(extra)).unwrap(), b"untracked");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale stash");
+        assert_eq!(std::fs::read(&shadow).unwrap(), b"private extra");
+        assert_eq!(db.get_mod(id).unwrap().unwrap().disabled, !disable);
+        assert_eq!(db.get_files_for_mod(id).unwrap()[0].file_path, tracked);
+        assert_eq!(db.get_files_for_mod(legacy).unwrap()[0].file_path, old);
+        assert_eq!(std::fs::read(old_path).unwrap(), b"legacy");
+        assert!(!dirs
+            .disabled_dir()
+            .join("SPT_Runtime/user/mods/Legacy/config.json")
+            .exists());
+        assert_eq!(
+            db.count_backups_for_mod(100).unwrap(),
+            0,
+            "preflight must run before auto-backup"
+        );
+    }
+
+    #[test]
+    fn disable_refuses_untracked_nested_publication_shadow_before_side_effects() {
+        assert_toggle_refuses_untracked_nested_shadow(true);
+    }
+
+    #[test]
+    fn enable_refuses_untracked_nested_publication_shadow_before_side_effects() {
+        assert_toggle_refuses_untracked_nested_shadow(false);
+    }
+
     #[test]
     fn disable_and_enable_mod_moves_to_stash() {
         let spt_dir = setup_spt_dir();
@@ -2598,20 +2938,23 @@ mod tests {
             ("SPT/user/mods/TestMod/src/mod.ts", b"export class Mod {}"),
         ]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         assert!(spt_dir
@@ -2621,7 +2964,14 @@ mod tests {
         assert!(!db.get_mod(db_id).unwrap().unwrap().disabled);
 
         // Disable
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         // Files moved to stash
         assert!(!spt_dir.path().join("SPT/user/mods/TestMod").exists());
@@ -2642,7 +2992,14 @@ mod tests {
         assert!(files.iter().all(|f| !f.file_path.contains(".disabled")));
 
         // Enable
-        enable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        enable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         // Files restored to canonical location
         assert!(spt_dir
@@ -2665,25 +3022,35 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip = create_test_zip(&[("BepInEx/plugins/loose.dll", b"dll content")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "LooseMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "LooseMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         assert!(spt_dir.path().join("BepInEx/plugins/loose.dll").exists());
 
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         assert!(!spt_dir.path().join("BepInEx/plugins/loose.dll").exists());
         assert!(spt_dir
@@ -2695,7 +3062,14 @@ mod tests {
         let files = db.get_files_for_mod(db_id).unwrap();
         assert_eq!(files[0].file_path, "BepInEx/plugins/loose.dll");
 
-        enable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        enable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         assert!(spt_dir.path().join("BepInEx/plugins/loose.dll").exists());
         assert!(!spt_dir
@@ -2711,24 +3085,40 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{}")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
-        let result = disable_mod(&db, &dirs, &Config::default(), db_id);
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
+        let result = disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        );
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("already disabled"));
     }
@@ -2741,42 +3131,55 @@ mod tests {
 
         // Install mod A with files under BepInEx/plugins/SharedDir/
         let zip_a = create_test_zip(&[("BepInEx/plugins/SharedDir/a.dll", b"mod a")]);
-        let id_a = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "ModA",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_a.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let id_a = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "ModA",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_a.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Install mod B with files under the same directory
         let zip_b = create_test_zip(&[("BepInEx/plugins/SharedDir/b.dll", b"mod b")]);
-        let _id_b = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(101),
-            version_id: Some(201),
-            name: "ModB",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_b.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let _id_b = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(101),
+                version_id: Some(201),
+                name: "ModB",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_b.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Disable mod A — should not move mod B's file
-        disable_mod(&db, &dirs, &Config::default(), id_a).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            id_a,
+        )
+        .unwrap();
 
         // Mod A's file in stash
         assert!(spt_dir
@@ -2805,20 +3208,23 @@ mod tests {
 
         // Install v1
         let zip_v1 = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{\"v\":\"1\"}")]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Simulate: filesystem has v2 files, but DB still says v1
@@ -2846,7 +3252,7 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should now reflect v2
@@ -2874,20 +3280,23 @@ mod tests {
 
         // Install v1
         let zip_v1 = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{\"v\":\"1\"}")]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Simulate: pending marker exists, but filesystem still has v1 (swap never happened)
@@ -2908,7 +3317,7 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should still say v1
@@ -2930,7 +3339,7 @@ mod tests {
             .unwrap();
 
         // Run recovery — should not error
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // Marker should be cleared
@@ -2945,20 +3354,23 @@ mod tests {
 
         // Install v1
         let zip_v1 = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{\"v\":\"1\"}")]);
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Simulate partial copy: one new file exists, another doesn't
@@ -2994,7 +3406,7 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // The partially-copied new_a.ts (not in old set) should be deleted
@@ -3015,7 +3427,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
 
         // Should succeed with nothing to do
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         recover_pending_updates(&prepared, &db, &dirs).unwrap();
         assert!(db.list_pending_updates().unwrap().is_empty());
     }
@@ -3055,29 +3467,46 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{}")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
         assert!(spt_dir
             .path()
             .join("quartermaster/disabled/SPT/user/mods/TestMod/package.json")
             .exists());
 
-        remove_mod_by_id(&db, &dirs, &Config::default(), db_id).unwrap();
+        remove_mod_by_id(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         // Files should be gone from stash
         assert!(!spt_dir
@@ -3118,7 +3547,12 @@ mod tests {
             std::fs::write(&target, b"old").unwrap();
             db.insert_addon_file(addon, &old, Some(&"a".repeat(32)), Some(3))
                 .unwrap();
-            migrate_disabled_to_stash(&db, &dirs).unwrap();
+            migrate_disabled_to_stash(
+                &crate::server_transition::test_publication(&dirs),
+                &db,
+                &dirs,
+            )
+            .unwrap();
             assert_eq!(std::fs::read(target).unwrap(), b"old");
             assert!(!dirs
                 .disabled_dir()
@@ -3166,7 +3600,12 @@ mod tests {
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("package.json"), b"{}").unwrap();
 
-        migrate_disabled_to_stash(&db, &dirs).unwrap();
+        migrate_disabled_to_stash(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+        )
+        .unwrap();
 
         // DB paths should be canonical (stripped .disabled)
         let files = db.get_files_for_mod(mod_id).unwrap();
@@ -3191,20 +3630,23 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{}")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         // Pre-create stale stash entry
@@ -3215,7 +3657,14 @@ mod tests {
         std::fs::write(stale.join("old_file.txt"), b"stale").unwrap();
 
         // Disable should succeed despite collision
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         // Stale file should be gone, current file should be in stash
         assert!(!spt_dir
@@ -3228,6 +3677,521 @@ mod tests {
             .exists());
     }
 
+    fn seed_legacy_disabled_update(db: &Database, dirs: &QumaDirs, addon: bool) -> i64 {
+        let parent = db
+            .insert_mod(
+                Some(100),
+                Some(200),
+                "TestMod",
+                None,
+                "1.0.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        db.set_mod_disabled(parent, true).unwrap();
+        let id = if addon {
+            // Standalone addon migration requires a disabled mod; keep that prerequisite real.
+            let old = "SPT/user/mods/Parent.disabled/package.json";
+            let path = dirs.spt_server.join(old);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"parent config").unwrap();
+            db.insert_file(
+                parent,
+                old,
+                Some(&crate::spt::mods::compute_hash_public(b"parent config")),
+                Some(13),
+            )
+            .unwrap();
+            let id = db
+                .insert_addon(300, parent, 200, "Addon", None, "1.0.0", None)
+                .unwrap();
+            db.set_addon_disabled(id, true).unwrap();
+            id
+        } else {
+            parent
+        };
+        for (name, bytes) in [("keep.dll", b"old keep"), ("obsolete.dll", b"obsolete")] {
+            let old = format!("BepInEx/plugins/TestMod.disabled/{name}");
+            let path = dirs.spt_server.join(&old);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let hash = crate::spt::mods::compute_hash_public(bytes);
+            if addon {
+                db.insert_addon_file(id, &old, Some(&hash), Some(bytes.len() as i64))
+                    .unwrap();
+            } else {
+                db.insert_file(id, &old, Some(&hash), Some(bytes.len() as i64))
+                    .unwrap();
+            }
+        }
+        for (root, bytes) in [
+            (dirs.mod_overlay(), b"unknown shared".as_slice()),
+            (dirs.disabled_dir(), b"unknown stash".as_slice()),
+        ] {
+            let path = root.join("BepInEx/plugins/Unrelated/sentinel.dll");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        id
+    }
+
+    fn assert_legacy_update_sentinels(dirs: &QumaDirs) {
+        assert_eq!(
+            std::fs::read(
+                dirs.mod_overlay()
+                    .join("BepInEx/plugins/Unrelated/sentinel.dll")
+            )
+            .unwrap(),
+            b"unknown shared"
+        );
+        assert_eq!(
+            std::fs::read(
+                dirs.disabled_dir()
+                    .join("BepInEx/plugins/Unrelated/sentinel.dll")
+            )
+            .unwrap(),
+            b"unknown stash"
+        );
+    }
+
+    fn assert_legacy_disabled_update_succeeded(
+        prepared: &crate::server_transition::PreparedPublication,
+        db: &Database,
+        dirs: &QumaDirs,
+        id: i64,
+        addon: bool,
+    ) {
+        let mut files = if addon {
+            let item = db.get_addon(id).unwrap().unwrap();
+            assert_eq!(item.version, "2.0.0");
+            assert_eq!(item.forge_version_id, 201);
+            assert_eq!(item.mod_version_constraint.as_deref(), Some(">=1.0.0"));
+            assert!(item.disabled);
+            let parent = db.get_mod(item.parent_mod_id).unwrap().unwrap();
+            assert!(parent.disabled);
+            assert_eq!(parent.version, "1.0.0");
+            assert_eq!(
+                db.get_files_for_mod(parent.id).unwrap()[0].file_path,
+                "SPT/user/mods/Parent/package.json"
+            );
+            assert_eq!(
+                std::fs::read(
+                    dirs.disabled_dir()
+                        .join("SPT/user/mods/Parent/package.json")
+                )
+                .unwrap(),
+                b"parent config"
+            );
+            db.get_files_for_addon(id).unwrap()
+        } else {
+            let item = db.get_mod(id).unwrap().unwrap();
+            assert_eq!(item.version, "2.0.0");
+            assert_eq!(item.forge_version_id, Some(201));
+            assert!(item.disabled);
+            db.get_files_for_mod(id).unwrap()
+        };
+        files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        let wanted: [(&str, &[u8]); 2] = [
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ];
+        assert_eq!(files.len(), wanted.len());
+        for (file, (path, bytes)) in files.iter().zip(wanted) {
+            assert_eq!(file.file_path, path);
+            assert_eq!(
+                file.file_hash,
+                Some(crate::spt::mods::compute_hash_public(bytes))
+            );
+            assert_eq!(file.file_size, Some(bytes.len() as i64));
+            assert_eq!(
+                std::fs::read(dirs.disabled_dir().join(path)).unwrap(),
+                bytes
+            );
+            assert!(!dirs.mod_overlay().join(path).exists());
+        }
+        for old in [
+            "BepInEx/plugins/TestMod.disabled/keep.dll",
+            "BepInEx/plugins/TestMod.disabled/obsolete.dll",
+        ] {
+            assert!(
+                !dirs.spt_server.join(old).exists(),
+                "legacy source did not migrate: {old}"
+            );
+        }
+        assert!(db.list_pending_updates().unwrap().is_empty());
+        let obsolete = "BepInEx/plugins/TestMod/obsolete.dll";
+        let stale_in_stash = dirs.disabled_dir().join(obsolete).try_exists().unwrap();
+
+        // Enable even on the buggy source, so whole-directory mod resurrection is exercised.
+        if addon {
+            enable_addon(prepared, db, dirs, &Config::default(), id).unwrap();
+            assert!(!db.get_addon(id).unwrap().unwrap().disabled);
+        } else {
+            enable_mod(prepared, db, dirs, &Config::default(), id).unwrap();
+            assert!(!db.get_mod(id).unwrap().unwrap().disabled);
+        }
+        for (path, bytes) in wanted {
+            assert_eq!(std::fs::read(dirs.mod_overlay().join(path)).unwrap(), bytes);
+            assert!(!dirs.disabled_dir().join(path).exists());
+        }
+        assert_legacy_update_sentinels(dirs);
+        let published_obsolete = dirs.mod_overlay().join(obsolete).try_exists().unwrap();
+        assert!(
+            !stale_in_stash,
+            "update succeeded but left canonical obsolete.dll in stash; obsolete published after enable: {published_obsolete}"
+        );
+        assert!(!published_obsolete, "enable republished an obsolete DLL");
+        assert!(!dirs.disabled_dir().join(obsolete).exists());
+    }
+
+    #[test]
+    fn legacy_disabled_update_sync_mod_removes_obsolete_before_enable() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, false);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        update_mod_from_archive(
+            &prepared,
+            &db,
+            &dirs,
+            &Config::default(),
+            id,
+            Some(201),
+            "2.0.0",
+            archive.path(),
+            None,
+        )
+        .expect("legacy disabled mod update must succeed before stale-byte assertions");
+        assert_legacy_disabled_update_succeeded(&prepared, &db, &dirs, id, false);
+    }
+
+    #[test]
+    fn legacy_disabled_update_sync_addon_removes_obsolete_before_enable() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, true);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        update_addon_from_archive(
+            &prepared,
+            &db,
+            &dirs,
+            &Config::default(),
+            id,
+            201,
+            "2.0.0",
+            Some(">=1.0.0"),
+            archive.path(),
+        )
+        .expect("legacy disabled addon update must succeed before stale-byte assertions");
+        assert_legacy_disabled_update_succeeded(&prepared, &db, &dirs, id, true);
+    }
+
+    #[tokio::test]
+    async fn legacy_disabled_update_async_mod_removes_obsolete_before_enable() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, false);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        let staging = staging_tempdir(&dirs).unwrap();
+        let extracted = crate::spt::mods::extract_mod_for_layout(
+            archive.path(),
+            staging.path(),
+            crate::spt::layout::detect_layout(&dirs.spt_server).unwrap(),
+        )
+        .unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        apply_mod_update(
+            prepared.clone(),
+            db.clone(),
+            dirs.clone(),
+            Config::default(),
+            staging.path().into(),
+            extracted,
+            id,
+            201,
+            "2.0.0".into(),
+        )
+        .await
+        .expect("legacy disabled async mod update must complete all three phases");
+        assert_legacy_disabled_update_succeeded(&prepared, &db.lock(), &dirs, id, false);
+    }
+
+    #[tokio::test]
+    async fn legacy_disabled_update_async_addon_removes_obsolete_before_enable() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, true);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        let staging = staging_tempdir(&dirs).unwrap();
+        let extracted = crate::spt::mods::extract_mod_for_layout(
+            archive.path(),
+            staging.path(),
+            crate::spt::layout::detect_layout(&dirs.spt_server).unwrap(),
+        )
+        .unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        apply_addon_update(
+            prepared.clone(),
+            db.clone(),
+            dirs.clone(),
+            Config::default(),
+            staging.path().into(),
+            extracted,
+            id,
+            201,
+            "2.0.0".into(),
+            Some(">=1.0.0".into()),
+            300,
+        )
+        .await
+        .expect("legacy disabled async addon update must complete all three phases");
+        assert_legacy_disabled_update_succeeded(&prepared, &db.lock(), &dirs, id, true);
+    }
+
+    #[tokio::test]
+    async fn legacy_disabled_update_async_mod_marker_uses_canonical_old_paths() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, false);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        let staging = staging_tempdir(&dirs).unwrap();
+        let extracted = crate::spt::mods::extract_mod_for_layout(
+            archive.path(),
+            staging.path(),
+            crate::spt::layout::detect_layout(&dirs.spt_server).unwrap(),
+        )
+        .unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        let error = apply_mod_update_with_swap(
+            prepared.clone(),
+            db.clone(),
+            dirs.clone(),
+            Config::default(),
+            staging.path().into(),
+            extracted,
+            id,
+            201,
+            "2.0.0".into(),
+            |_, _, _| anyhow::bail!("R1: stop at mod swap after pending marker"),
+        )
+        .await
+        .expect_err("existing swap seam must retain a real pending marker");
+        assert_eq!(
+            error.to_string(),
+            "R1: stop at mod swap after pending marker"
+        );
+        let db = db.lock();
+        let item = db.get_mod(id).unwrap().unwrap();
+        assert_eq!(item.version, "1.0.0");
+        assert_eq!(item.forge_version_id, Some(200));
+        assert!(item.disabled);
+        let mut inventory: Vec<_> = db
+            .get_files_for_mod(id)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        inventory.sort();
+        assert_eq!(
+            inventory,
+            [
+                "BepInEx/plugins/TestMod/keep.dll",
+                "BepInEx/plugins/TestMod/obsolete.dll"
+            ]
+        );
+        for (name, bytes) in [("keep.dll", b"old keep"), ("obsolete.dll", b"obsolete")] {
+            assert_eq!(
+                std::fs::read(
+                    dirs.disabled_dir()
+                        .join(format!("BepInEx/plugins/TestMod/{name}"))
+                )
+                .unwrap(),
+                bytes
+            );
+            assert!(!dirs
+                .spt_server
+                .join(format!("BepInEx/plugins/TestMod.disabled/{name}"))
+                .exists());
+        }
+        assert!(!dirs
+            .disabled_dir()
+            .join("BepInEx/plugins/TestMod/new.dll")
+            .exists());
+        assert!(!dirs.mod_overlay().join("BepInEx/plugins/TestMod").exists());
+        assert_legacy_update_sentinels(&dirs);
+        let pending = db.list_pending_updates().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "must reach marker insertion, not fail preflight or migration"
+        );
+        let marker = &pending[0];
+        assert_eq!(marker.mod_db_id, id);
+        assert_eq!(marker.item_type, "mod");
+        assert_eq!(marker.version_id, 201);
+        assert_eq!(marker.version_str, "2.0.0");
+        assert_eq!(marker.forge_addon_id, None);
+        let mut old_paths: Vec<String> = serde_json::from_str(&marker.old_file_paths).unwrap();
+        old_paths.sort();
+        assert_eq!(
+            old_paths,
+            [
+                "BepInEx/plugins/TestMod/keep.dll",
+                "BepInEx/plugins/TestMod/obsolete.dll"
+            ],
+            "pending_updates.old_file_paths must describe canonical migrated originals"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_disabled_update_async_addon_marker_uses_canonical_old_paths() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Database::open_in_memory().unwrap();
+        let id = seed_legacy_disabled_update(&db, &dirs, true);
+        let archive = create_test_zip(&[
+            ("BepInEx/plugins/TestMod/keep.dll", b"new keep"),
+            ("BepInEx/plugins/TestMod/new.dll", b"new file"),
+        ]);
+        let staging = staging_tempdir(&dirs).unwrap();
+        let extracted = crate::spt::mods::extract_mod_for_layout(
+            archive.path(),
+            staging.path(),
+            crate::spt::layout::detect_layout(&dirs.spt_server).unwrap(),
+        )
+        .unwrap();
+        // Lose actual extracted sources deterministically, before the real swap, not via a failpoint.
+        for file in &extracted {
+            std::fs::remove_file(staging.path().join(&file.path)).unwrap();
+        }
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        let error = apply_addon_update(
+            prepared.clone(),
+            db.clone(),
+            dirs.clone(),
+            Config::default(),
+            staging.path().into(),
+            extracted,
+            id,
+            201,
+            "2.0.0".into(),
+            Some(">=1.0.0".into()),
+            300,
+        )
+        .await
+        .expect_err("missing staged sources must fail after marker insertion");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .expect("real missing-source I/O failure")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let db = db.lock();
+        let item = db.get_addon(id).unwrap().unwrap();
+        assert_eq!(item.version, "1.0.0");
+        assert_eq!(item.forge_version_id, 200);
+        assert_eq!(item.mod_version_constraint, None);
+        assert!(item.disabled);
+        assert!(db.get_mod(item.parent_mod_id).unwrap().unwrap().disabled);
+        assert_eq!(
+            db.get_files_for_mod(item.parent_mod_id).unwrap()[0].file_path,
+            "SPT/user/mods/Parent/package.json"
+        );
+        assert_eq!(
+            std::fs::read(
+                dirs.disabled_dir()
+                    .join("SPT/user/mods/Parent/package.json")
+            )
+            .unwrap(),
+            b"parent config"
+        );
+        let mut inventory: Vec<_> = db
+            .get_files_for_addon(id)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        inventory.sort();
+        assert_eq!(
+            inventory,
+            [
+                "BepInEx/plugins/TestMod/keep.dll",
+                "BepInEx/plugins/TestMod/obsolete.dll"
+            ]
+        );
+        for (name, bytes) in [("keep.dll", b"old keep"), ("obsolete.dll", b"obsolete")] {
+            assert_eq!(
+                std::fs::read(
+                    dirs.disabled_dir()
+                        .join(format!("BepInEx/plugins/TestMod/{name}"))
+                )
+                .unwrap(),
+                bytes
+            );
+            assert!(!dirs
+                .spt_server
+                .join(format!("BepInEx/plugins/TestMod.disabled/{name}"))
+                .exists());
+        }
+        assert!(!dirs
+            .disabled_dir()
+            .join("BepInEx/plugins/TestMod/new.dll")
+            .exists());
+        assert!(!dirs.mod_overlay().join("BepInEx/plugins/TestMod").exists());
+        assert_legacy_update_sentinels(&dirs);
+        let pending = db.list_pending_updates().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "must reach marker insertion, not fail preflight or migration"
+        );
+        let marker = &pending[0];
+        assert_eq!(marker.mod_db_id, id);
+        assert_eq!(marker.item_type, "addon");
+        assert_eq!(marker.version_id, 201);
+        assert_eq!(marker.version_str, "2.0.0");
+        assert_eq!(marker.forge_addon_id, Some(300));
+        let mut old_paths: Vec<String> = serde_json::from_str(&marker.old_file_paths).unwrap();
+        old_paths.sort();
+        assert_eq!(
+            old_paths,
+            [
+                "BepInEx/plugins/TestMod/keep.dll",
+                "BepInEx/plugins/TestMod/obsolete.dll"
+            ],
+            "pending_updates.old_file_paths must describe canonical migrated originals"
+        );
+    }
+
     #[test]
     fn update_disabled_mod_updates_in_stash() {
         let spt_dir = setup_spt_dir();
@@ -3235,23 +4199,33 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip_v1 = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"{\"v\":\"1\"}")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: Some(100),
-            version_id: Some(200),
-            name: "TestMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip_v1.path(),
-            source: ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip_v1.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
-        disable_mod(&db, &dirs, &Config::default(), db_id).unwrap();
+        disable_mod(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            db_id,
+        )
+        .unwrap();
 
         // Update while disabled
         let zip_v2 = create_test_zip(&[
@@ -3259,7 +4233,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_file.ts", b"new"),
         ]);
         update_mod_from_archive(
-            &crate::server_transition::test_prepared(&dirs),
+            &crate::server_transition::test_publication(&dirs),
             &db,
             &dirs,
             &Config::default(),
@@ -3323,7 +4297,12 @@ mod tests {
         std::fs::write(stash_path.join("package.json"), b"{}").unwrap();
 
         // Should be a no-op — no .disabled in DB paths
-        migrate_disabled_to_stash(&db, &dirs).unwrap();
+        migrate_disabled_to_stash(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+        )
+        .unwrap();
 
         // Everything still in place
         assert!(spt_dir
@@ -3341,20 +4320,23 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let zip = create_test_zip(&[("BepInEx/plugins/TestMod/test.dll", b"fake dll content")]);
 
-        let db_id = install_mod_from_archive(&InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &Config::default(),
-            forge_mod_id: None,
-            version_id: None,
-            name: "TestFileMod",
-            slug: None,
-            version: "1.0.0",
-            archive_path: zip.path(),
-            source: ModSource::File,
-            source_url: None,
-            guid: None,
-        })
+        let db_id = install_mod_from_archive(
+            &crate::server_transition::test_publication(&dirs),
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &Config::default(),
+                forge_mod_id: None,
+                version_id: None,
+                name: "TestFileMod",
+                slug: None,
+                version: "1.0.0",
+                archive_path: zip.path(),
+                source: ModSource::File,
+                source_url: None,
+                guid: None,
+            },
+        )
         .unwrap();
 
         let installed = db.get_mod(db_id).unwrap().unwrap();

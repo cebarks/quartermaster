@@ -296,6 +296,9 @@ async fn trigger_install_for_request(
             }
         }
     } else {
+        let prepared = super::mods::prepare_runtime_update(state)
+            .await
+            .map_err(|error| format!("Install refused: {error:#}"))?;
         let Some(task_id) =
             state
                 .tasks
@@ -321,6 +324,7 @@ async fn trigger_install_for_request(
             let result = async {
                 // Install dependencies first
                 let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
+                    prepared.clone(),
                     &forge,
                     &db,
                     &dirs,
@@ -333,6 +337,7 @@ async fn trigger_install_for_request(
                 tasks.update_message(task_id, format!("Downloading {mod_name}…"));
 
                 let db_id = crate::web::install::web_download_extract_and_record(
+                    prepared.clone(),
                     &forge,
                     &db,
                     &dirs,

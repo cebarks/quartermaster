@@ -49,10 +49,6 @@ pub fn resolve_context(cli: &Cli) -> Result<CliContext> {
 
     crate::ops::cleanup_staging(&dirs);
 
-    if let Err(e) = crate::ops::migrate_disabled_to_stash(&db, &dirs) {
-        tracing::error!(err = %e, "failed to migrate disabled mods to stash");
-    }
-
     let forge = ForgeClient::new()?;
 
     let container_mgr = ContainerManager::new(config.container_stop_timeout).ok();
@@ -65,6 +61,24 @@ pub fn resolve_context(cli: &Cli) -> Result<CliContext> {
         forge,
         container_mgr,
     })
+}
+
+/// Prepare shared mutation before any filesystem/inventory side effect. Inspection
+/// commands deliberately never call this helper or perform legacy migration.
+pub async fn prepare_publication(
+    ctx: &CliContext,
+) -> Result<crate::server_transition::PreparedPublication> {
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
+    crate::server_transition::prepare_publication(prepared, &ctx.dirs, ctx.container_mgr.as_ref())
+        .await
 }
 
 /// Truncate a string to at most `max` characters, appending "…" if truncated.

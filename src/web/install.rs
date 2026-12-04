@@ -9,6 +9,7 @@ use crate::forge::models::ForgeVersion;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn web_download_extract_and_record(
+    prepared: crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &Arc<Mutex<Database>>,
     dirs: &QumaDirs,
@@ -34,21 +35,27 @@ pub async fn web_download_extract_and_record(
     let dirs = dirs.clone();
     let config = config.clone();
     let db_id = actix_web::web::block(move || {
+        let _archive_owner = tmp_dir;
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
         let db = db_clone.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id: Some(mod_id),
-            version_id: Some(version_id),
-            name: &mod_name_owned,
-            slug: mod_slug_owned.as_deref(),
-            version: &version_str,
-            archive_path: &archive_path,
-            source: crate::ops::ModSource::Forge,
-            source_url: None,
-            guid: None,
-        })
+        crate::ops::install_mod_from_archive(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(mod_id),
+                version_id: Some(version_id),
+                name: &mod_name_owned,
+                slug: mod_slug_owned.as_deref(),
+                version: &version_str,
+                archive_path: &archive_path,
+                source: crate::ops::ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
     })
     .await??;
 
@@ -56,6 +63,7 @@ pub async fn web_download_extract_and_record(
 }
 
 pub async fn web_install_from_url(
+    prepared: crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &Arc<Mutex<Database>>,
     dirs: &QumaDirs,
@@ -73,21 +81,27 @@ pub async fn web_install_from_url(
     let dirs = dirs.clone();
     let config = config.clone();
     let db_id = actix_web::web::block(move || {
+        let _archive_owner = tmp_dir;
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
         let db = db_clone.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id: None,
-            version_id: None,
-            name: &mod_name_owned,
-            slug: None,
-            version: "unknown",
-            archive_path: &archive_path,
-            source: crate::ops::ModSource::Url,
-            source_url: Some(&url_owned),
-            guid: None,
-        })
+        crate::ops::install_mod_from_archive(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: None,
+                version_id: None,
+                name: &mod_name_owned,
+                slug: None,
+                version: "unknown",
+                archive_path: &archive_path,
+                source: crate::ops::ModSource::Url,
+                source_url: Some(&url_owned),
+                guid: None,
+            },
+        )
     })
     .await??;
 

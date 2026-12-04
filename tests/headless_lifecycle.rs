@@ -116,6 +116,7 @@ fn explicit_lifecycle_enforces_current_policy_before_start() {
             dirs.headless_base.clone(),
             dirs.headless_upper(1),
             dirs.headless_work(1),
+            dirs.headless_runtime(1),
             dirs.mod_overlay(),
         ] {
             std::fs::create_dir_all(p).unwrap();
@@ -127,6 +128,7 @@ fn explicit_lifecycle_enforces_current_policy_before_start() {
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
         let root = tmp.path().to_owned();
+        let runtime = dirs.headless_runtime(1);
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = calls.clone();
         let join = std::thread::spawn(move || {
@@ -156,7 +158,7 @@ fn explicit_lifecycle_enforces_current_policy_before_start() {
                 let line = request.lines().next().unwrap().to_owned();
                 recorded.lock().unwrap().push(line.clone());
                 let (code, body) = if line.contains("/json") {
-                    (200,serde_json::json!({"Id":"owned-id","Name":"/fika-headless-1","Config":{"Labels":{"managed-by":"quma","quma.managed-by":"quartermaster-clients","quma.client.index":"1"}},"State":{"Status":if running{"running"}else{"exited"},"Running":running,"Paused":false,"Restarting":false,"Pid":if running{123}else{0}},"HostConfig":{"Binds":[format!("{}:/opt/tarkov:O,upperdir={},workdir={}",root.join("headless").display(),root.join("overlays/headless/client-1/upper").display(),root.join("overlays/headless/client-1/work").display())]}}).to_string())
+                    (200,serde_json::json!({"Id":"owned-id","Name":"/fika-headless-1","Config":{"Labels":{"managed-by":"quma","quma.managed-by":"quartermaster-clients","quma.client.index":"1"}},"State":{"Status":if running{"running"}else{"exited"},"Running":running,"Paused":false,"Restarting":false,"Pid":if running{123}else{0}},"HostConfig":{"Binds":[format!("{}:/opt/tarkov:Z",runtime.display())]}}).to_string())
                 } else if line.contains("/start") {
                     assert!(
                         root.join("headless-policy/client-1").is_dir(),
@@ -198,14 +200,23 @@ fn explicit_lifecycle_enforces_current_policy_before_start() {
             .env("QUMA_LIFECYCLE_ROOT", tmp.path())
             .env("QUMA_LIFECYCLE_CASE", case)
             .env("DOCKER_HOST", format!("unix://{}", socket.display()))
-            .output()
-            .unwrap();
+            .output();
         done.store(true, Ordering::SeqCst);
-        join.join().unwrap();
+        let joined = join.join();
+        if let Err(error) = dirs.headless_overlay_mount(1).unmount() {
+            let preserved = tmp.keep();
+            panic!(
+                "case {case}: ordinary owned-view unmount failed: {error:#}; preserved scratch at {}",
+                preserved.display()
+            );
+        }
+        joined.expect("disposable lifecycle API thread failed");
+        let output = output.expect("failed to run lifecycle child");
         assert!(
             output.status.success(),
-            "case {case}: {}",
-            String::from_utf8_lossy(&output.stdout)
+            "case {case}: stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         let calls = calls.lock().unwrap();
         if case.contains("invalid") {

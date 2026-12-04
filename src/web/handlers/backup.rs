@@ -145,14 +145,23 @@ pub async fn restore_backup(
             .finish());
     }
 
+    let prepared = super::mods::prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let is_full = backup_type == "full";
     let db = state.db.clone();
 
     web::block(move || {
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
         let db = db.lock();
         match backup_type.as_str() {
-            "mod" => crate::backup::restore_mod_backup(&db, &dirs, &config, backup_db_id)?,
-            "full" => crate::backup::restore_full_backup(&db, &dirs, &config, backup_db_id)?,
+            "mod" => {
+                crate::backup::restore_mod_backup(&prepared, &db, &dirs, &config, backup_db_id)?
+            }
+            "full" => {
+                crate::backup::restore_full_backup(&prepared, &db, &dirs, &config, backup_db_id)?
+            }
             _ => anyhow::bail!("unknown backup type: {backup_type}"),
         }
         Ok::<_, anyhow::Error>(())

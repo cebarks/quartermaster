@@ -16,6 +16,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Expose shared mod plugins to clean headless installations through a canonical host FUSE view with private-over-shared-over-base precedence (#392). Require stopped, safely unmounted managed consumers before shared install/update/remove, restore, recovery or required Fika.Headless publication; refuse unknown private DLL shadows without deleting private data or pending evidence. Keep ordinary server lifecycle, private Fika edits, current bootstrap checks, empty queues and group saves non-disruptive. Prepare per-client Fika settings and Game.ini affinity without changing shared/base files or live hot reload; retain creation ownership and first-boot cleanup diagnostics.
 - Submit exact SPT edition identifiers during invite registration: `Prepare To Escape`, `Edge Of Darkness`, and `Unheard` (#391).
 - Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.

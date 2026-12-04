@@ -22,6 +22,9 @@ fn metadata_str(metadata: Option<&str>, key: &str) -> Option<String> {
 /// All install/update ops are expected to have `archive_path` set (pre-staged by
 /// the queue/staging functions). No Forge API calls are made at apply time.
 pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
+    if ctx.db.list_pending_ops()?.is_empty() {
+        return Ok(0);
+    }
     let guard = crate::server_transition::acquire(&ctx.dirs).await?;
     drain_all_under_transition(ctx, guard).await
 }
@@ -30,6 +33,10 @@ pub async fn drain_all_under_transition(
     ctx: &CliContext,
     guard: std::sync::Arc<crate::server_transition::TransitionGuard>,
 ) -> Result<usize> {
+    let pending = ctx.db.list_pending_ops()?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
     let prepared = crate::server_transition::prepare_update(
         guard,
         &ctx.config,
@@ -38,7 +45,12 @@ pub async fn drain_all_under_transition(
         None,
     )
     .await?;
-    let pending = ctx.db.list_pending_ops()?;
+    let prepared = crate::server_transition::prepare_publication(
+        prepared,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+    )
+    .await?;
     let mut applied = 0;
 
     for op in &pending {
@@ -114,8 +126,9 @@ pub async fn drain_all_under_transition(
                     let mod_version_constraint =
                         metadata_str(op.metadata.as_deref(), "mod_version_constraint");
 
-                    if let Err(e) =
-                        crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
+                    if let Err(e) = crate::ops::install_addon_from_archive(
+                        &prepared,
+                        &crate::ops::InstallAddonRequest {
                             db: &ctx.db,
                             dirs: &ctx.dirs,
                             config: &ctx.config,
@@ -129,8 +142,8 @@ pub async fn drain_all_under_transition(
                             archive_path: archive,
                             source: crate::ops::ModSource::Forge,
                             source_url: None,
-                        })
-                    {
+                        },
+                    ) {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(
@@ -200,6 +213,7 @@ pub async fn drain_all_under_transition(
                 crate::db::users::QueueAction::Remove => {
                     if let Some(installed) = ctx.db.get_addon_by_forge_id(forge_addon_id)? {
                         if let Err(e) = crate::ops::remove_addon_by_id(
+                            &prepared,
                             &ctx.db,
                             &ctx.dirs,
                             &ctx.config,
@@ -267,6 +281,7 @@ pub async fn drain_all_under_transition(
                 let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
 
                 let installed_db_id = match crate::ops::install_mod_from_archive(
+                    &prepared,
                     &crate::ops::InstallRequest {
                         db: &ctx.db,
                         dirs: &ctx.dirs,
@@ -333,7 +348,9 @@ pub async fn drain_all_under_transition(
                             reverse_deps.iter().map(|m| m.name.as_str()).collect();
                         println!("    Also removing dependents: {}", names.join(", "));
                         for dep in reverse_deps.iter().rev() {
-                            if let Err(e) = crate::cli::remove::remove_single_mod(dep, ctx) {
+                            if let Err(e) =
+                                crate::cli::remove::remove_single_mod(&prepared, dep, ctx)
+                            {
                                 let remaining = pending.len() - applied - 1;
                                 eprintln!("\n  Error: {e:#}");
                                 eprintln!(
@@ -343,7 +360,9 @@ pub async fn drain_all_under_transition(
                             }
                         }
                     }
-                    if let Err(e) = crate::cli::remove::remove_single_mod(&installed, ctx) {
+                    if let Err(e) =
+                        crate::cli::remove::remove_single_mod(&prepared, &installed, ctx)
+                    {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(
@@ -429,4 +448,137 @@ pub async fn drain_all_under_transition(
     }
 
     Ok(applied)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, db::Database, dirs::QumaDirs, forge::client::ForgeClient};
+
+    fn queue_context(dirs: QumaDirs) -> CliContext {
+        CliContext {
+            spt_info: crate::spt::detect::SptInfo {
+                root: dirs.spt_server.clone(),
+                spt_version: "4.0.0".into(),
+                tarkov_version: "test".into(),
+            },
+            dirs,
+            config: Config {
+                server_port: Some(1),
+                ..Config::default()
+            },
+            db: Database::open_in_memory().unwrap(),
+            forge: ForgeClient::with_base_url("http://127.0.0.1:1".into()).unwrap(),
+            container_mgr: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_cli_queue_ignores_busy_transition_and_consumers() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let footprint = dirs.headless_runtime(1).join("live-sentinel");
+        std::fs::create_dir_all(footprint.parent().unwrap()).unwrap();
+        std::fs::write(&footprint, b"live bytes").unwrap();
+        let _transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        let _client = crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let ctx = queue_context(dirs);
+
+        let count = drain_all(&ctx).await.unwrap();
+
+        assert_eq!(count, 0);
+        assert_eq!(std::fs::read(footprint).unwrap(), b"live bytes");
+        assert!(ctx.db.list_pending_updates().unwrap().is_empty());
+        assert!(
+            !ctx.dirs.mod_overlay().exists(),
+            "empty queue must not prepare or create publication layers"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_cli_queue_rechecks_under_transition_without_preparing_consumers() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.headless_runtime(1)).unwrap();
+        let guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        let _client = crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let ctx = queue_context(dirs);
+        assert_eq!(drain_all_under_transition(&ctx, guard).await.unwrap(), 0);
+        assert!(!ctx.dirs.mod_overlay().exists());
+    }
+
+    #[tokio::test]
+    async fn busy_cli_queue_retains_archive_metadata_pending_marker_and_inventory() {
+        use crate::db::users::{InsertPendingOp, QueueAction};
+        for client_busy in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let ctx = queue_context(dirs.clone());
+            let id = ctx
+                .db
+                .insert_mod(Some(800), Some(1), "Queued", None, "1", "forge", None, None)
+                .unwrap();
+            let relative = "BepInEx/plugins/Queued.dll";
+            let shared = dirs.mod_overlay().join(relative);
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(&shared, b"current bytes").unwrap();
+            ctx.db
+                .insert_file(id, relative, Some("current-hash"), Some(13))
+                .unwrap();
+            ctx.db
+                .insert_pending_update(id, 2, "2", "[]", "[]")
+                .unwrap();
+            std::fs::create_dir_all(dirs.queue_dir()).unwrap();
+            let archive = dirs.queue_dir().join("download.zip");
+            std::fs::write(&archive, b"staged archive").unwrap();
+            let metadata = r#"{"version":"2","queued_for":[42]}"#;
+            let op = ctx
+                .db
+                .insert_pending_op(&InsertPendingOp {
+                    action: QueueAction::Update,
+                    forge_mod_id: Some(800),
+                    forge_version_id: Some(2),
+                    mod_name: "Queued",
+                    metadata: Some(metadata),
+                    queued_by: Some("admin"),
+                    item_type: "mod",
+                    forge_addon_id: None,
+                    archive_path: Some(archive.to_str().unwrap()),
+                    source: "forge",
+                    source_url: None,
+                })
+                .unwrap();
+            let _transition = if client_busy {
+                None
+            } else {
+                Some(crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap())
+            };
+            let _client = if client_busy {
+                Some(crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, 1).unwrap())
+            } else {
+                None
+            };
+
+            let error = drain_all(&ctx).await.unwrap_err();
+
+            assert!(
+                format!("{error:#}").contains("busy"),
+                "unexpected refusal: {error:#}"
+            );
+            assert_eq!(std::fs::read(&archive).unwrap(), b"staged archive");
+            assert_eq!(std::fs::read(&shared).unwrap(), b"current bytes");
+            let pending = ctx.db.list_pending_ops().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, op);
+            assert_eq!(pending[0].metadata.as_deref(), Some(metadata));
+            assert_eq!(pending[0].archive_path.as_deref(), archive.to_str());
+            assert_eq!(ctx.db.list_pending_updates().unwrap().len(), 1);
+            let files = ctx.db.get_files_for_mod(id).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_path, relative);
+            assert_eq!(files[0].file_hash.as_deref(), Some("current-hash"));
+            assert_eq!(ctx.db.get_mod(id).unwrap().unwrap().version, "1");
+        }
+    }
 }

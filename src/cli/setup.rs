@@ -191,6 +191,7 @@ fn prompt_fika() -> Result<bool> {
 
 // TODO(debt): duplicates install_single_mod logic from install.rs — extract a context-free helper
 async fn install_from_forge(
+    prepared: &crate::server_transition::PreparedPublication,
     forge: &crate::forge::client::ForgeClient,
     dirs: &crate::dirs::QumaDirs,
     db: &Database,
@@ -226,6 +227,7 @@ async fn install_from_forge(
     println!("  {} v{}", forge_mod.name, version_str);
 
     super::install::download_and_install(
+        prepared,
         forge,
         db,
         dirs,
@@ -246,6 +248,7 @@ async fn install_from_forge(
 }
 
 async fn install_infrastructure_from_forge(
+    mgr: &ContainerManager,
     dirs: &crate::dirs::QumaDirs,
     db: &Database,
     config: &Config,
@@ -258,10 +261,20 @@ async fn install_infrastructure_from_forge(
         return Ok(());
     }
 
+    if db.get_mod_by_forge_id(FIKA_SERVER_FORGE_ID)?.is_some()
+        && db.get_mod_by_forge_id(FIKA_CLIENT_FORGE_ID)?.is_some()
+    {
+        return Ok(());
+    }
+    let guard = crate::server_transition::acquire(dirs).await?;
+    let prepared =
+        crate::server_transition::prepare_update(guard, config, dirs, Some(mgr), None).await?;
+    let prepared = crate::server_transition::prepare_publication(prepared, dirs, Some(mgr)).await?;
     let forge = ForgeClient::new()?;
 
     println!("\nInstalling Fika...");
     install_from_forge(
+        &prepared,
         &forge,
         dirs,
         db,
@@ -271,6 +284,7 @@ async fn install_infrastructure_from_forge(
     )
     .await?;
     install_from_forge(
+        &prepared,
         &forge,
         dirs,
         db,
@@ -588,7 +602,7 @@ async fn bootstrap(mgr: &ContainerManager, p: ResolvedSetup, _cli: &Cli) -> Resu
     let db = create_db_and_admin(&dirs, &p.admin_password)?;
 
     // 8. Install infrastructure mods from Forge
-    install_infrastructure_from_forge(&dirs, &db, &config, p.install_fika).await?;
+    install_infrastructure_from_forge(mgr, &dirs, &db, &config, p.install_fika).await?;
 
     // 9. Summary
     print_summary(&config, &p.data_dir, p.install_fika);
@@ -650,7 +664,7 @@ async fn wrap_existing(
     }
 
     // 5. Install infrastructure mods from Forge
-    install_infrastructure_from_forge(&dirs, &db, &config, p.install_fika).await?;
+    install_infrastructure_from_forge(mgr, &dirs, &db, &config, p.install_fika).await?;
 
     // 6. Summary
     print_summary(&config, &p.data_dir, p.install_fika);

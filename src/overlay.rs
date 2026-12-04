@@ -15,7 +15,7 @@ pub struct OverlayMount {
     pub merged_dir: PathBuf,
 }
 
-fn decode_mount_path(encoded: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_mount_path(encoded: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut index = 0;
     while index < encoded.len() {

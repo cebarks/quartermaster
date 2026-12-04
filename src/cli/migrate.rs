@@ -43,7 +43,24 @@ pub async fn run(dry_run: bool, cli: &crate::cli::Cli) -> Result<()> {
         return Ok(());
     }
 
-    // Write marker
+    let legacy_dirs = QumaDirs::from_legacy(root.clone());
+    let config_path = Config::resolve_path(cli.config.as_deref(), Some(&root));
+    let config = Config::load_with_env(&config_path)?;
+    let manager = crate::container::ContainerManager::new(config.container_stop_timeout).ok();
+    let guard = crate::server_transition::acquire(&legacy_dirs).await?;
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &config,
+        &legacy_dirs,
+        manager.as_ref(),
+        None,
+    )
+    .await?;
+    let prepared =
+        crate::server_transition::prepare_publication(prepared, &legacy_dirs, manager.as_ref())
+            .await?;
+
+    // Write marker only after all publication consumers are proven safe.
     let marker = root.join(".migration-in-progress");
     std::fs::write(&marker, "").context("failed to write migration marker")?;
 
@@ -78,7 +95,8 @@ pub async fn run(dry_run: bool, cli: &crate::cli::Cli) -> Result<()> {
     let db_path = dirs.db_path();
     if db_path.exists() {
         let db = Database::open(&db_path).context("failed to open database")?;
-        migrate_to_overlay_layout(&db, &dirs).context("failed to migrate to overlay layout")?;
+        migrate_to_overlay_layout(&prepared, &db, &dirs)
+            .context("failed to migrate to overlay layout")?;
     }
 
     // Remove marker
@@ -124,6 +142,7 @@ const QUMA_OWNED: &[&str] = &[
     "logs",
     "spt-server",
     ".migration-in-progress",
+    "headless-policy",
     // dev/editor artifacts
     ".claude",
     ".mcp.json",
@@ -302,7 +321,14 @@ fn update_config(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate_to_overlay_layout(db: &Database, dirs: &QumaDirs) -> Result<()> {
+pub fn migrate_to_overlay_layout(
+    prepared: &crate::server_transition::PreparedPublication,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    let affected = db.get_all_tracked_files()?;
+    prepared.validate_paths(dirs, affected.iter().map(|file| file.file_path.as_str()))?;
     if dirs.is_legacy() {
         bail!("Cannot migrate to overlay layout from legacy layout. Run the standard migration first.");
     }
@@ -607,7 +633,12 @@ mod tests {
             .expect("write config");
 
         // Run migration
-        super::migrate_to_overlay_layout(&db, &dirs).expect("migrate");
+        super::migrate_to_overlay_layout(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+        )
+        .expect("migrate");
 
         // Assert mod files moved to mod_overlay()
         assert!(
@@ -694,7 +725,12 @@ mod tests {
         std::fs::write(plugin_subdir.join("plugin.dll"), "plugin dll").expect("write plugin.dll");
 
         // Run migration
-        migrate_to_overlay_layout(&db, &dirs).expect("migrate");
+        migrate_to_overlay_layout(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+        )
+        .expect("migrate");
 
         // Untracked mods should be moved to mod overlay
         assert!(

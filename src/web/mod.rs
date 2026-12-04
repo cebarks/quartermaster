@@ -981,7 +981,7 @@ pub(crate) async fn prepare_mod_files_for_startup(
     config: &crate::config::Config,
     manager: Option<&crate::container::ContainerManager>,
 ) -> Result<Option<crate::server_transition::PreparedUpdate>> {
-    prepare_mod_files_for_startup_with(db, dirs, |guard| {
+    prepare_mod_files_for_startup_with(db, dirs, manager.cloned(), |guard| {
         crate::server_transition::prepare_update(guard, config, dirs, manager, None)
     })
     .await
@@ -990,6 +990,7 @@ pub(crate) async fn prepare_mod_files_for_startup(
 async fn prepare_mod_files_for_startup_with<F, Fut>(
     db: Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &crate::dirs::QumaDirs,
+    manager: Option<crate::container::ContainerManager>,
     prepare: F,
 ) -> Result<Option<crate::server_transition::PreparedUpdate>>
 where
@@ -1006,7 +1007,7 @@ where
     let prepared = prepare(guard).await.context(
         "startup repair blocked; safely stop the server, resolve inspection/unmount errors (explicitly unmount unmanaged runtimes), then retry startup; pending markers and staging are preserved",
     )?;
-    repair_mod_files_under_transition(db, dirs, prepared.clone()).await?;
+    repair_mod_files_under_transition(db, dirs, prepared.clone(), manager.as_ref()).await?;
     Ok(Some(prepared))
 }
 
@@ -1016,7 +1017,13 @@ pub(crate) async fn repair_mod_files_under_transition(
     db: Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &crate::dirs::QumaDirs,
     prepared: crate::server_transition::PreparedUpdate,
+    manager: Option<&crate::container::ContainerManager>,
 ) -> Result<()> {
+    let probe = db.clone();
+    if !tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await?? {
+        return Ok(());
+    }
+    let prepared = crate::server_transition::prepare_publication(prepared, dirs, manager).await?;
     let dirs = dirs.clone();
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
@@ -1217,6 +1224,7 @@ mod startup_tests {
             let result = super::prepare_mod_files_for_startup_with(
                 fixture.db.clone(),
                 &fixture.dirs,
+                None,
                 move |guard| async move {
                     crate::server_transition::test_prepare_stopped(
                         guard,
@@ -1244,7 +1252,7 @@ mod startup_tests {
         let db = fixture.db.clone();
         let startup = tokio::spawn(async move {
             let preparation_dirs = dirs.clone();
-            super::prepare_mod_files_for_startup_with(db, &dirs, move |guard| async move {
+            super::prepare_mod_files_for_startup_with(db, &dirs, None, move |guard| async move {
                 crate::server_transition::test_prepare_stopped(
                     guard,
                     &preparation_dirs,
@@ -1297,7 +1305,7 @@ mod startup_tests {
         let staging = crate::ops::staging_tempdir(&dirs).unwrap();
         std::fs::write(staging.path().join("active.zip"), b"downloading").unwrap();
         let _busy = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
-        let prepared = super::prepare_mod_files_for_startup_with(db, &dirs, |_| async {
+        let prepared = super::prepare_mod_files_for_startup_with(db, &dirs, None, |_| async {
             panic!("no-work startup must not inspect/unmount a live runtime")
         })
         .await
@@ -1500,7 +1508,7 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
 
     prepare_mod_files_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
 
-    // Remove orphaned queued archives (no matching pending operation)
+    // Unowned downloads may precede row insertion; startup must not sweep them.
     crate::queue::sweep_orphaned_archives(&dirs, &db_arc.lock());
 
     let svm = Arc::new(parking_lot::RwLock::new(

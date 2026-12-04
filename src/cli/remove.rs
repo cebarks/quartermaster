@@ -61,6 +61,7 @@ pub async fn run(
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
     let all_dependents = collect_all_reverse_deps(installed.id, ctx)?;
     if !all_dependents.is_empty() {
@@ -78,7 +79,7 @@ pub async fn run(
                 "Removing {} only (--yes flag, skipping dependents).",
                 installed.name
             );
-            remove_single_mod(&installed, ctx)?;
+            remove_single_mod(&prepared, &installed, ctx)?;
         } else {
             println!("\nOptions:");
             println!(
@@ -99,14 +100,14 @@ pub async fn run(
 
             match input.trim() {
                 "1" => {
-                    remove_single_mod(&installed, ctx)?;
+                    remove_single_mod(&prepared, &installed, ctx)?;
                 }
                 "2" => {
                     // Remove in reverse order (leaves before roots)
                     for dep in all_dependents.iter().rev() {
-                        remove_single_mod(dep, ctx)?;
+                        remove_single_mod(&prepared, dep, ctx)?;
                     }
-                    remove_single_mod(&installed, ctx)?;
+                    remove_single_mod(&prepared, &installed, ctx)?;
                 }
                 _ => {
                     println!("Cancelled.");
@@ -122,7 +123,7 @@ pub async fn run(
                 return Ok(());
             }
         }
-        remove_single_mod(&installed, ctx)?;
+        remove_single_mod(&prepared, &installed, ctx)?;
     }
 
     println!("{} removed successfully.", installed.name);
@@ -143,10 +144,14 @@ pub fn collect_all_reverse_deps(mod_db_id: i64, ctx: &CliContext) -> Result<Vec<
     crate::ops::collect_all_reverse_deps(&ctx.db, mod_db_id)
 }
 
-pub fn remove_single_mod(installed: &InstalledMod, ctx: &CliContext) -> Result<()> {
+pub fn remove_single_mod(
+    prepared: &crate::server_transition::PreparedPublication,
+    installed: &InstalledMod,
+    ctx: &CliContext,
+) -> Result<()> {
     let file_count = ctx.db.get_files_for_mod(installed.id)?.len();
 
-    crate::ops::remove_mod_by_id(&ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_mod_by_id(prepared, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -193,6 +198,7 @@ async fn run_addon_remove(addon_ref: &str, force: bool, yes: bool, ctx: &CliCont
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
     if !yes {
         let file_count = ctx.db.get_files_for_addon(installed.id)?.len();
@@ -202,7 +208,7 @@ async fn run_addon_remove(addon_ref: &str, force: bool, yes: bool, ctx: &CliCont
         }
     }
 
-    remove_single_addon(&installed, ctx)?;
+    remove_single_addon(&prepared, &installed, ctx)?;
     println!("{} removed successfully.", installed.name);
     Ok(())
 }
@@ -216,12 +222,13 @@ fn format_addon_remove_prompt(addon_name: &str, file_count: usize) -> String {
 }
 
 fn remove_single_addon(
+    prepared: &crate::server_transition::PreparedPublication,
     installed: &crate::db::addons::InstalledAddon,
     ctx: &CliContext,
 ) -> Result<()> {
     let file_count = ctx.db.get_files_for_addon(installed.id)?.len();
 
-    crate::ops::remove_addon_by_id(&ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_addon_by_id(prepared, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -367,7 +374,12 @@ mod tests {
             .unwrap();
 
         let installed = ctx.db.get_mod_by_forge_id(100).unwrap().unwrap();
-        remove_single_mod(&installed, &ctx).unwrap();
+        remove_single_mod(
+            &crate::server_transition::test_publication(&ctx.dirs),
+            &installed,
+            &ctx,
+        )
+        .unwrap();
 
         // File should be gone
         assert!(!mod_dir.join("package.json").exists());
@@ -413,7 +425,12 @@ mod tests {
             .unwrap();
 
         // Removing C directly should succeed (SET NULL on depends_on_mod_id keeps the dep row)
-        remove_single_mod(&ctx.db.get_mod(mod_c).unwrap().unwrap(), &ctx).unwrap();
+        remove_single_mod(
+            &crate::server_transition::test_publication(&ctx.dirs),
+            &ctx.db.get_mod(mod_c).unwrap().unwrap(),
+            &ctx,
+        )
+        .unwrap();
 
         assert!(ctx.db.get_mod(mod_c).unwrap().is_none());
         // B still exists and its dependency row persists with depends_on_mod_id=NULL

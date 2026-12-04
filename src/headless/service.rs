@@ -173,9 +173,18 @@ impl HeadlessService {
                 .ok_or(HeadlessError::ClientNotFound(index))?
         };
 
+        let transition = crate::server_transition::acquire(&self.dirs)
+            .await
+            .map_err(HeadlessError::Internal)?;
         let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)
             .map_err(HeadlessError::Internal)?;
 
+        let physical_cores_only = self
+            .config
+            .read()
+            .headless
+            .as_ref()
+            .map(|h| h.physical_cores_only);
         let result = match action {
             LifecycleAction::Start => {
                 crate::headless::exclusions::lifecycle::start_locked(
@@ -183,7 +192,9 @@ impl HeadlessService {
                     &self.dirs,
                     &self.db,
                     index,
+                    physical_cores_only,
                     guard.clone(),
+                    transition.clone(),
                 )
                 .await
             }
@@ -194,7 +205,9 @@ impl HeadlessService {
                     &self.dirs,
                     &self.db,
                     index,
+                    physical_cores_only,
                     guard.clone(),
+                    transition.clone(),
                 )
                 .await
             }
@@ -221,6 +234,9 @@ impl HeadlessService {
     }
 
     pub async fn graceful_restart(&self, index: u32) -> Result<GracefulResult, HeadlessError> {
+        let transition = crate::server_transition::acquire(&self.dirs)
+            .await
+            .map_err(HeadlessError::Internal)?;
         let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)
             .map_err(HeadlessError::Internal)?;
         let (profile_id, fika_status) = {
@@ -282,12 +298,20 @@ impl HeadlessService {
                 if !auto || manually_stopped {
                     return Ok(GracefulResult::Exited);
                 }
+                let physical_cores_only = self
+                    .config
+                    .read()
+                    .headless
+                    .as_ref()
+                    .map(|h| h.physical_cores_only);
                 crate::headless::exclusions::lifecycle::start_locked(
                     &self.container_mgr,
                     &self.dirs,
                     &self.db,
                     index,
+                    physical_cores_only,
                     guard.clone(),
+                    transition.clone(),
                 )
                 .await
                 .map_err(HeadlessError::Internal)?;
@@ -322,10 +346,25 @@ impl HeadlessService {
         let dirs = Arc::clone(&self.dirs);
         let new_name = name.trim().to_string();
         let fika_config_lock = Arc::clone(&self.fika_config_lock);
+        let config = self.config.read().clone();
+        let transition = crate::server_transition::acquire(&dirs)
+            .await
+            .map_err(HeadlessError::Internal)?;
+        let permit = crate::fika::config::prepare_fika_edit(
+            transition,
+            &config,
+            &dirs,
+            Some(&self.container_mgr),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| HeadlessError::ConfigError(format!("{e:#}")))?;
 
         tokio::task::spawn_blocking(move || {
             let _guard = fika_config_lock.lock();
-            let path = crate::fika::config::fika_config_path(&dirs)
+            let path = permit
+                .path(&dirs)
                 .map_err(|e| HeadlessError::ConfigError(e.to_string()))?;
 
             let config = crate::fika::config::read_fika_config(&path)
@@ -360,7 +399,8 @@ impl HeadlessService {
                     }
                 }
             }
-            crate::fika::config::write_fika_cst(&cst, &path)
+            permit
+                .write(&dirs, &cst)
                 .map_err(|e| HeadlessError::ConfigError(e.to_string()))?;
 
             Ok::<(), HeadlessError>(())
@@ -623,6 +663,16 @@ impl HeadlessService {
         updated_config.clients.remove((index - 1) as usize);
 
         tokio::spawn(async move {
+            let transition = match crate::server_transition::acquire(&dirs).await {
+                Ok(transition) => transition,
+                Err(error) => {
+                    ops.fail(
+                        &op_id,
+                        format!("Installation lifecycle is busy or unsafe: {error}"),
+                    );
+                    return;
+                }
+            };
             let guards = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
                 Ok(guards) => guards,
                 Err(e) => {
@@ -630,8 +680,13 @@ impl HeadlessService {
                     return;
                 }
             };
-            if let Err(e) =
-                crate::client::converge::remove_all_managed_containers(&mgr, &dirs, &guards).await
+            if let Err(e) = crate::client::converge::remove_all_managed_containers(
+                &mgr,
+                &dirs,
+                &guards,
+                &transition,
+            )
+            .await
             {
                 ops.fail(&op_id, format!("Failed to remove containers: {e}"));
                 let _ = events.send(ServerEvent::HeadlessChanged);
@@ -685,7 +740,7 @@ impl HeadlessService {
                 converging: &converging,
                 db: &db,
             };
-            match crate::client::converge::converge(&ctx).await {
+            match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
                     ops.complete(&op_id);
                     let _ = events.send(ServerEvent::HeadlessChanged);
@@ -744,6 +799,16 @@ impl HeadlessService {
         let events = self.events.clone();
 
         tokio::spawn(async move {
+            let transition = match crate::server_transition::acquire(&dirs).await {
+                Ok(transition) => transition,
+                Err(error) => {
+                    ops.fail(
+                        &op_id,
+                        format!("Installation lifecycle is busy or unsafe: {error}"),
+                    );
+                    return;
+                }
+            };
             if converging
                 .compare_exchange(
                     false,
@@ -766,8 +831,13 @@ impl HeadlessService {
                     return;
                 }
             };
-            if let Err(e) =
-                crate::client::converge::remove_all_managed_containers(&mgr, &dirs, &guards).await
+            if let Err(e) = crate::client::converge::remove_all_managed_containers(
+                &mgr,
+                &dirs,
+                &guards,
+                &transition,
+            )
+            .await
             {
                 converging.store(false, std::sync::atomic::Ordering::Release);
                 ops.fail(&op_id, format!("Failed to remove containers: {e}"));
@@ -801,7 +871,7 @@ impl HeadlessService {
                 converging: &converging,
                 db: &db,
             };
-            match crate::client::converge::converge(&ctx).await {
+            match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
                     ops.complete(&op_id);
                     let _ = events.send(ServerEvent::HeadlessChanged);
@@ -832,6 +902,57 @@ impl HeadlessService {
 #[allow(clippy::unwrap_used)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn managed_start_holds_installation_ownership() {
+        crate::headless::exclusions::test_support::run(
+            "headless::service::lifecycle_tests::managed_start_holds_installation_ownership",
+            "root-start",
+            |f| async move {
+                let state = crate::client::ClientState {
+                    index: 1,
+                    container_name: "fika-headless-1".into(),
+                    container_status: crate::client::ContainerStatus::Stopped,
+                    fika_status: None,
+                    players: vec![],
+                    cpu_percent: None,
+                    memory_mb: None,
+                    restart_count: 0,
+                    last_restart: None,
+                    health: ClientHealth::Down,
+                    restarting: false,
+                    consecutive_failures: 0,
+                    first_seen: chrono::Utc::now(),
+                    manually_stopped: true,
+                    profile_id: Some("profile".into()),
+                    prev_fika_status: None,
+                };
+                let config = Config {
+                    headless: Some(Default::default()),
+                    ..Default::default()
+                };
+                let (events, _) = broadcast::channel(8);
+                let service = HeadlessService::new(
+                    f.manager,
+                    Arc::new(parking_lot::RwLock::new(config)),
+                    f.dirs.config_path(),
+                    Arc::new(Mutex::new(())),
+                    Arc::new(f.dirs),
+                    f.db,
+                    Default::default(),
+                    Arc::new(RwLock::new(vec![state])),
+                    None,
+                    Arc::new(Mutex::new(())),
+                    ForgeClient::new().unwrap(),
+                    events,
+                );
+                service
+                    .client_lifecycle(1, LifecycleAction::Start)
+                    .await
+                    .unwrap();
+            },
+        );
+    }
 
     #[test]
     fn destructive_service_paths_retire_only_destroyed_generations_before_reuse() {
@@ -894,8 +1015,9 @@ mod lifecycle_tests {
                     }
                     std::fs::create_dir_all(f.dirs.headless_upper(1)).unwrap();
                     std::fs::create_dir_all(f.dirs.headless_work(1)).unwrap();
+                    let transition = crate::server_transition::acquire(&f.dirs).await.unwrap();
                     let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
-                    crate::headless::exclusions::lifecycle::start_locked(&f.manager, &f.dirs, &f.db, 1, guard).await.unwrap();
+                    crate::headless::exclusions::lifecycle::start_locked(&f.manager, &f.dirs, &f.db, 1, Some(false), guard, transition).await.unwrap();
                 },
             );
         }

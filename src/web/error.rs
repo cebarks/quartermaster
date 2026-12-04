@@ -145,7 +145,12 @@ pub async fn api_json_errors(
 
 impl From<anyhow::Error> for WebError {
     fn from(e: anyhow::Error) -> Self {
-        WebError::Internal(e)
+        if let Some(refusal) = e.downcast_ref::<crate::server_transition::UnmanagedMountedRuntime>()
+        {
+            WebError::BadRequest(refusal.to_string())
+        } else {
+            WebError::Internal(e)
+        }
     }
 }
 
@@ -176,5 +181,57 @@ impl From<std::io::Error> for WebError {
 impl From<serde_json::Error> for WebError {
     fn from(e: serde_json::Error) -> Self {
         WebError::BadRequest(format!("Invalid JSON: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_wrapped_unmanaged_mounted_refusal_returns_safe_bad_request() {
+        let error = anyhow::Error::new(crate::server_transition::UnmanagedMountedRuntime)
+            .context("private server preparation diagnostic")
+            .context("private update diagnostic");
+        let web_error = WebError::from(error);
+        assert!(matches!(&web_error, WebError::BadRequest(_)));
+        let response = web_error.error_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.extensions().get::<ApiErrorInfo>().unwrap().message,
+            "unmanaged runtime is mounted; stop the server and explicitly unmount it before updating",
+        );
+    }
+
+    #[test]
+    fn untyped_mounted_refusal_text_remains_internal() {
+        let error = anyhow::anyhow!(
+            "unmanaged runtime is mounted; stop the server and explicitly unmount it before updating"
+        );
+        let web_error = WebError::from(error);
+        assert!(matches!(&web_error, WebError::Internal(_)));
+        let response = web_error.error_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<ApiErrorInfo>().unwrap().message,
+            "An unexpected error occurred. Please try again.",
+        );
+    }
+
+    #[test]
+    fn unrelated_io_error_remains_internal() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/private/runtime/mountinfo denied",
+        ))
+        .context("private mount inspection diagnostic");
+        let web_error = WebError::from(error);
+        assert!(matches!(&web_error, WebError::Internal(_)));
+        let response = web_error.error_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<ApiErrorInfo>().unwrap().message,
+            "An unexpected error occurred. Please try again.",
+        );
     }
 }

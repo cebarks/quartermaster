@@ -399,11 +399,13 @@ pub fn auto_backup_mod(
 ///
 /// If the mod was previously removed, re-inserts it from the backup metadata.
 pub fn restore_mod_backup(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &crate::db::Database,
     dirs: &QumaDirs,
     _config: &crate::config::Config,
     backup_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     let backup = db
         .get_backup(backup_db_id)?
         .ok_or_else(|| anyhow::anyhow!("backup {backup_db_id} not found"))?;
@@ -420,6 +422,12 @@ pub fn restore_mod_backup(
     if !backup_files_dir.exists() {
         anyhow::bail!("backup directory missing: {}", backup_files_dir.display());
     }
+
+    preflight_restore_payload(prepared, dirs, &backup_files_dir, std::iter::empty())?;
+    if let Some(current) = db.get_mod_by_forge_id(forge_mod_id)? {
+        preflight_restore_deletions(prepared, db, dirs, std::slice::from_ref(&current), false)?;
+    }
+    crate::ops::migrate_disabled_to_stash(prepared, db, dirs)?;
 
     // Wrap all DB mutations in a single transaction
     let tx = db.begin_transaction()?;
@@ -461,11 +469,11 @@ pub fn restore_mod_backup(
         }
     };
 
-    // Copy backup files to spt_server and record them
+    // Publish backup files to the shared mod layer and record them
     let mut restored_count = 0u64;
     copy_backup_tree_and_record(
         db,
-        &dirs.spt_server,
+        &dirs.mod_overlay(),
         &backup_files_dir,
         &backup_files_dir,
         mod_db_id,
@@ -503,11 +511,13 @@ pub fn restore_mod_backup(
 /// metadata. Also restores player profiles and the `quartermaster.toml`
 /// config file if present in the backup.
 pub fn restore_full_backup(
+    prepared: &crate::server_transition::PreparedPublication,
     db: &crate::db::Database,
     dirs: &QumaDirs,
     _config: &crate::config::Config,
     backup_db_id: i64,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     let _runtime = dirs.server_runtime_dir()?;
     let backup = db
         .get_backup(backup_db_id)?
@@ -522,11 +532,58 @@ pub fn restore_full_backup(
         anyhow::bail!("backup directory missing: {}", backup_dir.display());
     }
 
+    let namespace = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    namespace.require_unaliased_directories(backup_dir.strip_prefix(&dirs.root)?)?;
+    let mods_dir = backup_dir.join("mods");
+    let manifest_path = backup_dir.join("manifest.json");
+    let manifest: Option<BackupManifest> = if mods_dir.is_dir() && manifest_path.exists() {
+        let relative = manifest_path.strip_prefix(&dirs.root)?;
+        namespace.require_unaliased_directories(relative)?;
+        let mut data = String::new();
+        std::io::Read::read_to_string(&mut namespace.read_file(relative)?, &mut data)
+            .context("failed to read backup manifest")?;
+        Some(serde_json::from_str(&data).context("failed to parse backup manifest")?)
+    } else {
+        None
+    };
+    let mut publication = Vec::new();
+    if mods_dir.is_dir() {
+        let paths = manifest.iter().flat_map(|manifest| {
+            manifest
+                .mods
+                .iter()
+                .flat_map(|entry| entry.file_paths.iter())
+                .chain(
+                    manifest
+                        .addons
+                        .iter()
+                        .flat_map(|entry| entry.file_paths.iter()),
+                )
+        });
+        publication.extend(preflight_restore_payload(
+            prepared,
+            dirs,
+            &mods_dir,
+            paths.map(String::as_str),
+        )?);
+        publication.extend(preflight_restore_deletions(
+            prepared,
+            db,
+            dirs,
+            &db.list_mods()?,
+            true,
+        )?);
+    }
+    publication.extend(crate::ops::preflight_disabled_to_stash(
+        prepared, db, dirs, false,
+    )?);
+    preflight_auxiliary_publication_aliases(dirs, &backup_dir, &publication)?;
+    crate::ops::migrate_disabled_to_stash(prepared, db, dirs)?;
+
     // Wrap all DB mutations in a transaction
     let tx = db.begin_transaction()?;
 
     // Restore mod files
-    let mods_dir = backup_dir.join("mods");
     if mods_dir.is_dir() {
         // Delete all current mod files and DB records
         let all_mods = db.list_mods()?;
@@ -540,17 +597,14 @@ pub fn restore_full_backup(
         }
 
         // Read manifest to know which mods and addons existed at backup time
-        let manifest_path = backup_dir.join("manifest.json");
-        let manifest: BackupManifest = if manifest_path.exists() {
-            let data = std::fs::read_to_string(&manifest_path)
-                .context("failed to read backup manifest")?;
-            serde_json::from_str(&data).context("failed to parse backup manifest")?
+        let manifest = if let Some(manifest) = manifest {
+            manifest
         } else {
             // Legacy backup without manifest — fall back to copying the
             // mods/ tree without DB file records. This is lossy but avoids
             // a hard failure on old backups.
             tracing::warn!("full backup has no manifest.json — file-to-mod mapping will be lost");
-            copy_backup_subtree(&mods_dir, &dirs.spt_server)?;
+            copy_backup_subtree(&mods_dir, &dirs.mod_overlay())?;
             BackupManifest {
                 mods: vec![],
                 addons: vec![],
@@ -574,7 +628,7 @@ pub fn restore_full_backup(
             restore_manifest_files(
                 &mm.file_paths,
                 &mods_dir,
-                &dirs.spt_server,
+                &dirs.mod_overlay(),
                 |rel_path, hash, size| {
                     db.insert_file(mod_db_id, rel_path, Some(hash), Some(size))?;
                     Ok(())
@@ -621,7 +675,7 @@ pub fn restore_full_backup(
             restore_manifest_files(
                 &ma.file_paths,
                 &mods_dir,
-                &dirs.spt_server,
+                &dirs.mod_overlay(),
                 |rel_path, hash, size| {
                     db.insert_addon_file(addon_db_id, rel_path, Some(hash), Some(size))?;
                     Ok(())
@@ -657,6 +711,135 @@ pub fn restore_full_backup(
     tracing::info!(backup_db_id, "full backup restored");
 
     Ok(())
+}
+
+/// Full restores replace addon inventory as well; single-mod restores do not.
+fn preflight_restore_deletions(
+    prepared: &crate::server_transition::PreparedPublication,
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+    mods: &[crate::db::mods::InstalledMod],
+    include_addons: bool,
+) -> Result<Vec<PathBuf>> {
+    let namespace = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    let mut files = Vec::new();
+    for m in mods {
+        files.extend(
+            db.get_files_for_mod(m.id)?
+                .into_iter()
+                .map(|file| (m.disabled, file)),
+        );
+        if include_addons {
+            for addon in db.list_addons_for_mod(m.id)? {
+                files.extend(
+                    db.get_files_for_addon(addon.id)?
+                        .into_iter()
+                        .map(|file| (addon.disabled, file)),
+                );
+            }
+        }
+    }
+    let mut names = Vec::new();
+    let mut physical = Vec::new();
+    for (disabled, file) in files {
+        let name = if disabled {
+            crate::ops::canonical_disabled_path(&file.file_path)
+        } else {
+            file.file_path
+        };
+        let path = crate::ops::resolve_mod_root(dirs, disabled).join(&name);
+        namespace.require_file_or_absent(path.strip_prefix(&dirs.root)?)?;
+        physical.push(path);
+        names.push(name);
+    }
+    prepared.validate_paths(dirs, names.iter().map(String::as_str))?;
+    Ok(physical)
+}
+
+fn preflight_auxiliary_publication_aliases(
+    dirs: &QumaDirs,
+    backup_dir: &Path,
+    publication: &[PathBuf],
+) -> Result<()> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+    if publication.is_empty() {
+        return Ok(());
+    }
+    let namespace = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    let names: HashSet<_> = publication.iter().cloned().collect();
+    let inodes: HashSet<_> = publication
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+        .collect();
+    let check = |path: &Path| -> Result<()> {
+        let aliases_name = namespace
+            .resolve(path.strip_prefix(&dirs.root)?)
+            .is_ok_and(|relative| names.contains(&dirs.root.join(relative)));
+        let aliases_inode = std::fs::metadata(path)
+            .is_ok_and(|metadata| inodes.contains(&(metadata.dev(), metadata.ino())));
+        if aliases_name || aliases_inode {
+            anyhow::bail!(
+                "profile/config destination aliases restored publication: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    };
+    // Unrelated profile/config failures retain their existing late-failure semantics.
+    if let Ok(entries) = std::fs::read_dir(backup_dir.join("profiles")) {
+        let target = dirs.profiles_dir()?;
+        for entry in entries.flatten() {
+            check(&target.join(entry.file_name()))?;
+        }
+    }
+    if backup_dir.join("quartermaster.toml").exists() {
+        check(&dirs.config_path())?;
+    }
+    Ok(())
+}
+
+fn preflight_restore_payload<'a>(
+    prepared: &crate::server_transition::PreparedPublication,
+    dirs: &QumaDirs,
+    source: &Path,
+    manifest_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PathBuf>> {
+    let root = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
+    let source_relative = source.strip_prefix(&dirs.root)?;
+    root.require_unaliased_directories(source_relative)?;
+    let destination = dirs.mod_overlay();
+    let destination = destination.strip_prefix(&dirs.root)?;
+    let mut physical = Vec::new();
+    let mut validate = |relative: &Path| -> Result<()> {
+        let name = relative.to_str().context("non-UTF-8 backup path")?;
+        if crate::spt::scoped::relative_path(name)?.as_os_str() != relative.as_os_str() {
+            anyhow::bail!("noncanonical backup path: {name}");
+        }
+        prepared.validate_paths(dirs, [name])?;
+        for path in [source_relative.join(relative), destination.join(relative)] {
+            root.require_file_or_absent(&path)?;
+        }
+        physical.push(dirs.root.join(destination.join(relative)));
+        Ok(())
+    };
+    let mut pending = vec![source.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if !kind.is_symlink() {
+                validate(entry.path().strip_prefix(source)?)?;
+            }
+        }
+    }
+    for path in manifest_paths {
+        validate(Path::new(path))?;
+    }
+    Ok(physical)
 }
 
 /// Recursively walk a backup directory tree, copying each file to `dst_root`
@@ -969,7 +1152,14 @@ mod tests {
             0o600
         );
         std::fs::write(&base, "base-after-backup").unwrap();
-        restore_full_backup(&db, &dirs, &crate::config::Config::default(), id).unwrap();
+        restore_full_backup(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &crate::config::Config::default(),
+            id,
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&base).unwrap(), "base-after-backup");
         assert_eq!(
             std::fs::read_to_string(dirs.runtime_upper().join(relative)).unwrap(),
@@ -1015,7 +1205,13 @@ mod tests {
                 )
                 .unwrap();
             }
-            let result = restore_full_backup(&db, &dirs, &config, id);
+            let result = restore_full_backup(
+                &crate::server_transition::test_publication(&dirs),
+                &db,
+                &dirs,
+                &config,
+                id,
+            );
             assert_eq!(std::fs::read_to_string(&base).unwrap(), "preserved");
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "preserved");
             assert!(result.is_err());
@@ -1114,6 +1310,501 @@ mod tests {
     }
 
     #[test]
+    fn modern_restore_publishes_mod_bytes_to_shared_layer() {
+        for full in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let runtime = dirs.spt_server.join("SPT_Runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(runtime.join("SPT.Server.deps.json"), "{}").unwrap();
+            let path = "BepInEx/plugins/restore.dll";
+            let shared = dirs.mod_overlay().join(path);
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(&shared, b"original").unwrap();
+            let db = crate::db::Database::open_in_memory().unwrap();
+            let id = db
+                .insert_mod(
+                    Some(100),
+                    Some(200),
+                    "Restore",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            db.insert_file(id, path, Some("original"), Some(8)).unwrap();
+            let config = crate::config::Config::default();
+            let backup = if full {
+                backup_full(&db, &dirs, &config).unwrap()
+            } else {
+                backup_mod(&db, &dirs, &config, id, "manual").unwrap()
+            };
+            std::fs::write(&shared, b"updated").unwrap();
+            let prepared = crate::server_transition::test_publication(&dirs);
+            if full {
+                restore_full_backup(&prepared, &db, &dirs, &config, backup).unwrap();
+            } else {
+                restore_mod_backup(&prepared, &db, &dirs, &config, backup).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(&shared).unwrap(),
+                b"original",
+                "restores must publish to the shared lower"
+            );
+            assert!(
+                !dirs.spt_server.join(path).exists(),
+                "restores must not modify the server base"
+            );
+        }
+    }
+
+    struct PublicationRestoreFixture {
+        _root: tempfile::TempDir,
+        dirs: QumaDirs,
+        db: crate::db::Database,
+        config: crate::config::Config,
+        mod_id: i64,
+        backup: i64,
+    }
+
+    impl PublicationRestoreFixture {
+        fn new(full: bool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let runtime = dirs.spt_server.join("SPT_Runtime");
+            std::fs::create_dir_all(runtime.join("user/profiles")).unwrap();
+            std::fs::write(runtime.join("SPT.Server.deps.json"), "{}").unwrap();
+            std::fs::write(runtime.join("user/profiles/keep.json"), b"saved profile").unwrap();
+            std::fs::write(dirs.config_path(), b"# saved config\n").unwrap();
+            let shared = dirs.mod_overlay().join("BepInEx/plugins/Restore/keep.json");
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(&shared, b"backup mod").unwrap();
+            let db = crate::db::Database::open_in_memory().unwrap();
+            let mod_id = db
+                .insert_mod(
+                    Some(100),
+                    Some(1),
+                    "Restore",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            db.insert_file(
+                mod_id,
+                "BepInEx/plugins/Restore/keep.json",
+                Some("backup-hash"),
+                Some(10),
+            )
+            .unwrap();
+            let config = crate::config::Config::default();
+            let backup = if full {
+                backup_full(&db, &dirs, &config).unwrap()
+            } else {
+                backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap()
+            };
+            std::fs::write(shared, b"current mod").unwrap();
+            db.update_mod(mod_id, 2, "2").unwrap();
+            Self {
+                _root: root,
+                dirs,
+                db,
+                config,
+                mod_id,
+                backup,
+            }
+        }
+
+        fn restore(
+            &self,
+            prepared: &crate::server_transition::PreparedPublication,
+            full: bool,
+        ) -> Result<()> {
+            if full {
+                restore_full_backup(prepared, &self.db, &self.dirs, &self.config, self.backup)
+            } else {
+                restore_mod_backup(prepared, &self.db, &self.dirs, &self.config, self.backup)
+            }
+        }
+    }
+
+    #[test]
+    fn single_mod_restore_ignores_unrelated_consumer_shadow() {
+        let fixture = PublicationRestoreFixture::new(false);
+        let unrelated = "BepInEx/plugins/Unrelated.dll";
+        let other = fixture
+            .db
+            .insert_mod(
+                Some(200),
+                Some(1),
+                "Unrelated",
+                None,
+                "1",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        fixture
+            .db
+            .insert_file(other, unrelated, Some("other-hash"), Some(5))
+            .unwrap();
+        let shared = fixture.dirs.mod_overlay().join(unrelated);
+        std::fs::write(&shared, b"other").unwrap();
+        let prepared = crate::server_transition::test_publication_with_consumer(&fixture.dirs);
+        let shadow = fixture.dirs.headless_upper(1).join(unrelated);
+        std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+        std::fs::write(&shadow, b"private other").unwrap();
+
+        fixture.restore(&prepared, false).unwrap();
+
+        assert_eq!(
+            std::fs::read(
+                fixture
+                    .dirs
+                    .mod_overlay()
+                    .join("BepInEx/plugins/Restore/keep.json")
+            )
+            .unwrap(),
+            b"backup mod"
+        );
+        assert_eq!(std::fs::read(shared).unwrap(), b"other");
+        assert_eq!(std::fs::read(shadow).unwrap(), b"private other");
+        assert!(fixture
+            .db
+            .get_backup(fixture.backup)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_some());
+    }
+
+    #[test]
+    fn restore_refuses_current_only_deletion_alias_before_changing_mods() {
+        use std::os::unix::fs::symlink;
+        for full in [false, true] {
+            for disabled in [false, true] {
+                let fixture = PublicationRestoreFixture::new(full);
+                let root = crate::ops::resolve_mod_root(&fixture.dirs, disabled);
+                let keep = "BepInEx/plugins/Restore/keep.json";
+                if disabled {
+                    let stash = root.join(keep);
+                    std::fs::create_dir_all(stash.parent().unwrap()).unwrap();
+                    std::fs::rename(fixture.dirs.mod_overlay().join(keep), &stash).unwrap();
+                    fixture.db.set_mod_disabled(fixture.mod_id, true).unwrap();
+                }
+                let private = fixture.dirs.root.join("unowned-private");
+                std::fs::create_dir_all(&private).unwrap();
+                std::fs::write(private.join("obsolete.dll"), b"private bytes").unwrap();
+                let alias = root.join("BepInEx/plugins/ZCurrentOnly");
+                std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+                symlink(&private, &alias).unwrap();
+                fixture
+                    .db
+                    .insert_file(
+                        fixture.mod_id,
+                        "BepInEx/plugins/ZCurrentOnly/obsolete.dll",
+                        Some("current-only-hash"),
+                        Some(13),
+                    )
+                    .unwrap();
+                let prepared = crate::server_transition::test_publication(&fixture.dirs);
+
+                let result = fixture.restore(&prepared, full);
+
+                assert!(
+                    result.is_err(),
+                    "current-only deletion aliases must be rejected in preflight"
+                );
+                assert_eq!(std::fs::read(root.join(keep)).unwrap(), b"current mod");
+                assert_eq!(
+                    std::fs::read(private.join("obsolete.dll")).unwrap(),
+                    b"private bytes"
+                );
+                assert_eq!(
+                    fixture.db.get_files_for_mod(fixture.mod_id).unwrap().len(),
+                    2
+                );
+                let current = fixture.db.get_mod(fixture.mod_id).unwrap().unwrap();
+                assert_eq!(current.version, "2");
+                assert_eq!(current.disabled, disabled);
+                assert!(fixture
+                    .db
+                    .get_backup(fixture.backup)
+                    .unwrap()
+                    .unwrap()
+                    .restored_at
+                    .is_none());
+                assert!(
+                    !fixture.dirs.runtime_upper().exists(),
+                    "preflight must not create a profile writer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_refuses_legacy_canonical_shadow_before_migration() {
+        for full in [false, true] {
+            for addon in [false, true] {
+                let fixture = PublicationRestoreFixture::new(full);
+                let legacy = fixture
+                    .db
+                    .insert_mod(Some(300), Some(1), "Legacy", None, "1", "forge", None, None)
+                    .unwrap();
+                fixture.db.set_mod_disabled(legacy, true).unwrap();
+                let earlier = "BepInEx/plugins/AFirst.disabled/first.dll";
+                fixture
+                    .db
+                    .insert_file(legacy, earlier, Some("first-hash"), Some(5))
+                    .unwrap();
+                let old = "BepInEx/plugins/ZLegacy.disabled/nested/extra.dll";
+                let addon_id = if addon {
+                    let id = fixture
+                        .db
+                        .insert_addon(301, legacy, 1, "Legacy addon", None, "1", None)
+                        .unwrap();
+                    fixture.db.set_addon_disabled(id, true).unwrap();
+                    fixture
+                        .db
+                        .insert_addon_file(id, old, Some("legacy-hash"), Some(6))
+                        .unwrap();
+                    Some(id)
+                } else {
+                    fixture
+                        .db
+                        .insert_file(legacy, old, Some("legacy-hash"), Some(6))
+                        .unwrap();
+                    None
+                };
+                for (path, bytes) in [(earlier, b"first".as_slice()), (old, b"legacy".as_slice())] {
+                    let target = fixture.dirs.spt_server.join(path);
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::write(target, bytes).unwrap();
+                }
+                let prepared =
+                    crate::server_transition::test_publication_with_consumer(&fixture.dirs);
+                let shadow = fixture
+                    .dirs
+                    .headless_upper(1)
+                    .join("BepInEx/plugins/ZLegacy/nested/extra.dll");
+                std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+                std::fs::write(&shadow, b"private canonical").unwrap();
+
+                let result = fixture.restore(&prepared, full);
+
+                assert!(result.is_err(), "all canonical migration destinations must be preflighted before the first rename");
+                assert_eq!(
+                    std::fs::read(
+                        fixture
+                            .dirs
+                            .mod_overlay()
+                            .join("BepInEx/plugins/Restore/keep.json")
+                    )
+                    .unwrap(),
+                    b"current mod"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.dirs.spt_server.join(earlier)).unwrap(),
+                    b"first"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.dirs.spt_server.join(old)).unwrap(),
+                    b"legacy"
+                );
+                assert_eq!(std::fs::read(shadow).unwrap(), b"private canonical");
+                assert!(!fixture
+                    .dirs
+                    .disabled_dir()
+                    .join("BepInEx/plugins/AFirst/first.dll")
+                    .exists());
+                assert!(!fixture
+                    .dirs
+                    .disabled_dir()
+                    .join("BepInEx/plugins/ZLegacy/nested/extra.dll")
+                    .exists());
+                assert!(fixture
+                    .db
+                    .get_files_for_mod(legacy)
+                    .unwrap()
+                    .iter()
+                    .any(|file| file.file_path == earlier));
+                let files = if let Some(id) = addon_id {
+                    fixture.db.get_files_for_addon(id).unwrap()
+                } else {
+                    fixture.db.get_files_for_mod(legacy).unwrap()
+                };
+                assert!(files.iter().any(|file| file.file_path == old));
+                assert!(fixture
+                    .db
+                    .get_backup(fixture.backup)
+                    .unwrap()
+                    .unwrap()
+                    .restored_at
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn restore_refuses_legacy_stash_alias_before_migration() {
+        use std::os::unix::fs::symlink;
+        for full in [false, true] {
+            for addon in [false, true] {
+                let fixture = PublicationRestoreFixture::new(full);
+                let legacy = fixture
+                    .db
+                    .insert_mod(Some(300), Some(1), "Legacy", None, "1", "forge", None, None)
+                    .unwrap();
+                fixture.db.set_mod_disabled(legacy, true).unwrap();
+                let first = "BepInEx/plugins/AFirst.disabled/first.dll";
+                let last = "BepInEx/plugins/ZLegacy.disabled/extra.dll";
+                fixture
+                    .db
+                    .insert_file(legacy, first, Some("first-hash"), Some(5))
+                    .unwrap();
+                let addon_id = if addon {
+                    let id = fixture
+                        .db
+                        .insert_addon(301, legacy, 1, "Legacy addon", None, "1", None)
+                        .unwrap();
+                    fixture.db.set_addon_disabled(id, true).unwrap();
+                    fixture
+                        .db
+                        .insert_addon_file(id, last, Some("legacy-hash"), Some(6))
+                        .unwrap();
+                    Some(id)
+                } else {
+                    fixture
+                        .db
+                        .insert_file(legacy, last, Some("legacy-hash"), Some(6))
+                        .unwrap();
+                    None
+                };
+                for (path, bytes) in [(first, b"first".as_slice()), (last, b"legacy".as_slice())] {
+                    let target = fixture.dirs.spt_server.join(path);
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::write(target, bytes).unwrap();
+                }
+                let private = fixture.dirs.root.join("unowned-private");
+                std::fs::create_dir_all(&private).unwrap();
+                std::fs::write(private.join("sentinel"), b"private bytes").unwrap();
+                let stash_alias = fixture.dirs.disabled_dir().join("BepInEx/plugins/ZLegacy");
+                std::fs::create_dir_all(stash_alias.parent().unwrap()).unwrap();
+                symlink(&private, &stash_alias).unwrap();
+                let prepared = crate::server_transition::test_publication(&fixture.dirs);
+
+                let result = fixture.restore(&prepared, full);
+
+                assert!(result.is_err(), "canonical stash aliases must be preflighted before any legacy rename or inventory update");
+                assert_eq!(
+                    std::fs::read(
+                        fixture
+                            .dirs
+                            .mod_overlay()
+                            .join("BepInEx/plugins/Restore/keep.json")
+                    )
+                    .unwrap(),
+                    b"current mod"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.dirs.spt_server.join(first)).unwrap(),
+                    b"first"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.dirs.spt_server.join(last)).unwrap(),
+                    b"legacy"
+                );
+                assert_eq!(
+                    std::fs::read(private.join("sentinel")).unwrap(),
+                    b"private bytes"
+                );
+                assert!(!private.join("extra.dll").exists());
+                assert!(!fixture
+                    .dirs
+                    .disabled_dir()
+                    .join("BepInEx/plugins/AFirst/first.dll")
+                    .exists());
+                assert!(fixture
+                    .db
+                    .get_files_for_mod(legacy)
+                    .unwrap()
+                    .iter()
+                    .any(|file| file.file_path == first));
+                let files = if let Some(id) = addon_id {
+                    fixture.db.get_files_for_addon(id).unwrap()
+                } else {
+                    fixture.db.get_files_for_mod(legacy).unwrap()
+                };
+                assert!(files.iter().any(|file| file.file_path == last));
+                assert!(fixture
+                    .db
+                    .get_backup(fixture.backup)
+                    .unwrap()
+                    .unwrap()
+                    .restored_at
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn full_restore_refuses_profile_or_config_alias_into_publication_before_mod_changes() {
+        use std::os::unix::fs::symlink;
+        for alias in ["profile-leaf", "profile-parent", "config"] {
+            let fixture = PublicationRestoreFixture::new(true);
+            let shared = fixture
+                .dirs
+                .mod_overlay()
+                .join("BepInEx/plugins/Restore/keep.json");
+            if alias == "config" {
+                std::fs::remove_file(fixture.dirs.config_path()).unwrap();
+                symlink(&shared, fixture.dirs.config_path()).unwrap();
+            } else {
+                let profile = fixture
+                    .dirs
+                    .runtime_upper()
+                    .join("SPT_Runtime/user/profiles/keep.json");
+                if alias == "profile-parent" {
+                    std::fs::create_dir_all(profile.parent().unwrap().parent().unwrap()).unwrap();
+                    symlink(shared.parent().unwrap(), profile.parent().unwrap()).unwrap();
+                } else {
+                    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+                    symlink(&shared, profile).unwrap();
+                }
+            }
+            let prepared = crate::server_transition::test_publication(&fixture.dirs);
+
+            let result = fixture.restore(&prepared, true);
+
+            assert!(
+                result.is_err(),
+                "{alias} must not alias the shared publication being restored"
+            );
+            assert_eq!(
+                std::fs::read(&shared).unwrap(),
+                b"current mod",
+                "{alias} must refuse before mod publication"
+            );
+            assert_eq!(
+                fixture.db.get_mod(fixture.mod_id).unwrap().unwrap().version,
+                "2"
+            );
+            assert!(fixture
+                .db
+                .get_backup(fixture.backup)
+                .unwrap()
+                .unwrap()
+                .restored_at
+                .is_none());
+        }
+    }
+
+    #[test]
     fn restore_mod_backup_replaces_files() {
         let (spt_dir, db, mod_id, config) = test_backup_env();
         let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
@@ -1128,7 +1819,14 @@ mod tests {
         db.update_mod(mod_id, 300, "2.0.0").unwrap();
 
         // Restore
-        restore_mod_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_mod_backup(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+        )
+        .unwrap();
 
         // File should be restored to original content from backup (not the updated "v":"2")
         let content =
@@ -1166,7 +1864,14 @@ mod tests {
         assert!(db.get_mod(mod_id).unwrap().is_none());
 
         // Restore
-        restore_mod_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_mod_backup(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+        )
+        .unwrap();
 
         assert!(spt_dir
             .path()
@@ -1296,7 +2001,14 @@ mod tests {
         assert!(db.get_mod(mod_b).unwrap().is_none());
 
         // Restore full backup — ModB should come back
-        restore_full_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_full_backup(
+            &crate::server_transition::test_publication(&dirs),
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+        )
+        .unwrap();
 
         // Both mods should exist
         let restored_a = db.get_mod_by_forge_id(100).unwrap().unwrap();

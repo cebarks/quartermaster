@@ -205,6 +205,7 @@ impl ContainerManager {
             .with_context(|| format!("failed to stop container '{container}'"))
     }
 
+    #[allow(dead_code)] // Released container API; guarded lifecycle paths use explicit stop/start.
     pub async fn restart(&self, container: &str) -> Result<()> {
         self.stop(container).await?;
         self.start(container).await

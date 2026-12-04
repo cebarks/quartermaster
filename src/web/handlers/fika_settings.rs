@@ -5,7 +5,7 @@ use askama::Template;
 use jsonc_parser::cst::CstInputValue;
 
 use crate::db::rbac::Permission;
-use crate::fika::config::{fika_config_path, read_fika_config, read_fika_cst, write_fika_cst};
+use crate::fika::config::{fika_config_path, prepare_fika_edit, read_fika_config, read_fika_cst};
 use crate::web::auth::{require_auth, require_permission, SessionUser};
 use crate::web::error::WebError;
 use crate::web::flash::{set_flash, take_flash, FlashMessage, FlashType};
@@ -141,10 +141,24 @@ pub async fn fika_settings_save(
 
     let dirs = state.dirs.clone();
     let form_data = form.into_inner();
+    let config = state.config.read().clone();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
+    let permit = prepare_fika_edit(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+        None,
+    )
+    .await
+    .map_err(WebError::from)?;
 
     let result = actix_web::web::block(move || {
         let _guard = state.fika_config_lock.lock();
-        let path = fika_config_path(&dirs)?;
+        let path = permit.path(&dirs)?;
 
         // Read CST (ALL CST ops must happen in this sync block)
         let cst = read_fika_cst(&path)?;
@@ -401,7 +415,7 @@ pub async fn fika_settings_save(
         }
 
         // Write CST back to disk
-        write_fika_cst(&cst, &path)?;
+        permit.write(&dirs, &cst)?;
 
         Ok::<_, anyhow::Error>(())
     })

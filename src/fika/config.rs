@@ -1,3 +1,6 @@
+mod edit;
+pub(crate) use edit::prepare_fika_edit;
+
 use anyhow::{Context, Result};
 use jsonc_parser::cst::CstRootNode;
 use serde::Deserialize;

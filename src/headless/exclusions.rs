@@ -31,6 +31,13 @@ pub struct PolicyOperationGuard {
     client: u32,
 }
 
+impl Drop for PolicyOperationGuard {
+    fn drop(&mut self) {
+        // A forked descriptor is not an operation owner; retained worker Arcs are.
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
     dev: u64,
@@ -259,6 +266,22 @@ mod tests {
         )])
         .unwrap();
         (db, id)
+    }
+
+    #[test]
+    fn operation_guard_releases_inherited_fd_only_after_last_owner_drops() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().to_owned());
+        let guard = std::sync::Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1).unwrap());
+        let inherited = guard.file.try_clone().unwrap();
+        let worker = guard.clone();
+        drop(guard);
+        assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
+        drop(worker);
+        let next = super::PolicyOperationGuard::acquire(&dirs, 1)
+            .expect("an inherited descriptor is not an authorized operation owner");
+        drop(inherited);
+        next.validate(&dirs, 1).unwrap();
     }
 
     #[test]

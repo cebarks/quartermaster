@@ -6,9 +6,25 @@ use std::sync::{
     Arc,
 };
 
+/// Fresh ownership for stopped fixtures; callers already holding a root lease
+/// must convert their existing PreparedUpdate instead of reacquiring here.
+async fn prepare_shared_publication(
+    dirs: &QumaDirs,
+    config: &Config,
+    manager: Option<&spt_quartermaster::container::ContainerManager>,
+) -> spt_quartermaster::server_transition::PreparedPublication {
+    use spt_quartermaster::server_transition;
+    let guard = server_transition::acquire(dirs).await.unwrap();
+    let prepared = server_transition::prepare_update(guard, config, dirs, manager, None)
+        .await
+        .unwrap();
+    server_transition::prepare_publication(prepared, dirs, manager)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
-    use spt_quartermaster::server_transition;
     for layout in ["SPT", "SPT_Runtime"] {
         let root = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_root(root.path().into());
@@ -40,11 +56,8 @@ async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
             server_port: Some(1),
             ..Config::default()
         };
-        let guard = server_transition::acquire(&dirs).await.unwrap();
-        let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
-            .await
-            .unwrap();
-        ops::recover_pending_updates(&prepared, &db, &dirs).unwrap();
+        let publication = prepare_shared_publication(&dirs, &config, None).await;
+        ops::recover_pending_updates(&publication, &db, &dirs).unwrap();
         assert!(db.list_pending_updates().unwrap().is_empty());
         let record = db.get_addon(addon).unwrap().unwrap();
         assert_eq!(record.version, "2");
@@ -59,7 +72,6 @@ async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
 
 #[tokio::test]
 async fn runtime_recovery_rejects_foreign_preparation_before_marker_repair() {
-    use spt_quartermaster::server_transition;
     let owner = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let owner_dirs = QumaDirs::from_root(owner.path().into());
@@ -71,11 +83,8 @@ async fn runtime_recovery_rejects_foreign_preparation_before_marker_repair() {
         server_port: Some(1),
         ..Config::default()
     };
-    let guard = server_transition::acquire(&owner_dirs).await.unwrap();
-    let prepared = server_transition::prepare_update(guard, &config, &owner_dirs, None, None)
-        .await
-        .unwrap();
-    assert!(ops::recover_pending_updates(&prepared, &db, &other_dirs).is_err());
+    let publication = prepare_shared_publication(&owner_dirs, &config, None).await;
+    assert!(ops::recover_pending_updates(&publication, &db, &other_dirs).is_err());
     assert_eq!(db.list_pending_updates().unwrap().len(), 1);
 }
 
@@ -94,8 +103,10 @@ fn runtime_update_real_fuse() {
     let stop = stopped.clone();
     let inspected = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicBool::new(false));
+    let headless_absent = Arc::new(AtomicBool::new(false));
     let inspect_event = inspected.clone();
     let start_event = started.clone();
+    let absent_event = headless_absent.clone();
     let server = std::thread::spawn(move || {
         let mut late_inspections = 0;
         while let Ok((mut stream, _)) = listener.accept() {
@@ -108,28 +119,48 @@ fn runtime_update_real_fuse() {
             let mut request = [0; 8192];
             let size = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..size]);
-            let (status, body) = if request.contains("/json ") {
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .split('?')
+                .next()
+                .unwrap();
+            let (status, body) = if path.ends_with("/containers/json") {
+                ("200 OK", "[]")
+            } else if path.contains("/containers/fika-headless-") && path.ends_with("/json") {
+                absent_event.store(true, Ordering::SeqCst);
+                (
+                    "404 Not Found",
+                    r#"{"message":"no managed headless client in fixture"}"#,
+                )
+            } else if path.ends_with("/json") {
                 inspect_event.store(true, Ordering::SeqCst);
-                if request.contains("inspection-error") {
+                if path.ends_with("/containers/inspection-error/json") {
                     (
                         "500 Internal Server Error",
                         r#"{"message":"injected inspection failure"}"#,
                     )
-                } else if request.contains("unknown-state") {
+                } else if path.ends_with("/containers/unknown-state/json") {
                     ("200 OK", r#"{"State":{}}"#)
-                } else if request.contains("running-server") {
+                } else if path.ends_with("/containers/running-server/json") {
                     ("200 OK", r#"{"State":{"Status":"running","Running":true}}"#)
-                } else if request.contains("late-server") {
+                } else if path.ends_with("/containers/late-server/json") {
                     late_inspections += 1;
                     if late_inspections == 1 {
                         ("200 OK", r#"{"State":{"Status":"exited","Running":false}}"#)
                     } else {
                         ("200 OK", r#"{"State":{"Status":"running","Running":true}}"#)
                     }
-                } else {
+                } else if path.ends_with("/containers/quma-disposable-fuse-test/json") {
                     ("200 OK", r#"{"State":{"Status":"exited","Running":false}}"#)
+                } else {
+                    (
+                        "404 Not Found",
+                        r#"{"message":"unknown fixture container"}"#,
+                    )
                 }
-            } else if request.contains("/start ") {
+            } else if path.ends_with("/containers/quma-disposable-fuse-test/start") {
                 start_event.store(true, Ordering::SeqCst);
                 ("204 No Content", "")
             } else {
@@ -158,6 +189,10 @@ fn runtime_update_real_fuse() {
     );
     assert!(inspected.load(Ordering::SeqCst));
     assert!(started.load(Ordering::SeqCst));
+    assert!(
+        headless_absent.load(Ordering::SeqCst),
+        "publication must inspect the absent managed headless namespace"
+    );
 }
 
 fn real_fuse_child() {
@@ -173,22 +208,34 @@ fn real_fuse_child() {
     std::fs::create_dir_all(dirs.spt_server.join("SPT")).unwrap();
     std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
     let db = Database::open_in_memory().unwrap();
+    let config = Config {
+        server_container: Some("quma-disposable-fuse-test".into()),
+        ..Config::default()
+    };
+    let mgr = ContainerManager::new(5).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
     let old = archive(b"old");
-    let id = ops::install_mod_from_archive(&ops::InstallRequest {
-        db: &db,
-        dirs: &dirs,
-        config: &Config::default(),
-        forge_mod_id: Some(100),
-        version_id: Some(200),
-        name: "TestMod",
-        slug: None,
-        version: "1",
-        archive_path: old.path(),
-        source: ops::ModSource::Forge,
-        source_url: None,
-        guid: None,
-    })
-    .unwrap();
+    let id = rt.block_on(async {
+        let publication = prepare_shared_publication(&dirs, &config, Some(&mgr)).await;
+        ops::install_mod_from_archive(
+            &publication,
+            &ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1",
+                archive_path: old.path(),
+                source: ops::ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
+        .unwrap()
+    });
     let overlay = dirs.spt_overlay();
     let _teardown = Unmount(overlay.clone());
     overlay
@@ -199,13 +246,8 @@ fn real_fuse_child() {
         std::fs::read(dirs.spt_runtime().join(path)).unwrap(),
         b"old"
     );
-    let config = Config {
-        server_container: Some("quma-disposable-fuse-test".into()),
-        ..Config::default()
-    };
-    let mgr = ContainerManager::new(5).unwrap();
     let new = archive(b"new");
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    rt.block_on(async {
         for container in [
             "inspection-error",
             "unknown-state",
@@ -310,8 +352,12 @@ fn real_fuse_child() {
             !overlay.is_mounted().unwrap(),
             "late Start must not mount during update"
         );
+        let publication =
+            server_transition::prepare_publication(prepared.clone(), &dirs, Some(&mgr))
+                .await
+                .unwrap();
         ops::update_mod_from_archive(
-            &prepared,
+            &publication,
             &db,
             &dirs,
             &config,
@@ -323,6 +369,7 @@ fn real_fuse_child() {
         )
         .unwrap();
         assert!(!overlay.is_mounted().unwrap());
+        drop(publication);
         server_transition::start_prepared(
             prepared,
             &dirs,
@@ -377,16 +424,21 @@ fn real_fuse_child() {
         std::fs::read(dirs.spt_runtime().join(partial)).unwrap(),
         b"partial"
     );
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    rt.block_on(async {
         let guard = server_transition::acquire(&dirs).await.unwrap();
         let prepared = server_transition::prepare_update(guard, &config, &dirs, Some(&mgr), None)
             .await
             .unwrap();
         assert!(!overlay.is_mounted().unwrap());
-        ops::recover_pending_updates(&prepared, &db, &dirs).unwrap();
+        let publication =
+            server_transition::prepare_publication(prepared.clone(), &dirs, Some(&mgr))
+                .await
+                .unwrap();
+        ops::recover_pending_updates(&publication, &db, &dirs).unwrap();
         assert!(!dirs.mod_overlay().join(partial).exists());
         assert!(db.list_pending_updates().unwrap().is_empty());
         assert_eq!(db.get_mod(id).unwrap().unwrap().version, "2");
+        drop(publication);
         server_transition::start_prepared(
             prepared,
             &dirs,
@@ -420,7 +472,6 @@ fn archive_at(path: &str, bytes: &[u8]) -> tempfile::NamedTempFile {
 
 #[tokio::test]
 async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
-    use spt_quartermaster::server_transition;
     for nested in [false, true] {
         for runtime in ["SPT", "SPT_Runtime"] {
             for disabled in [false, true] {
@@ -438,49 +489,52 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
                 };
                 let db = Database::open_in_memory().unwrap();
                 let old = archive(b"old");
-                let parent = ops::install_mod_from_archive(&ops::InstallRequest {
-                    db: &db,
-                    dirs: &dirs,
-                    config: &config,
-                    forge_mod_id: Some(100),
-                    version_id: Some(200),
-                    name: "TestMod",
-                    slug: None,
-                    version: "1",
-                    archive_path: old.path(),
-                    source: ops::ModSource::Forge,
-                    source_url: None,
-                    guid: None,
-                })
+                let publication = prepare_shared_publication(&dirs, &config, None).await;
+                let parent = ops::install_mod_from_archive(
+                    &publication,
+                    &ops::InstallRequest {
+                        db: &db,
+                        dirs: &dirs,
+                        config: &config,
+                        forge_mod_id: Some(100),
+                        version_id: Some(200),
+                        name: "TestMod",
+                        slug: None,
+                        version: "1",
+                        archive_path: old.path(),
+                        source: ops::ModSource::Forge,
+                        source_url: None,
+                        guid: None,
+                    },
+                )
                 .unwrap();
                 let old_addon = archive_at("SPT/user/mods/Addon/package.json", b"old-addon");
-                let addon = ops::install_addon_from_archive(&ops::InstallAddonRequest {
-                    db: &db,
-                    dirs: &dirs,
-                    config: &config,
-                    forge_addon_id: Some(500),
-                    parent_mod_id: parent,
-                    version_id: Some(501),
-                    name: "Addon",
-                    slug: None,
-                    version: "1",
-                    mod_version_constraint: None,
-                    archive_path: old_addon.path(),
-                    source: ops::ModSource::Forge,
-                    source_url: None,
-                })
+                let addon = ops::install_addon_from_archive(
+                    &publication,
+                    &ops::InstallAddonRequest {
+                        db: &db,
+                        dirs: &dirs,
+                        config: &config,
+                        forge_addon_id: Some(500),
+                        parent_mod_id: parent,
+                        version_id: Some(501),
+                        name: "Addon",
+                        slug: None,
+                        version: "1",
+                        mod_version_constraint: None,
+                        archive_path: old_addon.path(),
+                        source: ops::ModSource::Forge,
+                        source_url: None,
+                    },
+                )
                 .unwrap();
                 if disabled {
-                    ops::disable_addon(&db, &dirs, &config, addon).unwrap();
-                    ops::disable_mod(&db, &dirs, &config, parent).unwrap();
+                    ops::disable_addon(&publication, &db, &dirs, &config, addon).unwrap();
+                    ops::disable_mod(&publication, &db, &dirs, &config, parent).unwrap();
                 }
-                let guard = server_transition::acquire(&dirs).await.unwrap();
-                let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
-                    .await
-                    .unwrap();
                 let new = archive(b"new");
                 ops::update_mod_from_archive(
-                    &prepared,
+                    &publication,
                     &db,
                     &dirs,
                     &config,
@@ -493,7 +547,7 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
                 .unwrap();
                 let new_addon = archive_at("SPT/user/mods/Addon/package.json", b"new-addon");
                 ops::update_addon_from_archive(
-                    &prepared,
+                    &publication,
                     &db,
                     &dirs,
                     &config,
@@ -546,7 +600,7 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
     }
 }
 
-fn queued_context() -> (
+async fn queued_context() -> (
     tempfile::TempDir,
     tempfile::NamedTempFile,
     spt_quartermaster::cli::common::CliContext,
@@ -567,21 +621,26 @@ fn queued_context() -> (
         server_port: Some(1),
         ..Config::default()
     };
-    ops::install_mod_from_archive(&ops::InstallRequest {
-        db: &db,
-        dirs: &dirs,
-        config: &config,
-        forge_mod_id: Some(100),
-        version_id: Some(200),
-        name: "TestMod",
-        slug: None,
-        version: "1",
-        archive_path: old.path(),
-        source: ops::ModSource::Forge,
-        source_url: None,
-        guid: None,
-    })
+    let publication = prepare_shared_publication(&dirs, &config, None).await;
+    ops::install_mod_from_archive(
+        &publication,
+        &ops::InstallRequest {
+            db: &db,
+            dirs: &dirs,
+            config: &config,
+            forge_mod_id: Some(100),
+            version_id: Some(200),
+            name: "TestMod",
+            slug: None,
+            version: "1",
+            archive_path: old.path(),
+            source: ops::ModSource::Forge,
+            source_url: None,
+            guid: None,
+        },
+    )
     .unwrap();
+    drop(publication);
     let new = archive(b"new");
     db.insert_pending_op(&InsertPendingOp {
         action: QueueAction::Update,
@@ -615,7 +674,7 @@ fn queued_context() -> (
 #[tokio::test]
 async fn restart_drain_reuses_transition_without_deadlock() {
     use spt_quartermaster::{cli::apply, server_transition::TransitionGuard};
-    let (_root, _archive, ctx) = queued_context();
+    let (_root, _archive, ctx) = queued_context().await;
     let guard = TransitionGuard::try_acquire(&ctx.dirs).unwrap();
     let applied = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -644,7 +703,7 @@ async fn restart_drain_reuses_transition_without_deadlock() {
 
 #[tokio::test]
 async fn runtime_update_missing_queue_archive_is_not_consumed() {
-    let (_root, archive, ctx) = queued_context();
+    let (_root, archive, ctx) = queued_context().await;
     std::fs::remove_file(archive.path()).unwrap();
     let result = spt_quartermaster::cli::apply::drain_all(&ctx).await;
     assert!(
@@ -660,7 +719,7 @@ async fn runtime_update_missing_queue_archive_is_not_consumed() {
 
 #[tokio::test]
 async fn runtime_update_failed_queue_preparation_retains_archive_and_metadata() {
-    let (_root, archive, mut ctx) = queued_context();
+    let (_root, archive, mut ctx) = queued_context().await;
     ctx.config.server_container = Some("unavailable".into());
     assert!(spt_quartermaster::cli::apply::drain_all(&ctx)
         .await
@@ -960,21 +1019,31 @@ async fn runtime_update_inspection_failure_has_no_side_effects() {
     std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
     let db = Database::open_in_memory().unwrap();
     let old = archive(b"old");
-    let id = ops::install_mod_from_archive(&ops::InstallRequest {
-        db: &db,
-        dirs: &dirs,
-        config: &Config::default(),
-        forge_mod_id: Some(100),
-        version_id: Some(200),
-        name: "TestMod",
-        slug: None,
-        version: "1",
-        archive_path: old.path(),
-        source: ops::ModSource::Forge,
-        source_url: None,
-        guid: None,
-    })
-    .unwrap();
+    let id = {
+        let seed_config = Config {
+            server_port: Some(1),
+            ..Config::default()
+        };
+        let publication = prepare_shared_publication(&dirs, &seed_config, None).await;
+        ops::install_mod_from_archive(
+            &publication,
+            &ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &seed_config,
+                forge_mod_id: Some(100),
+                version_id: Some(200),
+                name: "TestMod",
+                slug: None,
+                version: "1",
+                archive_path: old.path(),
+                source: ops::ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
+        .unwrap()
+    };
     let config = Config {
         server_container: Some("spt-test".into()),
         ..Config::default()
@@ -983,22 +1052,26 @@ async fn runtime_update_inspection_failure_has_no_side_effects() {
     let guard = spt_quartermaster::server_transition::acquire(&dirs)
         .await
         .unwrap();
-    let result =
-        spt_quartermaster::server_transition::prepare_update(guard, &config, &dirs, None, None)
-            .await
-            .and_then(|prepared| {
-                ops::update_mod_from_archive(
-                    &prepared,
-                    &db,
-                    &dirs,
-                    &config,
-                    id,
-                    Some(201),
-                    "2",
-                    new.path(),
-                    None,
-                )
-            });
+    let result = async {
+        let prepared =
+            spt_quartermaster::server_transition::prepare_update(guard, &config, &dirs, None, None)
+                .await?;
+        let publication =
+            spt_quartermaster::server_transition::prepare_publication(prepared, &dirs, None)
+                .await?;
+        ops::update_mod_from_archive(
+            &publication,
+            &db,
+            &dirs,
+            &config,
+            id,
+            Some(201),
+            "2",
+            new.path(),
+            None,
+        )
+    }
+    .await;
     assert!(
         result.is_err(),
         "update must refuse when managed container inspection is unavailable"

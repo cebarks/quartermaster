@@ -201,9 +201,10 @@ pub async fn run(
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
-    install_deps(ctx, &to_install).await?;
-    let db_id = install_main_mod(ctx, &forge_mod, &selected_version).await?;
+    install_deps(&prepared, ctx, &to_install).await?;
+    let db_id = install_main_mod(&prepared, ctx, &forge_mod, &selected_version).await?;
     record_dependency_edges_from_tree(&ctx.db, db_id, &dep_nodes);
 
     println!(
@@ -313,6 +314,7 @@ async fn run_addon_install(
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
     // Download and install
     let download_url = selected_version
@@ -333,21 +335,24 @@ async fn run_addon_install(
         .map(|m| m.id)
         .ok_or_else(|| anyhow::anyhow!("parent mod must be installed to install addon"))?;
 
-    crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
-        db: &ctx.db,
-        dirs: &ctx.dirs,
-        config: &ctx.config,
-        forge_addon_id: Some(forge_addon.id),
-        parent_mod_id,
-        version_id: Some(selected_version.id),
-        name: &forge_addon.name,
-        slug: forge_addon.slug.as_deref(),
-        version: &selected_version.version,
-        mod_version_constraint: selected_version.mod_version_constraint.as_deref(),
-        archive_path: &archive_path,
-        source: crate::ops::ModSource::Forge,
-        source_url: None,
-    })?;
+    crate::ops::install_addon_from_archive(
+        &prepared,
+        &crate::ops::InstallAddonRequest {
+            db: &ctx.db,
+            dirs: &ctx.dirs,
+            config: &ctx.config,
+            forge_addon_id: Some(forge_addon.id),
+            parent_mod_id,
+            version_id: Some(selected_version.id),
+            name: &forge_addon.name,
+            slug: forge_addon.slug.as_deref(),
+            version: &selected_version.version,
+            mod_version_constraint: selected_version.mod_version_constraint.as_deref(),
+            archive_path: &archive_path,
+            source: crate::ops::ModSource::Forge,
+            source_url: None,
+        },
+    )?;
 
     println!(
         "\n{} v{} installed successfully.",
@@ -490,7 +495,11 @@ fn display_install_plan(
     }
 }
 
-async fn install_deps(ctx: &CliContext, deps: &[PendingInstall]) -> Result<()> {
+async fn install_deps(
+    prepared: &crate::server_transition::PreparedPublication,
+    ctx: &CliContext,
+    deps: &[PendingInstall],
+) -> Result<()> {
     for dep in deps {
         println!("\nInstalling dependency: {} v{}", dep.name, dep.version);
         let dep_versions = ctx.forge.get_versions(dep.mod_id, None).await?;
@@ -512,6 +521,7 @@ async fn install_deps(ctx: &CliContext, deps: &[PendingInstall]) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no download link for {} v{}", dep.name, dep.version))?;
         let dep_mod = ctx.forge.get_mod(dep.mod_id, false).await?;
         install_single_mod(
+            prepared,
             ctx,
             &ModInstallParams {
                 forge_mod_id: dep.mod_id,
@@ -529,6 +539,7 @@ async fn install_deps(ctx: &CliContext, deps: &[PendingInstall]) -> Result<()> {
 }
 
 async fn install_main_mod(
+    prepared: &crate::server_transition::PreparedPublication,
     ctx: &CliContext,
     forge_mod: &crate::forge::models::ForgeMod,
     selected_version: &ForgeVersion,
@@ -542,6 +553,7 @@ async fn install_main_mod(
     })?;
 
     install_single_mod(
+        prepared,
         ctx,
         &ModInstallParams {
             forge_mod_id: forge_mod.id,
@@ -608,6 +620,7 @@ pub struct ModInstallParams<'a> {
 /// 3. Extracting via `ops::install_mod_from_archive`
 /// 4. Reporting the installed file count
 pub async fn download_and_install(
+    prepared: &crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &Database,
     dirs: &QumaDirs,
@@ -635,20 +648,23 @@ pub async fn download_and_install(
     }
 
     tracing::info!(name, "extracting mod");
-    let db_id = crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-        db,
-        dirs,
-        config,
-        forge_mod_id: Some(*forge_mod_id),
-        version_id: Some(*forge_version_id),
-        name,
-        slug: *slug,
-        version,
-        archive_path: &archive_path,
-        source: crate::ops::ModSource::Forge,
-        source_url: None,
-        guid: *guid,
-    })?;
+    let db_id = crate::ops::install_mod_from_archive(
+        prepared,
+        &crate::ops::InstallRequest {
+            db,
+            dirs,
+            config,
+            forge_mod_id: Some(*forge_mod_id),
+            version_id: Some(*forge_version_id),
+            name,
+            slug: *slug,
+            version,
+            archive_path: &archive_path,
+            source: crate::ops::ModSource::Forge,
+            source_url: None,
+            guid: *guid,
+        },
+    )?;
 
     let file_count = db.get_files_for_mod(db_id)?.len();
     tracing::info!(name, file_count, "mod extracted");
@@ -661,18 +677,20 @@ pub async fn download_and_install(
 /// Used by async contexts (web handlers, ops) where the database is wrapped
 /// in Arc<Mutex> for shared access. The mutex is only locked for the
 /// synchronous DB operations, not held across the async download.
+#[allow(dead_code)] // Exported helper and cancellation-test entry point; bin uses the update variant.
 pub async fn download_and_install_with_arc(
+    prepared: crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &std::sync::Arc<parking_lot::Mutex<Database>>,
     dirs: &QumaDirs,
     config: &Config,
     params: &ModInstallParams<'_>,
 ) -> Result<i64> {
-    download_and_install_arc_inner(None, forge, db, dirs, config, params).await
+    download_and_install_arc_inner(prepared, forge, db, dirs, config, params).await
 }
 
 pub async fn download_and_install_for_update_with_arc(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &std::sync::Arc<parking_lot::Mutex<Database>>,
     dirs: &QumaDirs,
@@ -680,11 +698,11 @@ pub async fn download_and_install_for_update_with_arc(
     params: &ModInstallParams<'_>,
 ) -> Result<i64> {
     prepared.validate(dirs)?;
-    download_and_install_arc_inner(Some(prepared), forge, db, dirs, config, params).await
+    download_and_install_arc_inner(prepared, forge, db, dirs, config, params).await
 }
 
 async fn download_and_install_arc_inner(
-    prepared: Option<crate::server_transition::PreparedUpdate>,
+    prepared: crate::server_transition::PreparedPublication,
     forge: &ForgeClient,
     db: &std::sync::Arc<parking_lot::Mutex<Database>>,
     dirs: &QumaDirs,
@@ -724,25 +742,26 @@ async fn download_and_install_arc_inner(
     let db_id = tokio::task::spawn_blocking(move || {
         // The worker owns both the archive and capability even after caller cancellation.
         let _archive_owner = tmp_dir;
-        if let Some(p) = &prepared {
-            p.validate(&dirs)?;
-        }
-        let _svm = prepared.as_ref().and_then(|p| p.svm()).map(|s| s.write());
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|s| s.write());
         let db_guard = db_worker.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db_guard,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id: Some(forge_mod_id),
-            version_id: Some(forge_version_id),
-            name: &worker_name,
-            slug: slug.as_deref(),
-            version: &version,
-            archive_path: &archive_path,
-            source: crate::ops::ModSource::Forge,
-            source_url: None,
-            guid: guid.as_deref(),
-        })
+        crate::ops::install_mod_from_archive(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db_guard,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(forge_mod_id),
+                version_id: Some(forge_version_id),
+                name: &worker_name,
+                slug: slug.as_deref(),
+                version: &version,
+                archive_path: &archive_path,
+                source: crate::ops::ModSource::Forge,
+                source_url: None,
+                guid: guid.as_deref(),
+            },
+        )
     })
     .await??;
 
@@ -754,7 +773,11 @@ async fn download_and_install_arc_inner(
 
 /// Download, extract, and record a single mod in the database.
 /// Skips installation if the mod is already present.
-pub async fn install_single_mod(ctx: &CliContext, params: &ModInstallParams<'_>) -> Result<i64> {
+pub async fn install_single_mod(
+    prepared: &crate::server_transition::PreparedPublication,
+    ctx: &CliContext,
+    params: &ModInstallParams<'_>,
+) -> Result<i64> {
     if let Some(existing) = ctx.db.get_mod_by_forge_id(params.forge_mod_id)? {
         println!(
             "  {} already installed (v{}), skipping",
@@ -763,7 +786,15 @@ pub async fn install_single_mod(ctx: &CliContext, params: &ModInstallParams<'_>)
         return Ok(existing.id);
     }
 
-    download_and_install(&ctx.forge, &ctx.db, &ctx.dirs, &ctx.config, params).await
+    download_and_install(
+        prepared,
+        &ctx.forge,
+        &ctx.db,
+        &ctx.dirs,
+        &ctx.config,
+        params,
+    )
+    .await
 }
 
 fn check_fika_compat(mod_name: &str, version: &ForgeVersion) -> Result<()> {
@@ -1077,6 +1108,108 @@ mod tests {
         assert_eq!(skipped, vec!["ConflictMod"]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_dependency_waiter_retains_archive_and_publication_until_apply_finishes() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.spt_server.join("SPT_Runtime")).unwrap();
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let archive = crate::spt::mods::tests::create_test_zip(&[(
+            "BepInEx/plugins/Dependency.dll",
+            b"dependency bytes",
+        )]);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/dependency.zip"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(std::fs::read(archive.path()).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forge = ForgeClient::with_base_url(server.uri()).unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(Database::open_in_memory().unwrap()));
+        let gate_db = db.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = std::thread::spawn(move || {
+            let _db = gate_db.lock();
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let worker_db = db.clone();
+        let worker_dirs = dirs.clone();
+        let download_url = format!("{}/dependency.zip", server.uri());
+        let waiter = tokio::spawn(async move {
+            download_and_install_with_arc(
+                prepared,
+                &forge,
+                &worker_db,
+                &worker_dirs,
+                &Config::default(),
+                &ModInstallParams {
+                    forge_mod_id: 701,
+                    forge_version_id: 702,
+                    download_url: &download_url,
+                    name: "Dependency",
+                    slug: None,
+                    version: "1",
+                    guid: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&db) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dependency application never transferred DB ownership to its worker");
+
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(crate::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
+        for client in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            assert!(
+                crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, client).is_err(),
+                "client {client} exclusion dropped before dependency application finished"
+            );
+        }
+        release_tx.send(()).unwrap();
+        gate.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(guard) = crate::server_transition::TransitionGuard::try_acquire(&dirs) {
+                    drop(guard);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled dependency worker did not finish");
+
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join("BepInEx/plugins/Dependency.dll")).unwrap(),
+            b"dependency bytes",
+            "the worker must retain the downloaded archive until it is consumed"
+        );
+        let installed = db.lock().get_mod_by_forge_id(701).unwrap().unwrap();
+        assert_eq!(installed.forge_version_id, Some(702));
+        for client in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            drop(
+                crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, client).unwrap(),
+            );
+        }
+    }
+
     #[test]
     fn derive_name_from_url_cases() {
         use crate::ops::derive_name_from_url;
@@ -1200,25 +1333,29 @@ async fn install_from_url(
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
     let tmp_dir = tempfile::tempdir()?;
     let archive_path = tmp_dir.path().join("mod.zip");
     ctx.forge.download_file(url, &archive_path).await?;
 
-    let db_id = crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-        db: &ctx.db,
-        dirs: &ctx.dirs,
-        config: &ctx.config,
-        forge_mod_id: None,
-        version_id: None,
-        name: &mod_name,
-        slug: None,
-        version: "unknown",
-        archive_path: &archive_path,
-        source: crate::ops::ModSource::Url,
-        source_url: Some(url),
-        guid: None,
-    })?;
+    let db_id = crate::ops::install_mod_from_archive(
+        &prepared,
+        &crate::ops::InstallRequest {
+            db: &ctx.db,
+            dirs: &ctx.dirs,
+            config: &ctx.config,
+            forge_mod_id: None,
+            version_id: None,
+            name: &mod_name,
+            slug: None,
+            version: "unknown",
+            archive_path: &archive_path,
+            source: crate::ops::ModSource::Url,
+            source_url: Some(url),
+            guid: None,
+        },
+    )?;
 
     println!("\n{mod_name} installed successfully (ID: {db_id}).");
     Ok(())
@@ -1256,21 +1393,25 @@ async fn install_from_file(
     }
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
+    let prepared = super::common::prepare_publication(ctx).await?;
 
-    let db_id = crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-        db: &ctx.db,
-        dirs: &ctx.dirs,
-        config: &ctx.config,
-        forge_mod_id: None,
-        version_id: None,
-        name: &mod_name,
-        slug: None,
-        version: "unknown",
-        archive_path: &archive_path,
-        source: crate::ops::ModSource::File,
-        source_url: None,
-        guid: None,
-    })?;
+    let db_id = crate::ops::install_mod_from_archive(
+        &prepared,
+        &crate::ops::InstallRequest {
+            db: &ctx.db,
+            dirs: &ctx.dirs,
+            config: &ctx.config,
+            forge_mod_id: None,
+            version_id: None,
+            name: &mod_name,
+            slug: None,
+            version: "unknown",
+            archive_path: &archive_path,
+            source: crate::ops::ModSource::File,
+            source_url: None,
+            guid: None,
+        },
+    )?;
 
     println!("\n{mod_name} installed successfully (ID: {db_id}).");
     Ok(())

@@ -2,7 +2,7 @@ use std::fs;
 
 use spt_quartermaster::{
     config::Config, db::Database, dirs::QumaDirs, ops::remove_mod_by_id, overlay::OverlayMount,
-    svm::SvmManager,
+    server_transition, svm::SvmManager,
 };
 
 struct Mounted(OverlayMount);
@@ -13,9 +13,9 @@ impl Drop for Mounted {
     }
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires a usable fuse-overlayfs mount and fusermount3"]
-fn uninstall_svm_after_mounted_edit_preserves_settings_without_detecting_installation() {
+async fn uninstall_svm_after_mounted_edit_preserves_settings_without_detecting_installation() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = QumaDirs::from_root(tmp.path().to_path_buf());
     let db = Database::open_in_memory().unwrap();
@@ -50,7 +50,21 @@ fn uninstall_svm_after_mounted_edit_preserves_settings_without_detecting_install
     drop(manager);
     drop(mounted);
 
-    remove_mod_by_id(&db, &dirs, &Config::default(), id).unwrap();
+    {
+        let config = Config {
+            server_host: Some("127.0.0.1".into()),
+            server_port: Some(1),
+            ..Config::default()
+        };
+        let guard = server_transition::acquire(&dirs).await.unwrap();
+        let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
+            .await
+            .unwrap();
+        let publication = server_transition::prepare_publication(prepared, &dirs, None)
+            .await
+            .unwrap();
+        remove_mod_by_id(&publication, &db, &dirs, &config, id).unwrap();
+    }
     assert!(db.get_mod(id).unwrap().is_none());
     assert!(!package.join("ServerValueModifier.dll").exists());
     assert_eq!(

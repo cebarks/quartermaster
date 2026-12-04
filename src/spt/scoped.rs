@@ -224,6 +224,46 @@ impl ScopedDir {
         }
     }
 
+    fn checked_entry_type(&self, path: &Path) -> Result<Option<cap_std::fs::FileType>> {
+        let name = path.to_str().context("non-UTF-8 publication path")?;
+        if relative_path(name)?.as_os_str() != path.as_os_str() {
+            bail!("noncanonical publication path: {}", path.display());
+        }
+        self.require_unaliased_directories(path)?;
+        self.entry_type(path)
+    }
+
+    pub(crate) fn require_file_or_absent(&self, path: &Path) -> Result<()> {
+        if self
+            .checked_entry_type(path)?
+            .is_some_and(|kind| !kind.is_file())
+        {
+            bail!("unsupported publication file: {}", path.display());
+        }
+        Ok(())
+    }
+
+    /// Inspect the actual move/deletion tree without following any directory or leaf alias.
+    pub(crate) fn regular_files_in_tree(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        let mut pending = vec![path.to_path_buf()];
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            match self.checked_entry_type(&path)? {
+                Some(kind) if kind.is_dir() => {
+                    pending.extend(
+                        self.file_names(&path)?
+                            .into_iter()
+                            .map(|name| path.join(name)),
+                    );
+                }
+                Some(kind) if kind.is_file() => files.push(path),
+                Some(_) => bail!("unsupported publication entry: {}", path.display()),
+                None => (),
+            }
+        }
+        Ok(files)
+    }
+
     pub(crate) fn file_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>> {
         let child = self.child(path)?;
         let names = child

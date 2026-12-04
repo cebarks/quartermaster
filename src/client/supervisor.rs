@@ -274,6 +274,7 @@ impl ClientSupervisor {
     }
 
     async fn restart_ready_client(&self, index: u32) -> anyhow::Result<()> {
+        let transition = crate::server_transition::acquire(&self.dirs).await?;
         let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)?;
         // Recheck after lock acquisition, before stopping. Do not hold a stale
         // tick snapshot across another lifecycle operation.
@@ -295,13 +296,21 @@ impl ClientSupervisor {
             if self.container_mgr.is_running(&name).await? {
                 self.container_mgr.stop(&name).await?;
             }
+            let physical_cores_only = self
+                .config
+                .read()
+                .headless
+                .as_ref()
+                .map(|h| h.physical_cores_only);
             let policy = crate::headless::exclusions::lifecycle::current_policy(&self.db)?;
             crate::headless::exclusions::runtime::prepare_stopped_client(
                 &self.container_mgr,
                 &self.dirs,
                 policy,
                 index,
+                physical_cores_only,
                 guard.clone(),
+                transition.clone(),
             )
             .await?;
             guard.validate(&self.dirs, index)?;
@@ -316,7 +325,14 @@ impl ClientSupervisor {
                 anyhow::bail!("headless memory restart no longer permitted");
             }
             drop(states);
-            self.container_mgr.start(&name).await
+            crate::headless::exclusions::lifecycle::start_owned(
+                &self.container_mgr,
+                &self.dirs,
+                index,
+                guard.clone(),
+                transition.clone(),
+            )
+            .await
         };
         tokio::select! {
             biased;
@@ -701,14 +717,23 @@ async fn exit_watcher_loop(
         // Start the already-stopped container (don't use restart() —
         // calling stop() on an exited container errors with 304)
         let restart = async {
+            let transition = crate::server_transition::acquire(&ctx.dirs).await?;
             let guard = crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index)?;
+            let physical_cores_only = ctx
+                .config
+                .read()
+                .headless
+                .as_ref()
+                .map(|h| h.physical_cores_only);
             let policy = crate::headless::exclusions::lifecycle::current_policy(&ctx.db)?;
             crate::headless::exclusions::runtime::prepare_stopped_client(
                 &ctx.container_mgr,
                 &ctx.dirs,
                 policy,
                 index,
+                physical_cores_only,
                 guard.clone(),
+                transition.clone(),
             )
             .await?;
             guard.validate(&ctx.dirs, index)?;
@@ -730,7 +755,14 @@ async fn exit_watcher_loop(
                 anyhow::bail!("headless recovery no longer permitted");
             }
             drop(states);
-            ctx.container_mgr.start(&container_name).await
+            crate::headless::exclusions::lifecycle::start_owned(
+                &ctx.container_mgr,
+                &ctx.dirs,
+                index,
+                guard.clone(),
+                transition.clone(),
+            )
+            .await
         };
         let result = tokio::select! {
             biased;

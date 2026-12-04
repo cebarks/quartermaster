@@ -1347,6 +1347,9 @@ async fn install_mod_from_url(
     }
 
     // Direct install via background task
+    let prepared = prepare_runtime_update(state)
+        .await
+        .map_err(WebError::from)?;
     let forge = state.forge.clone();
     let dirs = Arc::clone(&state.dirs);
     let db = state.db.clone();
@@ -1373,6 +1376,7 @@ async fn install_mod_from_url(
 
     tokio::spawn(async move {
         let result = crate::web::install::web_install_from_url(
+            prepared.clone(),
             &forge,
             &db,
             &dirs,
@@ -1635,6 +1639,9 @@ pub async fn install_mod(
         return Ok(resp);
     }
 
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let task_id = match state
         .tasks
         .start_if_not_running("Installing", &mod_info.name, mod_id)
@@ -1667,13 +1674,21 @@ pub async fn install_mod(
     tokio::spawn(async move {
         let result = async {
             // Install dependencies first
-            let (_dep_db_ids, dep_nodes) =
-                crate::ops::resolve_and_install_deps(&forge, &db, &dirs, &config, mod_id, &version)
-                    .await?;
+            let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
+                prepared.clone(),
+                &forge,
+                &db,
+                &dirs,
+                &config,
+                mod_id,
+                &version,
+            )
+            .await?;
 
             tasks.update_message(task_id, format!("Downloading {mod_name}…"));
 
             let db_id = crate::web::install::web_download_extract_and_record(
+                prepared.clone(),
                 &forge,
                 &db,
                 &dirs,
@@ -1749,6 +1764,98 @@ mod runtime_update_tests {
     use super::*;
     use std::io::Write;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unwrap_used)]
+    async fn cancelled_addon_waiter_retains_archive_and_publication_until_apply_finishes() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.spt_server.join("SPT_Runtime")).unwrap();
+        let prepared = crate::server_transition::test_publication(&dirs);
+        let db = Arc::new(parking_lot::Mutex::new(
+            crate::db::Database::open_in_memory().unwrap(),
+        ));
+        let parent = db
+            .lock()
+            .insert_mod(Some(900), Some(1), "Parent", None, "1", "forge", None, None)
+            .unwrap();
+        let zip = crate::spt::mods::tests::create_test_zip(&[(
+            "BepInEx/plugins/Addon.dll",
+            b"addon bytes",
+        )]);
+        let archive = tempfile::tempdir().unwrap();
+        let archive_path = archive.path().join("addon.zip");
+        std::fs::copy(zip.path(), &archive_path).unwrap();
+        let gate_db = db.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = std::thread::spawn(move || {
+            let _db = gate_db.lock();
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let addon = serde_json::from_value(
+            serde_json::json!({"id": 901, "name": "Addon", "slug": "addon", "mod_id": 900}),
+        )
+        .unwrap();
+        let version =
+            serde_json::from_value(serde_json::json!({"id": 902, "version": "1"})).unwrap();
+        let mut waiter = Box::pin(apply_immediate_addon_archive(
+            prepared,
+            db.clone(),
+            Arc::new(dirs.clone()),
+            crate::config::Config::default(),
+            archive,
+            parent,
+            901,
+            addon,
+            version,
+        ));
+
+        // Polling starts the real blocking worker; dropping this future cancels only its waiter.
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        drop(waiter);
+        assert!(
+            archive_path.is_file(),
+            "cancelled waiter must not remove the blocked worker's archive"
+        );
+        assert!(crate::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
+        for client in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            assert!(
+                crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, client).is_err(),
+                "client {client} exclusion dropped before addon application finished"
+            );
+        }
+        release_tx.send(()).unwrap();
+        gate.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(guard) = crate::server_transition::TransitionGuard::try_acquire(&dirs) {
+                    if !archive_path.exists() {
+                        drop(guard);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled addon worker did not finish");
+
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join("BepInEx/plugins/Addon.dll")).unwrap(),
+            b"addon bytes"
+        );
+        let installed = db.lock().get_addon_by_forge_id(901).unwrap().unwrap();
+        assert_eq!(installed.forge_version_id, 902);
+        for client in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            drop(
+                crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, client).unwrap(),
+            );
+        }
+    }
+
     #[test]
     fn runtime_update_github_svm_transition_db_order() {
         let root = tempfile::tempdir().unwrap();
@@ -1780,7 +1887,7 @@ mod runtime_update_tests {
             .unwrap();
         zip.write_all(b"new").unwrap();
         zip.finish().unwrap();
-        let prepared = crate::server_transition::test_prepared(&dirs);
+        let prepared = crate::server_transition::test_publication(&dirs);
         let svm = parking_lot::RwLock::new(None);
         apply_github_archive_under_svm(&prepared, &dirs, &svm, || {
             assert!(crate::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
@@ -1811,22 +1918,28 @@ mod runtime_update_tests {
     }
 }
 
-async fn prepare_runtime_update(
+pub(super) async fn prepare_runtime_update(
     state: &AppState,
-) -> anyhow::Result<crate::server_transition::PreparedUpdate> {
+) -> anyhow::Result<crate::server_transition::PreparedPublication> {
     let guard = crate::server_transition::acquire(&state.dirs).await?;
-    crate::server_transition::prepare_update(
+    let prepared = crate::server_transition::prepare_update(
         guard,
         &state.config_cloned(),
         &state.dirs,
         state.container_mgr.as_deref(),
         Some(state.svm.clone()),
     )
+    .await?;
+    crate::server_transition::prepare_publication(
+        prepared,
+        &state.dirs,
+        state.container_mgr.as_deref(),
+    )
     .await
 }
 
 fn apply_github_archive_under_svm(
-    prepared: &crate::server_transition::PreparedUpdate,
+    prepared: &crate::server_transition::PreparedPublication,
     dirs: &crate::dirs::QumaDirs,
     svm: &parking_lot::RwLock<Option<crate::svm::SvmManager>>,
     apply_archive: impl FnOnce() -> anyhow::Result<()>,
@@ -2126,6 +2239,9 @@ pub async fn remove_mod(
         }
     }
 
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let dirs = Arc::clone(&state.dirs);
     let db = state.db.clone();
     let config = state.config_cloned();
@@ -2133,10 +2249,12 @@ pub async fn remove_mod(
     let state_guard = state.clone();
     tracing::info!(mod_db_id, mod_name = %installed.name, "removing mod");
     web::block(move || {
+        prepared.validate(&dirs).map_err(WebError::from)?;
         let _overlay_guard = state_guard.svm.write();
         require_unmounted_overlay(&state_guard)?;
         let db = db.lock();
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, mod_db_id).map_err(WebError::from)
+        crate::ops::remove_mod_by_id(&prepared, &db, &dirs, &config, mod_db_id)
+            .map_err(WebError::from)
     })
     .await
     .map_err(WebError::from)??;
@@ -2176,6 +2294,9 @@ pub async fn toggle_disable(
     .map_err(WebError::from)?
     .ok_or(WebError::NotFound)?;
 
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let dirs = Arc::clone(&state.dirs);
     let db = state.db.clone();
     let config = state.config_cloned();
@@ -2184,13 +2305,14 @@ pub async fn toggle_disable(
     let state_guard = state.clone();
 
     web::block(move || {
+        prepared.validate(&dirs).map_err(WebError::from)?;
         let _overlay_guard = state_guard.svm.write();
         require_unmounted_overlay(&state_guard)?;
         let db = db.lock();
         if was_disabled {
-            crate::ops::enable_mod(&db, &dirs, &config, mod_db_id)
+            crate::ops::enable_mod(&prepared, &db, &dirs, &config, mod_db_id)
         } else {
-            crate::ops::disable_mod(&db, &dirs, &config, mod_db_id)
+            crate::ops::disable_mod(&prepared, &db, &dirs, &config, mod_db_id)
         }
         .map_err(WebError::from)
     })
@@ -2773,6 +2895,47 @@ pub struct InstallAddonForm {
     csrf_token: String,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn apply_immediate_addon_archive(
+    prepared: crate::server_transition::PreparedPublication,
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: Arc<crate::dirs::QumaDirs>,
+    config: crate::config::Config,
+    archive: tempfile::TempDir,
+    parent_mod_id: i64,
+    addon_forge_id: i64,
+    addon: crate::forge::models::ForgeAddon,
+    version: crate::forge::models::ForgeAddonVersion,
+) -> anyhow::Result<i64> {
+    tokio::task::spawn_blocking(move || {
+        // The worker, not its cancellable async waiter, owns the archive and publication leases.
+        let _archive_owner = archive;
+        let archive_path = _archive_owner.path().join("addon.zip");
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
+        let db = db.lock();
+        crate::ops::install_addon_from_archive(
+            &prepared,
+            &crate::ops::InstallAddonRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_addon_id: Some(addon_forge_id),
+                parent_mod_id,
+                version_id: Some(version.id),
+                name: &addon.name,
+                slug: addon.slug.as_deref(),
+                version: &version.version,
+                mod_version_constraint: version.mod_version_constraint.as_deref(),
+                archive_path: &archive_path,
+                source: crate::ops::ModSource::Forge,
+                source_url: None,
+            },
+        )
+    })
+    .await?
+}
+
 pub async fn install_addon(
     form: Form<InstallAddonForm>,
     state: Data<AppState>,
@@ -2909,6 +3072,9 @@ pub async fn install_addon(
     }
 
     // Install immediately
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let task_id =
         match state
             .tasks
@@ -2934,7 +3100,6 @@ pub async fn install_addon(
     let config = state.config_cloned();
     let version = version.clone();
     let addon_name = addon_info.name.clone();
-    let addon_slug = addon_info.slug.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
 
@@ -2952,24 +3117,18 @@ pub async fn install_addon(
 
             tasks.update_message(task_id, format!("Extracting {addon_name}…"));
 
-            let db_ref = &db.lock();
-            let req = crate::ops::InstallAddonRequest {
-                db: db_ref,
-                dirs: &dirs,
-                config: &config,
-                forge_addon_id: Some(addon_forge_id),
-                parent_mod_id: parent_mod_db_id,
-                version_id: Some(version.id),
-                name: &addon_name,
-                slug: addon_slug.as_deref(),
-                version: &version.version,
-                mod_version_constraint: version.mod_version_constraint.as_deref(),
-                archive_path: &archive_path,
-                source: crate::ops::ModSource::Forge,
-                source_url: None,
-            };
-
-            crate::ops::install_addon_from_archive(&req)?;
+            apply_immediate_addon_archive(
+                prepared,
+                db,
+                dirs,
+                config,
+                tmp_dir,
+                parent_mod_db_id,
+                addon_forge_id,
+                addon_info,
+                version,
+            )
+            .await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -3268,12 +3427,17 @@ pub async fn remove_addon(
         }
     }
 
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
 
     let result = web::block(move || {
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
         let db = db2.lock();
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon_db_id)
+        crate::ops::remove_addon_by_id(&prepared, &db, &dirs, &config, addon_db_id)
     })
     .await
     .map_err(WebError::from)?;
@@ -3337,21 +3501,28 @@ pub async fn toggle_addon_disable(
 
     let parent_mod_id = addon.parent_mod_id;
     let is_disabled = addon.disabled;
+    let prepared = prepare_runtime_update(&state)
+        .await
+        .map_err(WebError::from)?;
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let db2 = state.db.clone();
 
     let result = if is_disabled {
         web::block(move || {
+            prepared.validate(&dirs)?;
+            let _svm = prepared.svm().map(|svm| svm.write());
             let db = db2.lock();
-            crate::ops::enable_addon(&db, &dirs, &config, addon_db_id)
+            crate::ops::enable_addon(&prepared, &db, &dirs, &config, addon_db_id)
         })
         .await
         .map_err(WebError::from)?
     } else {
         web::block(move || {
+            prepared.validate(&dirs)?;
+            let _svm = prepared.svm().map(|svm| svm.write());
             let db = db2.lock();
-            crate::ops::disable_addon(&db, &dirs, &config, addon_db_id)
+            crate::ops::disable_addon(&prepared, &db, &dirs, &config, addon_db_id)
         })
         .await
         .map_err(WebError::from)?

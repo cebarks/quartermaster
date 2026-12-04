@@ -46,9 +46,16 @@ pub async fn run(
         return Ok(());
     }
 
+    let prepared = super::common::prepare_publication(ctx).await?;
     match backup.backup_type.as_str() {
         "mod" => {
-            crate::backup::restore_mod_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id)?;
+            crate::backup::restore_mod_backup(
+                &prepared,
+                &ctx.db,
+                &ctx.dirs,
+                &ctx.config,
+                backup.id,
+            )?;
             println!(
                 "Restored {} to v{}",
                 backup.mod_name.as_deref().unwrap_or("mod"),
@@ -56,7 +63,13 @@ pub async fn run(
             );
         }
         "full" => {
-            crate::backup::restore_full_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id)?;
+            crate::backup::restore_full_backup(
+                &prepared,
+                &ctx.db,
+                &ctx.dirs,
+                &ctx.config,
+                backup.id,
+            )?;
             println!("Full backup restored. Restart the web server to reload config.");
         }
         other => anyhow::bail!("unknown backup type: {other}"),

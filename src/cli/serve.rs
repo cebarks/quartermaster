@@ -42,7 +42,13 @@ async fn prepare_server_for_startup(
         };
         // Recheck/repair under retained ownership, including work that arrived
         // between the initial no-work probe and auto-start acquisition.
-        crate::web::repair_mod_files_under_transition(db.clone(), dirs, prepared.clone()).await?;
+        crate::web::repair_mod_files_under_transition(
+            db.clone(),
+            dirs,
+            prepared.clone(),
+            Some(mgr),
+        )
+        .await?;
         crate::server_transition::start_prepared(prepared, dirs, mgr, container).await
     }
     .await;
@@ -59,13 +65,35 @@ async fn prepare_server_for_startup(
 mod startup_tests {
     use super::*;
     use wiremock::{
-        matchers::{method, path_regex},
+        matchers::{method, path_regex, query_param},
         Mock, MockServer, ResponseTemplate,
     };
 
     #[tokio::test]
     async fn startup_recovers_before_auto_start() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^(?:/v[0-9]+\.[0-9]+)?/containers/json$"))
+            .and(query_param("all", "true"))
+            .and(query_param(
+                "filters",
+                r#"{"label":["quma.managed-by=quartermaster-clients"]}"#,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(
+                    r"^(?:/v[0-9]+\.[0-9]+)?/containers/fika-headless-{index}/json$"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_json(serde_json::json!({"message":"headless client absent"})),
+                )
+                .mount(&server)
+                .await;
+        }
         let root = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_legacy(root.path().into());
         let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
@@ -98,9 +126,24 @@ mod startup_tests {
             ..Config::default()
         };
         let mgr = crate::container::tests::manager(&server.uri());
-        prepare_server_for_startup(db.clone(), &dirs, &config, Some(&mgr))
-            .await
-            .unwrap();
+        let result = prepare_server_for_startup(db.clone(), &dirs, &config, Some(&mgr)).await;
+        if let Err(error) = result {
+            let requests = server.received_requests().await.map(|requests| {
+                requests
+                    .into_iter()
+                    .map(|request| {
+                        (
+                            request.method.to_string(),
+                            request.url.path().to_owned(),
+                            request.url.query().map(str::to_owned),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            panic!(
+                "startup recovery failed: {error:#}; received requests (method, path, query): {requests:?}"
+            );
+        }
         assert!(db.lock().list_pending_updates().unwrap().is_empty());
     }
 

@@ -217,6 +217,18 @@ pub async fn apply_queue(
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
+    let db = state.db.clone();
+    let ops = web::block(move || db.lock().list_pending_ops())
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
+    if ops.is_empty() {
+        set_flash(&session, "No pending operations", FlashType::Success);
+        return Ok(HttpResponse::SeeOther()
+            .insert_header(("Location", "/quma/mods#queue"))
+            .finish());
+    }
+
     let config = state.config_cloned();
     let server_running = crate::server_detect::is_server_running(
         &config,
@@ -236,15 +248,6 @@ pub async fn apply_queue(
             .insert_header(("Location", "/quma/mods#queue"))
             .finish());
     }
-
-    let db = state.db.clone();
-    let ops = web::block(move || {
-        let db = db.lock();
-        db.list_pending_ops()
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
 
     let task_id = match state.tasks.start_if_no_active(
         "Applying queue",
@@ -301,6 +304,11 @@ pub(super) async fn drain_under_transition(
     state: &AppState,
     guard: Arc<crate::server_transition::TransitionGuard>,
 ) -> anyhow::Result<usize> {
+    let db = state.db.clone();
+    let ops = web::block(move || db.lock().list_pending_ops()).await??;
+    if ops.is_empty() {
+        return Ok(0);
+    }
     let prepared = crate::server_transition::prepare_update(
         guard,
         &state.config_cloned(),
@@ -309,8 +317,12 @@ pub(super) async fn drain_under_transition(
         Some(state.svm.clone()),
     )
     .await?;
-    let db = state.db.clone();
-    let ops = web::block(move || db.lock().list_pending_ops()).await??;
+    let prepared = crate::server_transition::prepare_publication(
+        prepared,
+        &state.dirs,
+        state.container_mgr.as_deref(),
+    )
+    .await?;
     let state_clone = state;
     let mut failures: Vec<String> = Vec::new();
     let total = ops.len();
@@ -418,7 +430,7 @@ pub(super) async fn drain_under_transition(
 }
 
 pub(super) async fn apply_install(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -463,20 +475,23 @@ pub(super) async fn apply_install(
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
         let db = db.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id,
-            version_id,
-            name: &mod_name,
-            slug: None,
-            version: &version_str,
-            archive_path: &archive_owned,
-            source,
-            source_url: source_url.as_deref(),
-            guid: None,
-        })
+        crate::ops::install_mod_from_archive(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id,
+                version_id,
+                name: &mod_name,
+                slug: None,
+                version: &version_str,
+                archive_path: &archive_owned,
+                source,
+                source_url: source_url.as_deref(),
+                guid: None,
+            },
+        )
     })
     .await??;
 
@@ -514,7 +529,7 @@ pub(super) async fn apply_install(
 }
 
 pub(super) async fn apply_update(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -572,7 +587,7 @@ pub(super) async fn apply_update(
 }
 
 pub(super) async fn apply_remove(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -598,10 +613,10 @@ pub(super) async fn apply_remove(
         // Collect and remove reverse dependencies (same as CLI drain_all)
         let reverse_deps = crate::ops::collect_all_reverse_deps(&db, installed.id)?;
         for dep in reverse_deps.iter().rev() {
-            crate::ops::remove_mod_by_id(&db, &dirs, &config, dep.id)?;
+            crate::ops::remove_mod_by_id(&prepared, &db, &dirs, &config, dep.id)?;
         }
 
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, installed.id)
+        crate::ops::remove_mod_by_id(&prepared, &db, &dirs, &config, installed.id)
     })
     .await??;
 
@@ -612,7 +627,7 @@ pub(super) async fn apply_remove(
 // ── Addon Queue Operations ───────────────────────────────────────────
 
 async fn apply_addon_install(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -696,7 +711,7 @@ async fn apply_addon_install(
             source: crate::ops::ModSource::Forge,
             source_url: None,
         };
-        crate::ops::install_addon_from_archive(&req)?;
+        crate::ops::install_addon_from_archive(&prepared, &req)?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;
@@ -705,7 +720,7 @@ async fn apply_addon_install(
 }
 
 async fn apply_addon_update(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -772,7 +787,7 @@ async fn apply_addon_update(
 }
 
 async fn apply_addon_remove(
-    prepared: crate::server_transition::PreparedUpdate,
+    prepared: crate::server_transition::PreparedPublication,
     op: &PendingOperation,
     state: &AppState,
 ) -> anyhow::Result<()> {
@@ -791,7 +806,7 @@ async fn apply_addon_remove(
         let addon = db
             .get_addon_by_forge_id(forge_addon_id)?
             .ok_or_else(|| anyhow::anyhow!("addon not found for forge_id {forge_addon_id}"))?;
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon.id)
+        crate::ops::remove_addon_by_id(&prepared, &db, &dirs, &config, addon.id)
     })
     .await??;
 

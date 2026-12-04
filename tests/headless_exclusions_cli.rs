@@ -1,6 +1,6 @@
 //! Real CLI + fake inspect-only Docker endpoint + real filesystem/FUSE engine.
 #![allow(clippy::unwrap_used)]
-use spt_quartermaster::{db::Database, dirs::QumaDirs};
+use spt_quartermaster::{db::Database, dirs::QumaDirs, spt::mods::compute_hash_public};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -81,7 +81,18 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
-        self.join.take().unwrap().join().unwrap();
+        if let Some(join) = self.join.take() {
+            if join.join().is_err() {
+                if std::thread::panicking() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "inspect-only fixture server thread failed during cleanup"
+                    );
+                } else {
+                    panic!("inspect-only fixture server thread failed");
+                }
+            }
+        }
     }
 }
 
@@ -106,7 +117,7 @@ fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     out
 }
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    _tmp: Option<tempfile::TempDir>,
     dirs: QumaDirs,
 }
 impl Fixture {
@@ -118,6 +129,7 @@ impl Fixture {
             dirs.headless_base.clone(),
             dirs.headless_upper(1),
             dirs.headless_work(1),
+            dirs.headless_runtime(1),
             dirs.mod_overlay(),
         ] {
             std::fs::create_dir_all(p).unwrap();
@@ -156,10 +168,13 @@ impl Fixture {
             b"intentionally invalid TOML; command must not read config",
         )
         .unwrap();
-        Self { _tmp: tmp, dirs }
+        Self {
+            _tmp: Some(tmp),
+            dirs,
+        }
     }
     fn inspect(&self) -> serde_json::Value {
-        serde_json::json!({"Id":"original-id","Name":"/fika-headless-1","Config":{"Labels":{"managed-by":"quma","quma.managed-by":"quartermaster-clients","quma.client.index":"1"},"Env":["PROFILE_ID=must-not-print"]},"State":{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"Pid":0},"HostConfig":{"Binds":[format!("{}:/opt/tarkov:lowerdir={},upperdir={},workdir={},private,userxattr",self.dirs.root.join("storage/overlay-containers/original-id/userdata/overlay/123/merge").display(),self.dirs.headless_base.display(),self.dirs.headless_upper(1).display(),self.dirs.headless_work(1).display())]}})
+        serde_json::json!({"Id":"original-id","Name":"/fika-headless-1","Config":{"Labels":{"managed-by":"quma","quma.managed-by":"quartermaster-clients","quma.client.index":"1"},"Env":["PROFILE_ID=must-not-print"]},"State":{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"Pid":0},"HostConfig":{"Binds":[format!("{}:/opt/tarkov:Z",self.dirs.headless_runtime(1).display())]}})
     }
     fn run(&self, server: &Server, check: bool) -> std::process::Output {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quma"));
@@ -180,6 +195,27 @@ impl Fixture {
             .unwrap()
     }
 }
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Err(error) = self.dirs.headless_overlay_mount(1).unmount() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fixture canonical view unmount failed: {error}"
+            );
+            if let Some(tmp) = self._tmp.take() {
+                let path = tmp.keep();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "retained fixture scratch at {}",
+                    path.display()
+                );
+            }
+            if !std::thread::panicking() {
+                panic!("fixture canonical view cleanup failed");
+            }
+        }
+    }
+}
 
 #[test]
 fn offline_cli_check_is_read_only_and_bypasses_fika_and_tokens() {
@@ -195,6 +231,7 @@ fn offline_cli_check_is_read_only_and_bypasses_fika_and_tokens() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["check_only"], true);
     assert_eq!(report["changed"], 1);
+    assert!(!f.dirs.headless_overlay_mount(1).is_mounted().unwrap());
     assert_eq!(before, snapshot(&f.dirs.root));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("must-not-print"));
     assert_eq!(server.calls.lock().unwrap().len(), 2);
@@ -230,11 +267,23 @@ fn offline_cli_applies_real_upper_exclusion_without_any_control_calls() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["check_only"], false);
     assert_eq!(report["changed"], 1);
-    assert!(!f
+    assert!(f.dirs.headless_overlay_mount(1).is_mounted().unwrap());
+    assert_eq!(
+        std::fs::symlink_metadata(
+            f.dirs
+                .headless_runtime(1)
+                .join("BepInEx/plugins/Excluded.dll")
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let quarantine = f
         .dirs
-        .headless_upper(1)
-        .join("BepInEx/plugins/Excluded.dll")
-        .exists());
+        .root
+        .join("headless-policy/client-1/quarantine/BepInEx/plugins/Excluded.dll")
+        .join(compute_hash_public(b"published"));
+    assert_eq!(std::fs::read(quarantine).unwrap(), b"published");
     assert_eq!(
         std::fs::read(f.dirs.mod_overlay().join("BepInEx/plugins/Excluded.dll")).unwrap(),
         b"published"
@@ -245,7 +294,19 @@ fn offline_cli_applies_real_upper_exclusion_without_any_control_calls() {
         .root
         .join("headless-policy/client-1/journal.json")
         .is_file());
-    assert_eq!(server.calls.lock().unwrap().len(), 2);
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| {
+        let mut parts = call.split_whitespace();
+        parts.next() == Some("GET")
+            && parts.next().is_some_and(|target| {
+                target
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .ends_with("/containers/fika-headless-1/json")
+            })
+    }));
 }
 
 #[test]
@@ -299,4 +360,37 @@ fn offline_cli_rejects_zero_and_exposes_help() {
         .unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("--check"));
+}
+
+#[test]
+fn offline_cli_old_topology_without_mergepoint_requires_stopped_recreation() {
+    let f = Fixture::new();
+    std::fs::remove_dir(f.dirs.headless_runtime(1)).unwrap();
+    let mut legacy = f.inspect();
+    legacy["HostConfig"]["Binds"][0] = format!(
+        "{}:/opt/tarkov:lowerdir={},upperdir={},workdir={},private,userxattr",
+        f.dirs
+            .root
+            .join("storage/overlay-containers/original-id/userdata/overlay/123/merge")
+            .display(),
+        f.dirs.headless_base.display(),
+        f.dirs.headless_upper(1).display(),
+        f.dirs.headless_work(1).display(),
+    )
+    .into();
+    let server = Server::new(200, legacy);
+    let before = snapshot(&f.dirs.root);
+    let output = f.run(&server, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(before, snapshot(&f.dirs.root));
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls.iter().all(|call| {
+        call.starts_with("GET ") && call.contains("/containers/fika-headless-1/json")
+    }));
+    assert!(
+        stderr.contains("old headless topology requires stopped recreation"),
+        "{stderr}"
+    );
 }
