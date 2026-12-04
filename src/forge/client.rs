@@ -277,10 +277,21 @@ impl ForgeClient {
             .client
             .get(&url)
             .query(&[("mods", mods_param.as_str()), ("spt_version", spt_version)]);
-        Ok(self
+        let data = self
             .fetch_and_parse::<DependencyData>(req, "get_dependencies")
-            .await?
-            .into_nodes())
+            .await?;
+        if let DependencyData::Groups(groups) = &data {
+            let requested: std::collections::BTreeSet<_> = mods
+                .iter()
+                .map(|(id, version)| format!("{id}:{version}"))
+                .collect();
+            if groups.len() != requested.len()
+                || !requested.iter().all(|key| groups.contains_key(key))
+            {
+                anyhow::bail!("incomplete or unexpected dependency response groups");
+            }
+        }
+        Ok(data.into_nodes())
     }
 
     /// Check for available updates for the given mods.
@@ -724,6 +735,21 @@ mod tests {
             .get_dependencies(&[("2357", "2.4.2")], "4.1.6")
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn dependencies_reject_missing_requested_group() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/mods/dependencies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{}})))
+            .mount(&server)
+            .await;
+        assert!(test_client(&server)
+            .await
+            .get_dependencies(&[("42", "1.0")], "4.1.6")
+            .await
+            .is_err());
     }
 
     #[tokio::test]

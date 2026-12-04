@@ -561,7 +561,7 @@ fn queued_context() -> (
     let dirs = QumaDirs::from_legacy(root.path().into());
     std::fs::create_dir_all(root.path().join("SPT")).unwrap();
     std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open(&dirs.db_path()).unwrap();
     let old = archive(b"old");
     let config = Config {
         server_port: Some(1),
@@ -584,6 +584,8 @@ fn queued_context() -> (
     .unwrap();
     let new = archive(b"new");
     db.insert_pending_op(&InsertPendingOp {
+        origin: "cli",
+        review_policy: spt_quartermaster::db::queue_review::ReviewPolicy::CliAutomatic,
         action: QueueAction::Update,
         forge_mod_id: Some(100),
         forge_version_id: Some(201),
@@ -619,7 +621,7 @@ async fn restart_drain_reuses_transition_without_deadlock() {
     let guard = TransitionGuard::try_acquire(&ctx.dirs).unwrap();
     let applied = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        apply::drain_all_under_transition(&ctx, guard.clone()),
+        apply::drain_automatic_under_transition(&ctx, guard.clone()),
     )
     .await
     .unwrap()
@@ -646,7 +648,7 @@ async fn restart_drain_reuses_transition_without_deadlock() {
 async fn runtime_update_missing_queue_archive_is_not_consumed() {
     let (_root, archive, ctx) = queued_context();
     std::fs::remove_file(archive.path()).unwrap();
-    let result = spt_quartermaster::cli::apply::drain_all(&ctx).await;
+    let result = spt_quartermaster::cli::apply::drain_automatic(&ctx).await;
     assert!(
         result.is_err(),
         "an invalid queued update must not report success"
@@ -662,7 +664,7 @@ async fn runtime_update_missing_queue_archive_is_not_consumed() {
 async fn runtime_update_failed_queue_preparation_retains_archive_and_metadata() {
     let (_root, archive, mut ctx) = queued_context();
     ctx.config.server_container = Some("unavailable".into());
-    assert!(spt_quartermaster::cli::apply::drain_all(&ctx)
+    assert!(spt_quartermaster::cli::apply::drain_automatic(&ctx)
         .await
         .is_err());
     assert!(archive.path().exists());

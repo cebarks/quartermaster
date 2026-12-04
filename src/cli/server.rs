@@ -283,6 +283,7 @@ mod tests {
         zip.write_all(b"queued bytes").unwrap();
         zip.finish().unwrap();
         let queued_bytes = std::fs::read(&archive).unwrap();
+        let db = crate::db::Database::open(&dirs.db_path()).unwrap();
         let ctx = CliContext {
             spt_info: crate::spt::detect::SptInfo {
                 root: dirs.spt_server.clone(),
@@ -295,17 +296,19 @@ mod tests {
                 auto_drain_on_lifecycle: true,
                 ..Default::default()
             },
-            db: crate::db::Database::open_in_memory().unwrap(),
+            db,
             forge: crate::forge::client::ForgeClient::new().unwrap(),
             container_mgr: Some(crate::container::tests::manager(&http.uri())),
         };
         ctx.db
             .insert_pending_op(&crate::db::users::InsertPendingOp {
+                origin: "cli",
+                review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 action: crate::db::users::QueueAction::Install,
                 forge_mod_id: Some(9001),
                 forge_version_id: Some(1),
                 mod_name: "Queued",
-                metadata: None,
+                metadata: Some(r#"{"version":"1"}"#),
                 queued_by: None,
                 item_type: "mod",
                 forge_addon_id: None,
@@ -329,7 +332,9 @@ mod tests {
             result.unwrap();
             assert!(created.load(Ordering::SeqCst));
             assert!(ctx.db.list_pending_ops().unwrap().is_empty());
-            assert!(!archive.exists());
+            // Reviewed execution consumes private snapshots, never unlinks a mutable
+            // producer pathname. The ownership-aware queue sweep handles originals.
+            assert_eq!(std::fs::read(&archive).unwrap(), queued_bytes);
             assert_eq!(
                 std::fs::read(
                     ctx.dirs
@@ -377,6 +382,6 @@ async fn drain_if_pending(ctx: &CliContext, guard: Arc<TransitionGuard>) -> Resu
         return Ok(());
     }
     println!("\nDraining {} pending operation(s)...", pending.len());
-    crate::cli::apply::drain_all_under_transition(ctx, guard).await?;
+    crate::cli::apply::drain_automatic_under_transition(ctx, guard).await?;
     Ok(())
 }

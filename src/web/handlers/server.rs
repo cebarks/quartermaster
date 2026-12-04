@@ -61,7 +61,8 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
     )
     .await?;
     if config.auto_drain_on_lifecycle && matches!(action, Action::Restart) {
-        if let Err(e) = super::queue::drain_under_transition(&state, guard.clone()).await {
+        if let Err(e) = super::queue::drain_automatic_under_transition(&state, guard.clone()).await
+        {
             if !e.is::<super::queue::QueueApplyFailures>() {
                 return Err(e);
             }

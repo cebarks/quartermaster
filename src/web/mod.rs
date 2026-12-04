@@ -949,7 +949,7 @@ pub fn configure_app(
 }
 
 fn startup_file_work_needed(db: &crate::db::Database) -> Result<bool> {
-    if !db.list_pending_updates()?.is_empty() {
+    if db.has_unresolved_queue_claims()? || !db.list_pending_updates()?.is_empty() {
         return Ok(true);
     }
     for m in db.list_mods()?.into_iter().filter(|m| m.disabled) {
@@ -1024,8 +1024,14 @@ pub(crate) async fn repair_mod_files_under_transition(
         let db = db.lock();
         crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
             .context("startup disabled-file migration failed")?;
-        crate::ops::recover_pending_updates(&prepared, &db, &dirs)
-            .context("startup pending-update recovery failed")?;
+        let report = crate::queue::execute::reconcile_prepared(&db, &dirs, &prepared)
+            .context("startup pending-update/queue recovery failed")?;
+        if !report.uncertain.is_empty() {
+            tracing::warn!(
+                count = report.uncertain.len(),
+                "queue claims remain uncertain; operator reconciliation required"
+            );
+        }
         // No staging sweep: transition ownership does not cover other downloads.
         Ok(())
     })
@@ -1034,6 +1040,18 @@ pub(crate) async fn repair_mod_files_under_transition(
 
 #[cfg(test)]
 mod startup_tests {
+    #[test]
+    fn startup_detects_unresolved_reviewed_claims() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO queue_attempts(scope,digest) VALUES ('protected','startup-fixture')",
+                [],
+            )
+            .unwrap();
+        db.conn().execute("INSERT INTO queue_claims(attempt_id,row_id,ordinal,subject_key,archive_path,frozen,required_rows,status) VALUES (1,1,0,'mod:forge:1','fixture','{}','[]','claimed')", []).unwrap();
+        assert!(super::startup_file_work_needed(&db).unwrap());
+    }
     // Removing transition exclusion would finalize recovery and erase evidence here.
     #[tokio::test]
     async fn blocked_recovery_preserves_marker_and_staging() {

@@ -89,11 +89,16 @@ fn validate_lock_metadata(meta: &std::fs::Metadata) -> Result<()> {
 pub struct PreparedUpdate {
     guard: Arc<TransitionGuard>,
     svm: Option<Svm>,
+    managed_stop: bool,
 }
 
 impl PreparedUpdate {
     pub fn validate(&self, dirs: &QumaDirs) -> Result<()> {
         self.guard.validate(dirs)
+    }
+
+    pub(crate) fn managed_stop_verified(&self) -> bool {
+        self.managed_stop
     }
 
     pub(crate) fn svm(&self) -> Option<&Svm> {
@@ -162,7 +167,11 @@ async fn prepare_stopped(
         bail!("server is running; stop it or queue the update before applying");
     }
     let dirs = dirs.clone();
-    let prepared = PreparedUpdate { guard, svm };
+    let prepared = PreparedUpdate {
+        guard,
+        svm,
+        managed_stop: managed,
+    };
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm.as_ref().map(|s| s.write());

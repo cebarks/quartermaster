@@ -148,6 +148,12 @@ pub enum Command {
         tree: Option<list::TreeMode>,
     },
 
+    /// Preview queued changes and interactively confirm one reviewed scope at a time
+    #[command(
+        long_about = "Preview protected and automatic queued changes separately. Applying requires an interactive terminal and an explicit affirmative for the displayed review digest. Noninteractive use is preview only. The managed server must already be stopped."
+    )]
+    Apply,
+
     /// Check all installed mods for updates
     Check,
 

@@ -143,6 +143,10 @@ async fn main() -> Result<()> {
             let ctx = init_context(&cli, &reload_handles)?;
             cli::list::run(*json, tree.as_ref().copied(), &ctx)
         }
+        Command::Apply => {
+            let ctx = init_context(&cli, &reload_handles)?;
+            cli::apply::run(&ctx).await
+        }
         Command::Check => {
             let ctx = init_context(&cli, &reload_handles)?;
             let has_updates = cli::check::run(&ctx).await?;

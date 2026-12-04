@@ -1,105 +1,68 @@
 {% import "partials/icons.html" as icons %}
 
 <div hx-get="/quma/api/queue/content" hx-trigger="sse:modsChanged" hx-swap="innerHTML" hx-target="#mods-tab-content">
-<div class="flex-between">
-    <h2>Pending Operations</h2>
-    {% if user.can("queue.manage") && !ops.is_empty() %}
-    <form method="post" action="/quma/queue/apply"
-          onsubmit="return confirm('Apply all pending operations?')">
+<h2>Pending Operations</h2>
+<p class="text-muted">Confirm one exact scope at a time. The managed server must already be stopped. Automatic work remains eligible for lifecycle drain.</p>
+{% if let Some(reason) = &disabled_reason %}<p class="text-muted">Reviewed Apply is unavailable: {{ reason }}</p>{% endif %}
+{% if !outcomes.is_empty() %}
+<details open><summary>Recent durable outcomes (latest 50 per journal)</summary><ul>
+{% for outcome in &outcomes %}<li>{{ outcome.scope }} #{{ outcome.row_id }} {{ outcome.name }} — {{ outcome.status }}: {{ outcome.reason }}</li>{% endfor %}
+</ul></details>
+{% endif %}
+{% for batch in &batches %}
+<section class="card" data-review-scope="{{ batch.scope.as_str() }}" data-review-digest="{{ batch.digest }}">
+    <h3>{{ batch.scope.title() }}</h3>
+    <p class="text-sm text-muted">Review identity: <code>{{ batch.digest }}</code></p>
+    <form method="post" action="/quma/queue/apply" onsubmit="return confirm('Apply only this reviewed scope? Blocked entries remain queued.')">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-success">{% call icons::play() %}{% endcall %} Apply All</button>
+        <input type="hidden" name="scope" value="{{ batch.scope.as_str() }}">
+        <input type="hidden" name="digest" value="{{ batch.digest }}">
+        {% if disabled_reason.is_none() && batch.has_executable_items() %}
+        <button type="submit" class="btn btn-success">Confirm {{ batch.scope.title() }}</button>
+        {% else %}<button type="submit" class="btn btn-success" disabled>Apply unavailable — no eligible work or managed stop not verified</button>{% endif %}
     </form>
-    {% endif %}
-</div>
-
-{% if ops.is_empty() %}
-<div class="card">
-    <div class="empty-state">
-        {% call icons::check() %}{% endcall %}
-        <p>All clear — no pending operations.</p>
-    </div>
-</div>
-{% else %}
-<div class="card">
+    {% if batch.items.is_empty() %}
+    <p>No pending operations in this scope.</p>
+    {% else %}
     <table>
-        <thead>
-            <tr>
-                <th>Action</th>
-                <th>Item</th>
-                <th>Queued</th>
-                <th>By</th>
-                {% if user.can("queue.manage") %}<th>Actions</th>{% endif %}
-            </tr>
-        </thead>
+        <thead><tr><th>Action / Item</th><th>Source / Origin</th><th>From → To</th><th>Eligibility</th>{% if user.can("queue.manage") %}<th>Actions</th>{% endif %}</tr></thead>
         <tbody>
-            {% for op in &ops %}
-            <tr>
-                <td>
-                    {% if op.action.as_str() == "install" %}<span class="badge badge-success">install</span>
-                    {% else if op.action.as_str() == "update" %}<span class="badge badge-warning">update</span>
-                    {% else if op.action.as_str() == "remove" %}<span class="badge badge-danger">remove</span>
-                    {% else %}<span class="badge badge-muted">{{ op.action }}</span>
-                    {% endif %}
-                </td>
-                <td>
-                    {{ op.mod_name }}
-                    {% if op.item_type == "addon" %}
-                    <span class="badge badge-info" style="margin-left: 0.5rem;">addon</span>
-                    {% endif %}
-                    {% if let Some(m) = &op.metadata %}
-                    {% if m.contains("queued_for") %}
-                    <span class="text-sm text-muted" style="margin-left: 0.5rem;">(dependency)</span>
-                    {% endif %}
-                    {% endif %}
-                    {% if op.action.as_str() != "remove" %}
-                    {% if let Some(mod_id) = op.forge_mod_id %}
-                    {% if let Some(ver_id) = op.forge_version_id %}
-                    <details style="margin-top: 0.25rem;"
-                            hx-get="/quma/api/mods/dep-tree?mod={{ mod_id }}&ver_id={{ ver_id }}"
-                            hx-trigger="toggle once"
-                            hx-target="find .dep-tree-content"
-                            hx-swap="innerHTML">
-                        <summary class="text-sm text-muted" style="cursor: pointer;">Dependencies</summary>
-                        <div class="dep-tree-content text-sm" style="padding: 0.25rem 0;">
-                            <span class="text-muted">Loading…</span>
-                        </div>
-                    </details>
-                    {% endif %}
-                    {% endif %}
-                    {% endif %}
-                </td>
-                <td class="text-muted text-sm">{{ op.queued_at }}</td>
-                <td class="text-muted text-sm">
-                    {% if let Some(by) = op.queued_by.as_deref() %}
-                    <a href="/quma/profiles/{{ by }}">{{ by }}</a>
-                    {% else %}
-                    -
-                    {% endif %}
-                </td>
-                {% if user.can("queue.manage") %}
-                <td>
-                    <form method="post" action="/quma/queue/{{ op.id }}/cancel" style="display:inline"
-                          onsubmit="return confirm('Cancel this operation?')">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <button type="submit" class="btn btn-sm btn-outline">{% call icons::x() %}{% endcall %} Cancel</button>
-                    </form>
-                    {% if op.action.as_str() == "install" %}
-                    {% if let Some(m) = &op.metadata %}
-                    {% if m.contains("request_id") %}
-                    <form method="post" action="/quma/queue/{{ op.id }}/cancel-reject" style="display:inline;margin-left:0.25rem"
-                          onsubmit="return confirm('Cancel this operation and reject the request?')">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <button type="submit" class="btn btn-sm btn-danger">{% call icons::x() %}{% endcall %} Cancel & Reject</button>
-                    </form>
-                    {% endif %}
-                    {% endif %}
-                    {% endif %}
-                </td>
+        {% for item in &batch.items %}
+        <tr>
+            <td>{{ item.action }} {{ item.name }} <span class="badge badge-info">{{ item.item_type }}</span><br><code>{{ item.subject_key }}</code> (row {{ item.row_id }})</td>
+            <td>{{ item.source }}{% if let Some(url) = &item.source_url %}<br>{{ url }}{% endif %}<br>Origin: {{ item.origin }}<br>{{ item.policy.as_str() }}</td>
+            <td>{{ item.installed_version_label() }} → {{ item.target_version_label() }}{% if let Some(id) = item.target_version_id %}<br>Target version ID: {{ id }}{% endif %}</td>
+            <td>
+                {% if let Some(reason) = &item.blocked_reason %}<span class="badge badge-warning">Review blocked</span> {{ reason }}
+                {% else %}<span class="badge badge-success">Eligible for this review</span> (not claimed){% endif %}
+                {% if batch.scope.as_str() == "automatic" %}
+                <br>{% if item.automatic_selected %}Automatic policy: selected (execution checks still required){% else %}Automatic policy: deferred{% endif %}
                 {% endif %}
-            </tr>
-            {% endfor %}
+                {% if let Some(artifact) = &item.artifact %}<br><span class="text-sm">Artifact SHA256: <code>{{ artifact.sha256 }}</code></span>{% endif %}
+                {% if let Some(deps) = &item.prerequisites %}
+                <br>Declared prerequisites: {% if deps.is_empty() %}none{% endif %}
+                {% for dep in deps %}<span class="text-sm">mod {{ dep.forge_mod_id }} at version ID {{ dep.version_id }}; </span>{% endfor %}
+                {% else %}<br>Prerequisite set: unknown{% endif %}
+            </td>
+            {% if user.can("queue.manage") %}
+            <td>
+                <form method="post" action="/quma/queue/{{ item.row_id }}/cancel" style="display:inline" onsubmit="return confirm('Unstage this operation?')">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-sm btn-outline">{% call icons::x() %}{% endcall %} Unstage</button>
+                </form>
+                {% if item.action == "install" && item.metadata.contains("request_id") %}
+                <form method="post" action="/quma/queue/{{ item.row_id }}/cancel-reject" style="display:inline" onsubmit="return confirm('Cancel this operation and reject the request?')">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-sm btn-danger">Cancel &amp; Reject</button>
+                </form>
+                {% endif %}
+            </td>
+            {% endif %}
+        </tr>
+        {% endfor %}
         </tbody>
     </table>
-</div>
-{% endif %}
+    {% endif %}
+</section>
+{% endfor %}
 </div>

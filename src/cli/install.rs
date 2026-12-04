@@ -86,14 +86,17 @@ pub async fn run(
         }
         let mut staged: Vec<StagedCliOp> = Vec::new();
         let mut downloaded: Vec<std::path::PathBuf> = Vec::new();
+        let mut reused = Vec::new();
 
         let stage_result: anyhow::Result<()> = async {
             // Download deps first
             for dep in &to_install {
-                if ctx
-                    .db
-                    .has_pending_op(dep.mod_id, crate::db::users::QueueAction::Install)?
-                {
+                if ctx.db.pending_for_policy(
+                    &format!("mod:forge:{}", dep.mod_id),
+                    crate::db::users::QueueAction::Install,
+                    crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                )? {
+                    reused.push((dep.mod_id, dep.version_id));
                     continue;
                 }
                 let dep_versions = ctx.forge.get_versions(dep.mod_id, None).await?;
@@ -110,7 +113,9 @@ pub async fn run(
                 let dep_mod = ctx.forge.get_mod(dep.mod_id, false).await?;
                 let dep_slug = dep_mod.slug.as_deref().unwrap_or(&dep.name);
                 let ext = crate::queue::archive_extension(dep_url);
-                let dest = queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}"));
+                let dest = crate::queue::reserve_queue_archive(
+                    &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
+                )?;
                 println!("  Downloading dependency: {} v{}", dep.name, dep.version);
                 ctx.forge.download_file(dep_url, &dest).await?;
                 downloaded.push(dest.clone());
@@ -137,7 +142,9 @@ pub async fn run(
             let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
             let slug = forge_mod.slug.as_deref().unwrap_or("mod");
             let ext = crate::queue::archive_extension(download_url);
-            let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+            let dest = crate::queue::reserve_queue_archive(
+                &queue_dir.join(format!("{timestamp}-{slug}.{ext}")),
+            )?;
             println!(
                 "  Downloading {} v{}...",
                 forge_mod.name, selected_version.version
@@ -168,24 +175,46 @@ pub async fn run(
 
         // All downloads succeeded — batch-insert in a single transaction
         let dep_count = staged.len().saturating_sub(1);
-        let tx = ctx.db.conn().unchecked_transaction()?;
-        for op in &staged {
-            ctx.db
-                .insert_pending_op(&crate::db::users::InsertPendingOp {
-                    action: crate::db::users::QueueAction::Install,
-                    forge_mod_id: op.forge_mod_id,
-                    forge_version_id: op.forge_version_id,
-                    mod_name: &op.mod_name,
-                    metadata: Some(&op.metadata),
-                    queued_by: None,
-                    item_type: "mod",
-                    forge_addon_id: None,
-                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                    source: "forge",
-                    source_url: Some(&op.source_url),
-                })?;
+        let admitted: anyhow::Result<()> = (|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                ctx.db.conn(),
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            for op in &staged {
+                ctx.db
+                    .insert_pending_op(&crate::db::users::InsertPendingOp {
+                        origin: "cli",
+                        review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                        action: crate::db::users::QueueAction::Install,
+                        forge_mod_id: op.forge_mod_id,
+                        forge_version_id: op.forge_version_id,
+                        mod_name: &op.mod_name,
+                        metadata: Some(&op.metadata),
+                        queued_by: None,
+                        item_type: "mod",
+                        forge_addon_id: None,
+                        archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
+                        source: "forge",
+                        source_url: Some(&op.source_url),
+                    })?;
+            }
+            for (dep, version) in reused {
+                ctx.db.link_pending_dependency(
+                    dep,
+                    version,
+                    forge_mod.id,
+                    crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = admitted {
+            for path in &downloaded {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
         }
-        tx.commit()?;
 
         if dep_count > 0 {
             println!(
@@ -278,7 +307,9 @@ async fn run_addon_install(
         let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
         let slug = forge_addon.slug.as_deref().unwrap_or("addon");
         let ext = crate::queue::archive_extension(download_url);
-        let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+        let dest = crate::queue::reserve_queue_archive(
+            &queue_dir.join(format!("{timestamp}-{slug}.{ext}")),
+        )?;
         println!(
             "  Downloading {} v{}...",
             forge_addon.name, selected_version.version
@@ -294,6 +325,8 @@ async fn run_addon_install(
 
         ctx.db
             .insert_pending_op(&crate::db::users::InsertPendingOp {
+                origin: "cli",
+                review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 action: crate::db::users::QueueAction::Install,
                 forge_mod_id: None,
                 forge_version_id: Some(selected_version.id),
@@ -1112,13 +1145,17 @@ async fn queue_url_install(ctx: &CliContext, url: &str, mod_name: &str) -> Resul
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let filename = crate::ops::derive_name_from_url(url);
     let extension = if url.ends_with(".7z") { "7z" } else { "zip" };
-    let dest = queue_dir.join(format!("{timestamp}-{filename}.{extension}"));
+    let dest = crate::queue::reserve_queue_archive(
+        &queue_dir.join(format!("{timestamp}-{filename}.{extension}")),
+    )?;
 
     println!("Downloading archive for queue...");
     ctx.forge.download_file(url, &dest).await?;
 
     ctx.db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "cli",
+            review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
             action: crate::db::users::QueueAction::Install,
             forge_mod_id: None,
             forge_version_id: None,
@@ -1149,12 +1186,15 @@ async fn queue_file_install(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("mod.zip");
-    let dest = queue_dir.join(format!("{timestamp}-{filename}"));
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{filename}")))?;
 
     std::fs::copy(archive_path, &dest).context("failed to copy archive to queue dir")?;
 
     ctx.db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "cli",
+            review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
             action: crate::db::users::QueueAction::Install,
             forge_mod_id: None,
             forge_version_id: None,

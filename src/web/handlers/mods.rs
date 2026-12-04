@@ -370,7 +370,11 @@ async fn try_queue_mod_op(
     // Check if already queued
     {
         let db = state.db.lock();
-        if db.has_pending_op(forge_mod_id, action)? {
+        if db.pending_for_policy(
+            &format!("mod:forge:{forge_mod_id}"),
+            action,
+            crate::db::queue_review::ReviewPolicy::ReviewRequired,
+        )? {
             let action_str = match action {
                 QueueAction::Install => "install",
                 QueueAction::Update => "update",
@@ -397,6 +401,8 @@ async fn try_queue_mod_op(
             match web::block(move || {
                 let db = db.lock();
                 db.insert_pending_op(&crate::db::users::InsertPendingOp {
+                    origin: "web",
+                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
                     action: QueueAction::Remove,
                     forge_mod_id: Some(forge_mod_id),
                     forge_version_id: None,
@@ -513,7 +519,11 @@ async fn try_queue_addon_op(
     // Check if already queued
     {
         let db = state.db.lock();
-        if db.has_pending_addon_op(forge_addon_id, action)? {
+        if db.pending_for_policy(
+            &format!("addon:forge:{forge_addon_id}"),
+            action,
+            crate::db::queue_review::ReviewPolicy::ReviewRequired,
+        )? {
             let action_str = match action {
                 QueueAction::Install => "install",
                 QueueAction::Update => "update",
@@ -541,6 +551,8 @@ async fn try_queue_addon_op(
             match web::block(move || {
                 let db = db.lock();
                 db.insert_pending_op(&crate::db::users::InsertPendingOp {
+                    origin: "web",
+                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
                     action: QueueAction::Remove,
                     forge_mod_id: None,
                     forge_version_id: None,
@@ -1263,7 +1275,11 @@ async fn install_mod_from_url(
         let url_check = url.to_string();
         let already_queued = web::block(move || {
             let db = db_check.lock();
-            db.has_pending_url_op(&url_check, crate::db::users::QueueAction::Install)
+            db.pending_for_policy(
+                &format!("mod:url:{url_check}"),
+                crate::db::users::QueueAction::Install,
+                crate::db::queue_review::ReviewPolicy::ReviewRequired,
+            )
         })
         .await
         .map_err(WebError::from)?
@@ -1285,7 +1301,10 @@ async fn install_mod_from_url(
 
         let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
         let extension = if url.ends_with(".7z") { "7z" } else { "zip" };
-        let dest = queue_dir.join(format!("{timestamp}-{mod_name}.{extension}"));
+        let dest = crate::queue::reserve_queue_archive(
+            &queue_dir.join(format!("{timestamp}-{mod_name}.{extension}")),
+        )
+        .map_err(WebError::from)?;
 
         // Download eagerly
         if let Err(e) = state.forge.download_file(url, &dest).await {
@@ -1306,6 +1325,8 @@ async fn install_mod_from_url(
         match web::block(move || {
             let db = db.lock();
             db.insert_pending_op(&crate::db::users::InsertPendingOp {
+                origin: "web",
+                review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
                 action: crate::db::users::QueueAction::Install,
                 forge_mod_id: None,
                 forge_version_id: None,

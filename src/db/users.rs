@@ -114,6 +114,11 @@ pub struct PendingOperation {
     pub archive_path: Option<String>,
     pub source: String,
     pub source_url: Option<String>,
+    pub origin: String,
+    pub review_policy: super::queue_review::ReviewPolicy,
+    pub subject_key: String,
+    pub artifact_sha256: Option<String>,
+    pub artifact_size: Option<i64>,
 }
 
 /// Parameters for inserting a pending queue operation.
@@ -129,6 +134,8 @@ pub struct InsertPendingOp<'a> {
     pub archive_path: Option<&'a str>,
     pub source: &'a str, // "forge", "url", "file"
     pub source_url: Option<&'a str>,
+    pub origin: &'a str,
+    pub review_policy: super::queue_review::ReviewPolicy,
 }
 
 impl Database {
@@ -462,9 +469,14 @@ impl Database {
     // ── Pending Operations CRUD ───────────────────────────────────────
 
     pub fn insert_pending_op(&self, op: &InsertPendingOp<'_>) -> rusqlite::Result<i64> {
+        // Missing/unprovable legacy inputs may still be queued for inspection and
+        // unstage, but cannot acquire a reviewable artifact identity.
+        let artifact = op
+            .archive_path
+            .and_then(|path| super::queue_review::capture_artifact(path).ok());
         match self.conn.execute(
-            "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id, mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id, mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, artifact_sha256, artifact_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 op.action.as_str(),
                 op.forge_mod_id,
@@ -477,6 +489,10 @@ impl Database {
                 op.archive_path,
                 op.source,
                 op.source_url,
+                op.origin,
+                op.review_policy.as_str(),
+                artifact.as_ref().map(|(sha, _)| sha),
+                artifact.as_ref().map(|(_, size)| size),
             ],
         ) {
             Ok(_) => Ok(self.conn.last_insert_rowid()),
@@ -492,6 +508,7 @@ impl Database {
         }
     }
 
+    #[allow(dead_code)] // Observational query, not authorization for producer reuse.
     pub fn has_pending_op(&self, forge_mod_id: i64, action: QueueAction) -> rusqlite::Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pending_operations WHERE forge_mod_id = ?1 AND action = ?2 AND item_type = 'mod'",
@@ -501,6 +518,7 @@ impl Database {
         Ok(count > 0)
     }
 
+    #[allow(dead_code)] // Observational query; writers use pending_for_policy.
     pub fn has_pending_addon_op(
         &self,
         forge_addon_id: i64,
@@ -514,6 +532,7 @@ impl Database {
         Ok(count > 0)
     }
 
+    #[allow(dead_code)] // Observational query; writers use pending_for_policy.
     pub fn has_pending_url_op(&self, url: &str, action: QueueAction) -> rusqlite::Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pending_operations WHERE source_url = ?1 AND action = ?2",
@@ -525,8 +544,8 @@ impl Database {
 
     pub fn list_pending_ops(&self) -> rusqlite::Result<Vec<PendingOperation>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, action, forge_mod_id, forge_version_id, mod_name, metadata, queued_at, queued_by, item_type, forge_addon_id, archive_path, source, source_url
-             FROM pending_operations ORDER BY queued_at",
+            "SELECT id, action, forge_mod_id, forge_version_id, mod_name, metadata, queued_at, queued_by, item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, subject_key, artifact_sha256, artifact_size
+             FROM pending_operations ORDER BY queued_at, id",
         )?;
         let rows = stmt.query_map([], row_to_pending_op)?;
         rows.collect()
@@ -546,7 +565,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT po.id, po.action, po.forge_mod_id, po.forge_version_id, po.mod_name,
                     po.metadata, po.queued_at, po.queued_by, po.item_type, po.forge_addon_id,
-                    po.archive_path, po.source, po.source_url
+                    po.archive_path, po.source, po.source_url, po.origin, po.review_policy, po.subject_key, po.artifact_sha256, po.artifact_size
              FROM pending_operations po, json_each(po.metadata, '$.queued_for') je
              WHERE je.value = ?1
              ORDER BY po.queued_at",
@@ -573,8 +592,8 @@ impl Database {
         self.conn
             .query_row(
                 "SELECT id, action, forge_mod_id, forge_version_id, mod_name, metadata, queued_at, queued_by,
-                        item_type, forge_addon_id, archive_path, source, source_url
-                 FROM pending_operations WHERE forge_mod_id = ?1 AND action = ?2",
+                        item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, subject_key, artifact_sha256, artifact_size
+                 FROM pending_operations WHERE item_type = 'mod' AND forge_mod_id = ?1 AND action = ?2",
                 params![forge_mod_id, action.as_str()],
                 row_to_pending_op,
             )
@@ -638,5 +657,10 @@ fn row_to_pending_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOperati
         archive_path: row.get(10)?,
         source: row.get(11)?,
         source_url: row.get(12)?,
+        origin: row.get(13)?,
+        review_policy: row.get(14)?,
+        subject_key: row.get(15)?,
+        artifact_sha256: row.get(16)?,
+        artifact_size: row.get(17)?,
     })
 }

@@ -672,6 +672,8 @@ fn pending_operations_crud() {
 
     let op_id = db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "legacy",
+            review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
             action: QueueAction::Install,
             forge_mod_id: Some(1001),
             forge_version_id: Some(2001),
@@ -688,6 +690,8 @@ fn pending_operations_crud() {
     assert!(op_id > 0);
 
     db.insert_pending_op(&crate::db::users::InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Update,
         forge_mod_id: Some(1002),
         forge_version_id: Some(2002),
@@ -722,6 +726,8 @@ fn pending_op_with_no_version() {
     let db = test_db();
     let op_id = db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "legacy",
+            review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
             action: crate::db::users::QueueAction::Remove,
             forge_mod_id: Some(1001),
             forge_version_id: None,
@@ -1390,6 +1396,8 @@ fn has_pending_op_check() {
 
     // Insert an Install op for forge_mod_id=42
     db.insert_pending_op(&crate::db::users::InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(42),
         forge_version_id: Some(100),
@@ -1717,6 +1725,8 @@ fn insert_pending_op_stores_all_fields() {
 
     let db = test_db();
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(42),
         forge_version_id: Some(100),
@@ -1750,6 +1760,8 @@ fn list_dep_ops_for_parent_filters_correctly() {
     let db = test_db();
     // Insert a dep op queued for parent forge_mod_id 42 (SAIN)
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(10),
         forge_version_id: Some(1),
@@ -1765,6 +1777,8 @@ fn list_dep_ops_for_parent_filters_correctly() {
     .unwrap();
     // Insert a non-dep op (no queued_for)
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(20),
         forge_version_id: Some(2),
@@ -1795,6 +1809,8 @@ fn cascade_cancel_removes_parent_from_queued_for() {
     let db = test_db();
     // Dep queued for two parents: 42 and 55
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(10),
         forge_version_id: Some(1),

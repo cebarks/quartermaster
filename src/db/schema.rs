@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/023_rebaseline_legacy_hashes.sql"),
     include_str!("../../migrations/024_convoy_publication.sql"),
     include_str!("../../migrations/025_xxh3_128_baselines.sql"),
+    include_str!("../../migrations/026_reviewed_queue.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
@@ -75,6 +76,83 @@ pub(crate) mod tests {
             tx.commit().unwrap();
         }
         Database { conn }
+    }
+
+    #[test]
+    fn reviewed_queue_migration_preserves_legacy_subjects_and_archives() {
+        let db = database_at_version(25);
+        let root = tempfile::tempdir().unwrap();
+        let fixtures = [
+            (Some(7), None, "mod", "forge", None),
+            (
+                None,
+                None,
+                "mod",
+                "url",
+                Some("https://example.invalid/a.zip"),
+            ),
+            (None, None, "mod", "file", None),
+            (None, None, "mod", "forge", None),
+            (None, None, "mod", "forge", None),
+            (None, Some(7), "addon", "forge", None),
+        ];
+        let mut ids = Vec::new();
+        for (i, (forge_id, addon_id, kind, source, url)) in fixtures.iter().enumerate() {
+            let archive = root.path().join(format!("{i}.zip"));
+            std::fs::write(&archive, format!("private archive {i}")).unwrap();
+            db.conn.execute(
+                "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id,
+                 mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url)
+                 VALUES ('install', ?1, 42, ?2, ?3, 'operator', ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![forge_id, format!("Legacy {i}"),
+                    r#"{"version":"1.2","queued_for":[7],"request_id":91}"#,
+                    kind, addon_id, archive.to_str().unwrap(), source, url],
+            ).unwrap();
+            ids.push(db.conn.last_insert_rowid());
+        }
+        run_migrations(&db.conn).unwrap();
+        let columns: Vec<String> = db
+            .conn
+            .prepare("PRAGMA table_info(pending_operations)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for required in ["review_policy", "origin", "subject_key"] {
+            assert!(
+                columns.iter().any(|column| column == required),
+                "migrated queue must persist {required}"
+            );
+        }
+        let mut subjects = std::collections::HashSet::new();
+        for (i, op) in db.list_pending_ops().unwrap().iter().enumerate() {
+            assert_eq!(op.id, ids[i]);
+            assert_eq!(
+                op.metadata.as_deref(),
+                Some(r#"{"version":"1.2","queued_for":[7],"request_id":91}"#)
+            );
+            assert_eq!(op.source, fixtures[i].3);
+            assert_eq!(op.source_url.as_deref(), fixtures[i].4);
+            assert_eq!(
+                std::fs::read(op.archive_path.as_ref().unwrap()).unwrap(),
+                format!("private archive {i}").as_bytes()
+            );
+            let (policy, origin, subject): (String, String, String) = db.conn.query_row(
+                "SELECT review_policy, origin, subject_key FROM pending_operations WHERE id = ?1",
+                [op.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(policy, "review_required");
+            assert_eq!(origin, "legacy");
+            assert!(
+                subjects.insert(subject),
+                "NULL Forge identities must not collapse legacy subjects"
+            );
+        }
+        assert_eq!(subjects.len(), fixtures.len());
+        assert!(db.conn.execute(
+            "INSERT INTO pending_operations (action, forge_mod_id, mod_name) VALUES ('install', 7, 'duplicate')", [],
+        ).is_err(), "migration 019 uniqueness must remain enforced");
     }
 
     #[test]

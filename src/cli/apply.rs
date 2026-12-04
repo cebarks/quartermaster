@@ -1,432 +1,189 @@
 use anyhow::Result;
 
 use super::common::CliContext;
+use crate::queue::review::{
+    apply_selection, review, ApplyContext, ApplyReport, ApplySelection, ReviewBatch, ReviewScope,
+};
+use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 
-/// Helper to extract a typed field from pending op metadata JSON.
-fn metadata_i64(metadata: Option<&str>, key: &str) -> Option<i64> {
-    metadata
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get(key)?.as_i64())
+fn print_review(batch: &ReviewBatch) {
+    println!(
+        "\n{} [{}] — {}",
+        batch.scope.title(),
+        batch.scope.as_str(),
+        batch.digest
+    );
+    if batch.scope == ReviewScope::Automatic {
+        println!("  Separate scope; remains eligible for automatic lifecycle drain.");
+    }
+    if batch.items.is_empty() {
+        println!("  No pending operations in this scope.");
+    }
+    for item in &batch.items {
+        println!(
+            "  #{} {} {}: {} -> {} ({}/{})",
+            item.row_id,
+            item.action,
+            item.name,
+            item.installed_version_label(),
+            item.target_version_label(),
+            item.source,
+            item.origin
+        );
+        if let Some(reason) = &item.blocked_reason {
+            println!("    blocked: {reason}");
+        } else {
+            println!("    will run if this scope is confirmed and managed stop is verified");
+        }
+        match &item.prerequisites {
+            Some(deps) => println!("    required changes / pinned prerequisites: {deps:?}"),
+            None => println!("    required changes: unknown"),
+        }
+    }
 }
 
-fn metadata_str(metadata: Option<&str>, key: &str) -> Option<String> {
-    metadata
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get(key)?.as_str().map(String::from))
+fn print_report(report: &ApplyReport) {
+    for (status, outcomes) in [
+        ("applied", &report.applied),
+        ("failed", &report.failed),
+        ("blocked", &report.blocked),
+        ("uncertain", &report.uncertain),
+    ] {
+        for outcome in outcomes {
+            println!(
+                "  #{row} {status}: {reason}",
+                row = outcome.row_id,
+                reason = outcome.reason
+            );
+        }
+    }
 }
 
-/// Apply all pending operations without prompting for confirmation.
-/// Returns the number of operations successfully applied.
-/// Used by `quma apply` (after confirmation) and auto-drain (server lifecycle).
-///
-/// All install/update ops are expected to have `archive_path` set (pre-staged by
-/// the queue/staging functions). No Forge API calls are made at apply time.
-pub async fn drain_all(ctx: &CliContext) -> Result<usize> {
-    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
-    drain_all_under_transition(ctx, guard).await
-}
-
-pub async fn drain_all_under_transition(
-    ctx: &CliContext,
-    guard: std::sync::Arc<crate::server_transition::TransitionGuard>,
-) -> Result<usize> {
-    let prepared = crate::server_transition::prepare_update(
-        guard,
-        &ctx.config,
-        &ctx.dirs,
-        ctx.container_mgr.as_ref(),
-        None,
-    )
-    .await?;
-    let pending = ctx.db.list_pending_ops()?;
-    let mut applied = 0;
-
-    for op in &pending {
-        println!("  Applying: {} {}...", op.action, op.mod_name);
-
-        if op.item_type == "addon" {
-            let forge_addon_id = op
-                .forge_addon_id
-                .expect("addon operation must have forge_addon_id");
-
-            match op.action {
-                crate::db::users::QueueAction::Install => {
-                    let version_id = match op.forge_version_id {
-                        Some(id) => id,
-                        None => {
-                            println!("    Skipped — no version ID for install operation");
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-
-                    let archive_path = match op.archive_path.as_deref() {
-                        Some(p) => p,
-                        None => {
-                            eprintln!(
-                                "    Error: queued addon install for {} has no archive_path",
-                                op.mod_name
-                            );
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-                    let archive = std::path::Path::new(archive_path);
-                    if !archive.exists() {
-                        eprintln!("    Error: queued archive not found at {archive_path}");
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-
-                    // Skip if already installed
-                    if ctx.db.get_addon_by_forge_id(forge_addon_id)?.is_some() {
-                        println!("    Skipped — already installed");
-                        ctx.db.delete_pending_op(op.id)?;
-                        applied += 1;
-                        continue;
-                    }
-
-                    // Extract parent mod ID and version from metadata
-                    let parent_forge_mod_id = match metadata_i64(
-                        op.metadata.as_deref(),
-                        "parent_forge_mod_id",
-                    ) {
-                        Some(id) => id,
-                        None => {
-                            eprintln!(
-                                "    Error: addon op missing parent_forge_mod_id in metadata"
-                            );
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-
-                    let parent = match ctx.db.get_mod_by_forge_id(parent_forge_mod_id)? {
-                        Some(p) => p,
-                        None => {
-                            eprintln!(
-                                "    Error: parent mod not installed (forge_id {})",
-                                parent_forge_mod_id
-                            );
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-
-                    let version_str =
-                        crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-                            .unwrap_or_else(|| "unknown".to_string());
-                    let mod_version_constraint =
-                        metadata_str(op.metadata.as_deref(), "mod_version_constraint");
-
-                    if let Err(e) =
-                        crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
-                            db: &ctx.db,
-                            dirs: &ctx.dirs,
-                            config: &ctx.config,
-                            forge_addon_id: Some(forge_addon_id),
-                            parent_mod_id: parent.id,
-                            version_id: Some(version_id),
-                            name: &op.mod_name,
-                            slug: None,
-                            version: &version_str,
-                            mod_version_constraint: mod_version_constraint.as_deref(),
-                            archive_path: archive,
-                            source: crate::ops::ModSource::Forge,
-                            source_url: None,
-                        })
-                    {
-                        let remaining = pending.len() - applied - 1;
-                        eprintln!("\n  Error: {e:#}");
-                        eprintln!(
-                            "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                        );
-                        return Err(e);
-                    }
-                }
-                crate::db::users::QueueAction::Update => {
-                    let version_id = match op.forge_version_id {
-                        Some(id) => id,
-                        None => {
-                            println!("    Skipped — no version ID for update operation");
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-
-                    let installed = match ctx.db.get_addon_by_forge_id(forge_addon_id)? {
-                        Some(a) => a,
-                        None => {
-                            println!("    Skipped — addon not found in database");
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-
-                    let archive_path = match op.archive_path.as_deref() {
-                        Some(p) => p,
-                        None => {
-                            eprintln!(
-                                "    Error: queued addon update for {} has no archive_path",
-                                op.mod_name
-                            );
-                            anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                        }
-                    };
-                    let archive = std::path::Path::new(archive_path);
-                    if !archive.exists() {
-                        eprintln!("    Error: queued archive not found at {archive_path}");
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-
-                    let version_str =
-                        crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-                            .unwrap_or_else(|| "unknown".to_string());
-                    let mod_version_constraint =
-                        metadata_str(op.metadata.as_deref(), "mod_version_constraint");
-
-                    if let Err(e) = crate::ops::update_addon_from_archive(
-                        &prepared,
-                        &ctx.db,
-                        &ctx.dirs,
-                        &ctx.config,
-                        installed.id,
-                        version_id,
-                        &version_str,
-                        mod_version_constraint.as_deref(),
-                        archive,
-                    ) {
-                        let remaining = pending.len() - applied - 1;
-                        eprintln!("\n  Error: {e:#}");
-                        eprintln!(
-                            "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                        );
-                        return Err(e);
-                    }
-                }
-                crate::db::users::QueueAction::Remove => {
-                    if let Some(installed) = ctx.db.get_addon_by_forge_id(forge_addon_id)? {
-                        if let Err(e) = crate::ops::remove_addon_by_id(
-                            &ctx.db,
-                            &ctx.dirs,
-                            &ctx.config,
-                            installed.id,
-                        ) {
-                            let remaining = pending.len() - applied - 1;
-                            eprintln!("\n  Error: {e:#}");
-                            eprintln!(
-                                "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                            );
-                            return Err(e);
-                        }
-                        println!("    Removed {}", op.mod_name);
-                    } else {
-                        println!("    Skipped — {} not found in database", op.mod_name);
-                        ctx.db.delete_pending_op(op.id)?;
-                        continue;
-                    }
-                }
-            }
-
-            crate::queue::cleanup_queued_archive(op);
-            ctx.db.delete_pending_op(op.id)?;
-            applied += 1;
+/// Local operators need no fabricated web permissions. Never hold installation
+/// exclusion while asking for input; the engine recaptures the exact digest.
+pub async fn run(ctx: &CliContext) -> Result<()> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    // A dedicated handle to the SAME installation, never a copied/in-memory DB.
+    let db = Arc::new(parking_lot::Mutex::new(crate::db::Database::open(
+        &ctx.dirs.db_path(),
+    )?));
+    let apply = ApplyContext {
+        config: &ctx.config,
+        dirs: &ctx.dirs,
+        forge: &ctx.forge,
+        container_mgr: ctx.container_mgr.as_ref(),
+        svm: None,
+        db: db.clone(),
+    };
+    for outcome in db.lock().recent_queue_outcomes()? {
+        println!(
+            "Previous {} #{} {} — {}: {}",
+            outcome.scope, outcome.row_id, outcome.name, outcome.status, outcome.reason
+        );
+    }
+    let mut failed = false;
+    for scope in [ReviewScope::Protected, ReviewScope::Automatic] {
+        let batch = review(&db.lock(), scope)?;
+        print_review(&batch);
+        if !interactive || !batch.items.iter().any(|i| i.blocked_reason.is_none()) {
             continue;
         }
-
-        match op.action {
-            crate::db::users::QueueAction::Install => {
-                let archive_path = match op.archive_path.as_deref() {
-                    Some(p) => p,
-                    None => {
-                        eprintln!(
-                            "    Error: queued install for {} has no archive_path",
-                            op.mod_name
-                        );
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-                };
-                let archive = std::path::Path::new(archive_path);
-                if !archive.exists() {
-                    eprintln!("    Error: queued archive not found at {archive_path}");
-                    anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                }
-
-                let forge_mod_id = op.forge_mod_id;
-                let version_id = op.forge_version_id;
-
-                // Skip if already installed (dep may have been installed by a previous op)
-                if let Some(fid) = forge_mod_id {
-                    if ctx.db.get_mod_by_forge_id(fid)?.is_some() {
-                        println!("    Skipped — already installed");
-                        crate::queue::cleanup_queued_archive(op);
-                        ctx.db.delete_pending_op(op.id)?;
-                        applied += 1;
-                        continue;
-                    }
-                }
-
-                let version_str =
-                    crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-                        .unwrap_or_else(|| "unknown".to_string());
-                let source = crate::ops::ModSource::parse(&op.source)
-                    .unwrap_or(crate::ops::ModSource::Forge);
-                let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
-
-                let installed_db_id = match crate::ops::install_mod_from_archive(
-                    &crate::ops::InstallRequest {
-                        db: &ctx.db,
-                        dirs: &ctx.dirs,
-                        config: &ctx.config,
-                        forge_mod_id,
-                        version_id,
-                        name: &op.mod_name,
-                        slug: None,
-                        version: &version_str,
-                        archive_path: archive,
-                        source,
-                        source_url: op.source_url.as_deref(),
-                        guid: None,
+        print!(
+            "Apply ONLY {} digest {}? [y/N] ",
+            scope.as_str(),
+            batch.digest
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0
+            || !matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+        {
+            println!("Skipped; no confirmation. Operations remain queued.");
+            continue;
+        }
+        let result = match crate::server_transition::acquire(&ctx.dirs).await {
+            Ok(guard) => {
+                apply_selection(
+                    &apply,
+                    guard,
+                    ApplySelection::Confirmed {
+                        scope,
+                        digest: batch.digest,
                     },
-                ) {
-                    Ok(db_id) => db_id,
-                    Err(e) => {
-                        let remaining = pending.len() - applied - 1;
-                        eprintln!("\n  Error: {e:#}");
-                        eprintln!(
-                            "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                        );
-                        return Err(e);
-                    }
-                };
-
-                // Record dependency edges: if this op was queued as a dep
-                // (has queued_for), each entry is a parent forge_mod_id.
-                for parent_forge_mod_id in &queued_for {
-                    if let Ok(Some(parent)) = ctx.db.get_mod_by_forge_id(*parent_forge_mod_id) {
-                        match ctx.db.insert_dependency(
-                            parent.id,
-                            Some(installed_db_id),
-                            op.forge_mod_id,
-                            Some(&op.mod_name),
-                            None,
-                        ) {
-                            Ok(_) => {}
-                            Err(rusqlite::Error::SqliteFailure(err, _))
-                                if err.code == rusqlite::ffi::ErrorCode::ConstraintViolation => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    parent_id = parent.id,
-                                    dep_id = installed_db_id,
-                                    err = %e,
-                                    "failed to record dependency edge from queue"
-                                );
-                            }
-                        }
-                    }
-                }
-
-                println!("    Installed {} from {}", op.mod_name, op.source);
+                )
+                .await
             }
-            crate::db::users::QueueAction::Remove => {
-                let forge_mod_id = op.forge_mod_id.expect("mod remove must have forge_mod_id");
-
-                if let Some(installed) = ctx.db.get_mod_by_forge_id(forge_mod_id)? {
-                    // Check reverse dependencies like interactive remove does
-                    let reverse_deps =
-                        crate::cli::remove::collect_all_reverse_deps(installed.id, ctx)?;
-                    if !reverse_deps.is_empty() {
-                        let names: Vec<&str> =
-                            reverse_deps.iter().map(|m| m.name.as_str()).collect();
-                        println!("    Also removing dependents: {}", names.join(", "));
-                        for dep in reverse_deps.iter().rev() {
-                            if let Err(e) = crate::cli::remove::remove_single_mod(dep, ctx) {
-                                let remaining = pending.len() - applied - 1;
-                                eprintln!("\n  Error: {e:#}");
-                                eprintln!(
-                                    "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                                );
-                                return Err(e);
-                            }
-                        }
-                    }
-                    if let Err(e) = crate::cli::remove::remove_single_mod(&installed, ctx) {
-                        let remaining = pending.len() - applied - 1;
-                        eprintln!("\n  Error: {e:#}");
-                        eprintln!(
-                            "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                        );
-                        return Err(e);
-                    }
-                    println!("    Removed {}", op.mod_name);
-                } else {
-                    println!("    Skipped — {} not found in database", op.mod_name);
-                    ctx.db.delete_pending_op(op.id)?;
-                    continue;
-                }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(report) => {
+                failed |= !report.failed.is_empty()
+                    || !report.uncertain.is_empty()
+                    || !report.blocked.is_empty();
+                print_report(&report);
             }
-            crate::db::users::QueueAction::Update => {
-                let forge_mod_id = match op.forge_mod_id {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("    Error: update op missing forge_mod_id");
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-                };
-                let version_id = match op.forge_version_id {
-                    Some(id) => id,
-                    None => {
-                        println!("    Skipped — mod not found or no version ID");
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-                };
-
-                let installed = match ctx.db.get_mod_by_forge_id(forge_mod_id)? {
-                    Some(m) => m,
-                    None => {
-                        println!("    Skipped — mod not found in database");
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-                };
-
-                let archive_path = match op.archive_path.as_deref() {
-                    Some(p) => p,
-                    None => {
-                        eprintln!(
-                            "    Error: queued update for {} has no archive_path",
-                            op.mod_name
-                        );
-                        anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                    }
-                };
-                let archive = std::path::Path::new(archive_path);
-                if !archive.exists() {
-                    eprintln!("    Error: queued archive not found at {archive_path}");
-                    anyhow::bail!("queued operation {} failed validation; retained for retry ({applied} applied)", op.mod_name);
-                }
-
-                let version_str =
-                    crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-                        .unwrap_or_else(|| "unknown".to_string());
-
-                if let Err(e) = crate::ops::update_mod_from_archive(
-                    &prepared,
-                    &ctx.db,
-                    &ctx.dirs,
-                    &ctx.config,
-                    installed.id,
-                    Some(version_id),
-                    &version_str,
-                    archive,
-                    None,
-                ) {
-                    let remaining = pending.len() - applied - 1;
-                    eprintln!("\n  Error: {e:#}");
-                    eprintln!(
-                        "  {applied} operation(s) applied, 1 failed, {remaining} remaining in queue."
-                    );
-                    return Err(e);
-                }
+            Err(error) => {
+                eprintln!("Apply rejected: {error:#}. Refresh and make a fresh decision; no automatic retry.");
+                print_review(&review(&db.lock(), scope)?);
+                failed = true;
             }
         }
-
-        crate::queue::cleanup_queued_archive(op);
-        ctx.db.delete_pending_op(op.id)?;
-        applied += 1;
     }
+    if !interactive {
+        println!(
+            "Noninteractive preview only; all scopes skipped. Piped input is not confirmation."
+        );
+    }
+    println!(
+        "{} operation(s) remain queued.",
+        db.lock().list_pending_ops()?.len()
+    );
+    if failed {
+        anyhow::bail!(
+            "reviewed apply has failed, blocked, or uncertain work; inspect the reported outcomes"
+        );
+    }
+    Ok(())
+}
 
-    Ok(applied)
+/// Explicit lifecycle selection: never consumes protected work.
+pub async fn drain_automatic(ctx: &CliContext) -> Result<usize> {
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    drain_automatic_under_transition(ctx, guard).await
+}
+
+pub async fn drain_automatic_under_transition(
+    ctx: &CliContext,
+    guard: Arc<crate::server_transition::TransitionGuard>,
+) -> Result<usize> {
+    let db = Arc::new(parking_lot::Mutex::new(crate::db::Database::open(
+        &ctx.dirs.db_path(),
+    )?));
+    let apply = ApplyContext {
+        config: &ctx.config,
+        dirs: &ctx.dirs,
+        forge: &ctx.forge,
+        container_mgr: ctx.container_mgr.as_ref(),
+        svm: None,
+        db: db.clone(),
+    };
+    let report = apply_selection(&apply, guard, ApplySelection::AutomaticOnly).await?;
+    print_report(&report);
+    let failures: Vec<_> = report
+        .failed
+        .iter()
+        .chain(&report.uncertain)
+        .chain(
+            report
+                .blocked
+                .iter()
+                .filter(|item| !report.protected_remaining.contains(&item.row_id)),
+        )
+        .map(|item| format!("#{}: {}", item.row_id, item.reason))
+        .collect();
+    if !failures.is_empty() {
+        anyhow::bail!("{} applied; automatic queue has failed, blocked or uncertain work (protected remainder retained): {}", report.applied.len(), failures.join("; "));
+    }
+    Ok(report.applied.len())
 }

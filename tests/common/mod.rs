@@ -29,6 +29,7 @@ pub struct TestAppBuilder {
     proxy_auth: bool,
     nested_layout: bool,
     fika_installed: bool,
+    managed_container: Option<String>,
 }
 
 impl TestAppBuilder {
@@ -43,6 +44,7 @@ impl TestAppBuilder {
             proxy_auth: false,
             nested_layout: false,
             fika_installed: false,
+            managed_container: None,
         }
     }
 
@@ -99,6 +101,11 @@ impl TestAppBuilder {
     /// Enable the Fika feature flag for navigation and page fixture coverage.
     pub fn with_fika_installed(mut self) -> Self {
         self.fika_installed = true;
+        self
+    }
+
+    pub fn with_managed_container(mut self, name: &str) -> Self {
+        self.managed_container = Some(name.to_owned());
         self
     }
 
@@ -181,6 +188,7 @@ impl TestAppBuilder {
             proxy_auth: true,
             // Never discover or queue against a developer's live SPT server.
             server_port: Some(1),
+            server_container: self.managed_container.clone(),
             external_url: self.external_url.clone(),
             ..Config::default()
         };
@@ -228,7 +236,14 @@ impl TestAppBuilder {
             events: events_tx,
             log_broadcast: Arc::new(spt_quartermaster::logging::LogBroadcast::new(1000)),
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
-            container_mgr: None,
+            container_mgr: self.managed_container.as_ref().map(|_| {
+                Arc::new(
+                    spt_quartermaster::container::ContainerManager::new(
+                        config.container_stop_timeout,
+                    )
+                    .unwrap(),
+                )
+            }),
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fika_installed: self.fika_installed,
             fika_client: None,
@@ -304,6 +319,10 @@ impl TestApp {
 
     pub fn set_convoy_config(&self, convoy: Option<spt_quartermaster::config::ConvoyConfig>) {
         self.app_state.config.write().convoy = convoy;
+    }
+
+    pub fn enable_auto_drain(&self) {
+        self.app_state.config.write().auto_drain_on_lifecycle = true;
     }
 
     pub fn set_proxy_auth(&self, enabled: bool) {

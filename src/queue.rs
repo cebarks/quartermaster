@@ -1,3 +1,9 @@
+pub(crate) mod execute;
+mod pins;
+pub mod removal;
+pub mod review;
+mod verified;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -27,15 +33,47 @@ pub async fn should_queue(
     crate::server_detect::is_server_running(config, dirs, container_mgr).await
 }
 
-/// Clean up a queued archive file associated with a pending operation.
-/// Ignores NotFound errors (file already removed), logs warnings for other errors.
-pub fn cleanup_queued_archive(op: &crate::db::users::PendingOperation) {
-    if let Some(ref path) = op.archive_path {
-        if let Err(e) = std::fs::remove_file(path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path, err = %e, "failed to clean up queued archive");
-            }
-        }
+/// Reserve a producer destination without overwriting an existing queue artifact.
+pub(crate) fn reserve_queue_archive(destination: &std::path::Path) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let directory = destination
+        .parent()
+        .context("queue destination has no directory")?;
+    let extension = destination
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("archive");
+    // create_new inside tempfile reserves a fresh path even for simultaneous producers.
+    // No existing row (claimed or not) can own this path.
+    let (file, path) = tempfile::Builder::new()
+        .prefix("queued-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(directory)?
+        .keep()?;
+    drop(file);
+    Ok(path)
+}
+
+#[cfg(test)]
+mod claimed_artifact_tests {
+    #[test]
+    fn reviewed_queue_producer_supports_extensionless_archive() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::reserve_queue_archive(&root.path().join("download")).is_ok());
+    }
+
+    #[test]
+    fn reviewed_queue_producer_cannot_reuse_claimed_artifact_path() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("same-second-same-slug.zip");
+        std::fs::write(&original, b"claimed immutable bytes").unwrap();
+        let next = super::reserve_queue_archive(&original).unwrap();
+        assert_ne!(
+            next, original,
+            "producer must not open an already-owned path"
+        );
+        std::fs::write(next, b"new admission").unwrap();
+        assert_eq!(std::fs::read(original).unwrap(), b"claimed immutable bytes");
     }
 }
 
@@ -46,6 +84,13 @@ pub fn sweep_orphaned_archives(dirs: &QumaDirs, db: &crate::db::Database) {
     if !queue_dir.exists() {
         return;
     }
+    // Keep writer exclusion through unlink: admissions/claims in other processes
+    // must not publish a reference after the snapshot but before cleanup.
+    let Ok(_exclusion) =
+        rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)
+    else {
+        return;
+    };
     let pending = match db.list_pending_ops() {
         Ok(ops) => ops,
         Err(_) => return,
@@ -55,11 +100,18 @@ pub fn sweep_orphaned_archives(dirs: &QumaDirs, db: &crate::db::Database) {
         .filter_map(|op| op.archive_path.clone())
         .collect();
 
+    let known_targets: HashSet<_> = known_paths
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
     if let Ok(entries) = std::fs::read_dir(&queue_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(path_str) = path.to_str() {
-                if !known_paths.contains(path_str) {
+                let Ok(target) = path.canonicalize() else {
+                    continue;
+                };
+                if !known_paths.contains(path_str) && !known_targets.contains(&target) {
                     tracing::debug!(path = path_str, "removing orphaned queued archive");
                     let _ = std::fs::remove_file(&path);
                 }
@@ -211,6 +263,7 @@ async fn stage_mod_inner(
         )
         .await?;
 
+    let pins = pins::capture(req.forge_mod_id, req.version_id, &dep_nodes)?;
     let mut deps_to_install = Vec::new();
     let mut skipped_conflicts = Vec::new();
     {
@@ -235,6 +288,7 @@ async fn stage_mod_inner(
     // Download all archives first. If any download fails, clean up and return
     // error — DB is never touched.
     let mut staged_ops: Vec<StagedOp> = Vec::new();
+    let mut reused = Vec::new();
 
     // 3. Download each uninstalled dep
     let mut visited: HashSet<i64> = HashSet::new();
@@ -245,33 +299,14 @@ async fn stage_mod_inner(
             continue;
         }
 
-        // Check if already queued — if so, ensure our parent's forge_mod_id
-        // is in the dep's queued_for array so cascade cancel works correctly.
-        {
-            let db_guard = db.lock();
-            if db_guard.has_pending_op(dep.mod_id, QueueAction::Install)? {
-                if let Some(existing_op) =
-                    db_guard.get_pending_op_by_forge_id(dep.mod_id, QueueAction::Install)?
-                {
-                    if let Some(ref meta_str) = existing_op.metadata {
-                        if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
-                            if let Some(arr) =
-                                meta.get_mut("queued_for").and_then(|v| v.as_array_mut())
-                            {
-                                let parent_id = serde_json::Value::Number(req.forge_mod_id.into());
-                                if !arr.contains(&parent_id) {
-                                    arr.push(parent_id);
-                                    let updated = serde_json::to_string(&meta)
-                                        .unwrap_or_else(|_| meta_str.clone());
-                                    db_guard
-                                        .update_pending_op_metadata(existing_op.id, &updated)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
+        // Read-only early check; link only in the final admission transaction.
+        if db.lock().pending_for_policy(
+            &format!("mod:forge:{}", dep.mod_id),
+            QueueAction::Install,
+            crate::db::queue_review::ReviewPolicy::ReviewRequired,
+        )? {
+            reused.push((dep.mod_id, dep.version_id));
+            continue;
         }
 
         // Resolve download URL for this dep
@@ -296,11 +331,17 @@ async fn stage_mod_inner(
                 .unwrap_or_else(|| dep.name.clone()),
         );
         let ext = archive_extension(dep_url);
-        let dest = queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}"));
+        let dest = crate::queue::reserve_queue_archive(
+            &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
+        )?;
         forge.download_file(dep_url, &dest).await?;
         downloaded.push(dest.clone());
 
-        let dep_metadata = build_dep_metadata(&dep.version, req.forge_mod_id);
+        let dep_metadata = pins::metadata(
+            &build_dep_metadata(&dep.version, req.forge_mod_id),
+            dep.mod_id,
+            &pins,
+        )?;
 
         staged_ops.push(StagedOp {
             action: QueueAction::Install,
@@ -321,11 +362,16 @@ async fn stage_mod_inner(
             .unwrap_or_else(|| forge_mod.slug.as_deref().unwrap_or("mod")),
     );
     let ext = archive_extension(download_url);
-    let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
     forge.download_file(download_url, &dest).await?;
     downloaded.push(dest.clone());
 
-    let main_metadata = build_metadata(&version.version, req.metadata);
+    let main_metadata = pins::metadata(
+        &build_metadata(&version.version, req.metadata),
+        req.forge_mod_id,
+        &pins,
+    )?;
 
     staged_ops.push(StagedOp {
         action: QueueAction::Install,
@@ -343,9 +389,14 @@ async fn stage_mod_inner(
     let dep_count = staged_ops.len() - 1; // last op is the main mod
     {
         let db_guard = db.lock();
-        let tx = db_guard.conn().unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            db_guard.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         for op in &staged_ops {
             db_guard.insert_pending_op(&InsertPendingOp {
+                origin: "web",
+                review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
                 action: op.action,
                 forge_mod_id: op.forge_mod_id,
                 forge_version_id: op.forge_version_id,
@@ -358,6 +409,14 @@ async fn stage_mod_inner(
                 source: "forge",
                 source_url: Some(&op.source_url),
             })?;
+        }
+        for (dep, version) in reused {
+            db_guard.link_pending_dependency(
+                dep,
+                version,
+                req.forge_mod_id,
+                crate::db::queue_review::ReviewPolicy::ReviewRequired,
+            )?;
         }
         tx.commit()?;
     }
@@ -437,12 +496,19 @@ async fn stage_update_inner(
         )
         .await?;
 
+    let pins = pins::capture(forge_mod_id, version_id, &dep_nodes)?;
+    // A resolved response may wrap the requested (already installed) root.
+    // Collect its children, otherwise collect_deps_to_install skips that subtree.
+    let direct_nodes = dep_nodes
+        .iter()
+        .find(|node| node.id == forge_mod_id)
+        .map_or(dep_nodes.as_slice(), |node| node.dependencies.as_slice());
     let mut deps_to_install = Vec::new();
     let mut skipped = Vec::new();
     {
         let db_guard = db.lock();
         crate::cli::install::collect_deps_to_install(
-            &dep_nodes,
+            direct_nodes,
             &db_guard,
             &mut deps_to_install,
             &mut skipped,
@@ -451,6 +517,7 @@ async fn stage_update_inner(
 
     // === DOWNLOAD PHASE ===
     let mut staged_ops: Vec<StagedOp> = Vec::new();
+    let mut reused = Vec::new();
 
     let mut visited: HashSet<i64> = HashSet::new();
     visited.insert(forge_mod_id);
@@ -459,34 +526,16 @@ async fn stage_update_inner(
         if !visited.insert(dep.mod_id) {
             continue;
         }
-        // Check if already queued — if so, ensure our parent's forge_mod_id
-        // is in the dep's queued_for array so cascade cancel works correctly.
-        {
-            let db_guard = db.lock();
-            if db_guard.has_pending_op(dep.mod_id, QueueAction::Install)? {
-                if let Some(existing_op) =
-                    db_guard.get_pending_op_by_forge_id(dep.mod_id, QueueAction::Install)?
-                {
-                    if let Some(ref meta_str) = existing_op.metadata {
-                        if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
-                            if let Some(arr) =
-                                meta.get_mut("queued_for").and_then(|v| v.as_array_mut())
-                            {
-                                let parent_id = serde_json::Value::Number(forge_mod_id.into());
-                                if !arr.contains(&parent_id) {
-                                    arr.push(parent_id);
-                                    let updated = serde_json::to_string(&meta)
-                                        .unwrap_or_else(|_| meta_str.clone());
-                                    db_guard
-                                        .update_pending_op_metadata(existing_op.id, &updated)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
+        // Read-only early check; link only in the final admission transaction.
+        if db.lock().pending_for_policy(
+            &format!("mod:forge:{}", dep.mod_id),
+            QueueAction::Install,
+            crate::db::queue_review::ReviewPolicy::ReviewRequired,
+        )? {
+            reused.push((dep.mod_id, dep.version_id));
+            continue;
         }
+
         let dep_versions = forge.get_versions(dep.mod_id, None).await?;
         let dep_ver = dep_versions
             .iter()
@@ -501,11 +550,17 @@ async fn stage_update_inner(
         let dep_mod_info = forge.get_mod(dep.mod_id, false).await?;
         let dep_slug = sanitize_slug(&dep_mod_info.slug.unwrap_or_else(|| dep.name.clone()));
         let ext = archive_extension(dep_url);
-        let dest = queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}"));
+        let dest = crate::queue::reserve_queue_archive(
+            &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
+        )?;
         forge.download_file(dep_url, &dest).await?;
         downloaded.push(dest.clone());
 
-        let dep_metadata = build_dep_metadata(&dep.version, forge_mod_id);
+        let dep_metadata = pins::metadata(
+            &build_dep_metadata(&dep.version, forge_mod_id),
+            dep.mod_id,
+            &pins,
+        )?;
 
         staged_ops.push(StagedOp {
             action: QueueAction::Install,
@@ -524,11 +579,13 @@ async fn stage_update_inner(
     let mod_info = forge.get_mod(forge_mod_id, false).await?;
     let slug = sanitize_slug(&mod_info.slug.unwrap_or_else(|| mod_name.to_string()));
     let ext = archive_extension(download_url);
-    let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
     forge.download_file(download_url, &dest).await?;
     downloaded.push(dest.clone());
 
-    let update_metadata = build_metadata(&version.version, None);
+    let update_metadata =
+        pins::metadata(&build_metadata(&version.version, None), forge_mod_id, &pins)?;
 
     staged_ops.push(StagedOp {
         action: QueueAction::Update,
@@ -546,9 +603,14 @@ async fn stage_update_inner(
     let dep_count = staged_ops.len() - 1;
     {
         let db_guard = db.lock();
-        let tx = db_guard.conn().unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            db_guard.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         for op in &staged_ops {
             db_guard.insert_pending_op(&InsertPendingOp {
+                origin: "web",
+                review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
                 action: op.action,
                 forge_mod_id: op.forge_mod_id,
                 forge_version_id: op.forge_version_id,
@@ -561,6 +623,14 @@ async fn stage_update_inner(
                 source: "forge",
                 source_url: Some(&op.source_url),
             })?;
+        }
+        for (dep, version) in reused {
+            db_guard.link_pending_dependency(
+                dep,
+                version,
+                forge_mod_id,
+                crate::db::queue_review::ReviewPolicy::ReviewRequired,
+            )?;
         }
         tx.commit()?;
     }
@@ -607,7 +677,8 @@ pub async fn stage_and_queue_addon(
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let slug = sanitize_slug(addon.slug.as_deref().unwrap_or("addon"));
     let ext = archive_extension(download_url);
-    let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
     forge.download_file(download_url, &dest).await?;
 
     // Store parent_forge_mod_id, version, and mod_version_constraint in metadata
@@ -623,6 +694,8 @@ pub async fn stage_and_queue_addon(
 
     let db_guard = db.lock();
     db_guard.insert_pending_op(&InsertPendingOp {
+        origin: "web",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action,
         forge_mod_id: None,
         forge_version_id: Some(version_id),

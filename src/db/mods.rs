@@ -569,12 +569,17 @@ impl Database {
         depends_on_name: Option<&str>,
         version_constraint: Option<&str>,
     ) -> rusqlite::Result<i64> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO mod_dependencies (mod_id, depends_on_mod_id, depends_on_forge_id, depends_on_name, version_constraint)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+        self.conn.query_row(
+            "INSERT INTO mod_dependencies (mod_id, depends_on_mod_id, depends_on_forge_id, depends_on_name, version_constraint)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(mod_id, depends_on_forge_id) DO UPDATE SET
+                 depends_on_mod_id = COALESCE(excluded.depends_on_mod_id, mod_dependencies.depends_on_mod_id),
+                 depends_on_name = COALESCE(excluded.depends_on_name, mod_dependencies.depends_on_name),
+                 version_constraint = excluded.version_constraint
+             RETURNING id",
             params![mod_id, depends_on_mod_id, depends_on_forge_id, depends_on_name, version_constraint],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+            |row| row.get(0),
+        )
     }
 
     pub fn get_dependencies(&self, mod_id: i64) -> rusqlite::Result<Vec<ModDependency>> {

@@ -6,7 +6,10 @@ use actix_web::{HttpRequest, HttpResponse};
 use askama::Template;
 
 use crate::db::rbac::Permission;
-use crate::db::users::PendingOperation;
+use crate::queue::review::{
+    apply_selection_with_prepared, review, ApplyContext, ApplyReport, ApplySelection, ReviewBatch,
+    ReviewScope,
+};
 use crate::web::auth::{require_auth, require_permission, SessionUser};
 use crate::web::error::WebError;
 use crate::web::flash::{set_flash, FlashType};
@@ -22,8 +25,10 @@ fn extract_request_id(metadata: Option<&str>) -> Option<i64> {
 #[template(path = "partials/queue_content.html")]
 struct QueueContentPartialTemplate {
     user: SessionUser,
-    ops: Vec<PendingOperation>,
+    batches: Vec<ReviewBatch>,
     csrf_token: String,
+    disabled_reason: Option<String>,
+    outcomes: Vec<crate::db::queue_claims::QueueOutcome>,
 }
 
 pub async fn queue_content_partial(
@@ -35,18 +40,34 @@ pub async fn queue_content_partial(
     require_permission(&user, Permission::QueueManage)?;
     let csrf_token = crate::web::csrf::get_or_create_token(&session);
     let db = state.db.clone();
-    let ops = web::block(move || {
+    let (batches, outcomes) = web::block(move || {
         let db = db.lock();
-        db.list_pending_ops()
+        Ok::<_, anyhow::Error>((
+            vec![
+                review(&db, ReviewScope::Protected)?,
+                review(&db, ReviewScope::Automatic)?,
+            ],
+            db.recent_queue_outcomes()?,
+        ))
     })
     .await
     .map_err(WebError::from)?
     .map_err(WebError::from)?;
 
+    let disabled_reason = if batches
+        .iter()
+        .any(|batch| batch.items.iter().any(|item| item.blocked_reason.is_none()))
+    {
+        reviewed_disabled_reason(&state).await
+    } else {
+        Some("No executable work; review the blocked reasons or unstage obsolete entries.".into())
+    };
     let tmpl = QueueContentPartialTemplate {
         user,
-        ops,
+        batches,
         csrf_token,
+        disabled_reason,
+        outcomes,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -61,30 +82,22 @@ async fn cancel_op_inner(
 ) -> actix_web::Result<HttpResponse> {
     let db = state.db.clone();
 
-    let op = web::block(move || {
-        let db = db.lock();
-        db.list_pending_ops()
-            .map(|ops| ops.into_iter().find(|o| o.id == op_id))
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    let (op, cancelled) = web::block(move || db.lock().cancel_pending_tree(op_id))
+        .await
+        .map_err(WebError::from)?
+        .map_err(|error| match &error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                actix_web::error::ErrorConflict(format!(
+                    "Unstage conflict: {error}. Refresh; owned work requires reconciliation."
+                ))
+            }
+            _ => WebError::from(error).into(),
+        })?;
 
     // Save metadata before consuming op
     let metadata = op.as_ref().and_then(|o| o.metadata.clone());
-
-    if let Some(ref op) = op {
-        crate::queue::cleanup_queued_archive(op);
-    }
-
-    let db = state.db.clone();
-    web::block(move || {
-        let db = db.lock();
-        db.delete_pending_op(op_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
 
     // Transition linked request if applicable
     if let Some(new_status) = request_status {
@@ -106,53 +119,10 @@ async fn cancel_op_inner(
         }
     }
 
-    // Cascade cancel to dependency ops whose queued_for array references
-    // this parent's forge_mod_id. Remove the parent ID from each dep's array;
-    // cancel the dep entirely when the array becomes empty.
-    let final_flash = if let Some(parent_forge_mod_id) = op.as_ref().and_then(|o| o.forge_mod_id) {
-        let db = state.db.clone();
-        let dep_result = web::block(move || {
-            let db = db.lock();
-            let deps = db.list_dep_ops_for_parent(parent_forge_mod_id)?;
-            let mut cancelled = Vec::new();
-
-            for dep in deps {
-                let Some(ref metadata_str) = dep.metadata else {
-                    continue;
-                };
-                let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(metadata_str) else {
-                    continue;
-                };
-
-                if let Some(arr) = meta.get_mut("queued_for").and_then(|v| v.as_array_mut()) {
-                    arr.retain(|v| v.as_i64() != Some(parent_forge_mod_id));
-
-                    if arr.is_empty() {
-                        // No remaining parents — cancel this dep
-                        crate::queue::cleanup_queued_archive(&dep);
-                        db.delete_pending_op(dep.id)?;
-                        cancelled.push(dep.mod_name.clone());
-                    } else {
-                        // Still needed by other parents — update metadata
-                        let updated =
-                            serde_json::to_string(&meta).unwrap_or_else(|_| metadata_str.clone());
-                        db.update_pending_op_metadata(dep.id, &updated)?;
-                    }
-                }
-            }
-            Ok::<Vec<String>, anyhow::Error>(cancelled)
-        })
-        .await
-        .map_err(WebError::from)?
-        .map_err(WebError::from)?;
-
-        if dep_result.is_empty() {
-            flash_msg.to_string()
-        } else {
-            format!("{} (+ {} dep(s) cancelled)", flash_msg, dep_result.len())
-        }
-    } else {
+    let final_flash = if cancelled.is_empty() {
         flash_msg.to_string()
+    } else {
+        format!("{} (+ {} dep(s) cancelled)", flash_msg, cancelled.len())
     };
 
     set_flash(session, &final_flash, FlashType::Success);
@@ -207,82 +177,128 @@ pub async fn cancel_and_reject_op(
     .await
 }
 
+#[derive(serde::Deserialize)]
+pub struct ApplyForm {
+    #[serde(default)]
+    csrf_token: String,
+    scope: Option<String>,
+    digest: Option<String>,
+}
+
+async fn reviewed_disabled_reason(state: &AppState) -> Option<String> {
+    let config = state.config.read().clone();
+    let Some(container) = config
+        .server_container
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    else {
+        return Some("A configured managed server is required; stop it before confirming.".into());
+    };
+    let Some(manager) = state.container_mgr.as_deref() else {
+        return Some("Podman unavailable; managed server state is unknown.".into());
+    };
+    let _guard = match crate::server_transition::acquire(&state.dirs).await {
+        Ok(guard) => guard,
+        Err(error) => return Some(format!("Server operation busy or unavailable: {error:#}")),
+    };
+    match manager.inspect(container).await {
+        Ok(info)
+            if info.state.as_ref().is_some_and(|s| {
+                s.running != Some(true)
+                    && matches!(
+                        s.status.as_ref().map(|s| s.as_ref()),
+                        Some("exited" | "created" | "dead")
+                    )
+            }) =>
+        {
+            None
+        }
+        Ok(_) => Some("Managed server running or state unknown; stop it before confirming.".into()),
+        Err(error) => Some(format!(
+            "Managed inspection failed; stop cannot be proven: {error:#}"
+        )),
+    }
+}
+
 pub async fn apply_queue(
     state: Data<AppState>,
     req: HttpRequest,
     session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
+    form: Form<ApplyForm>,
 ) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::QueueManage)?;
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
-    let config = state.config_cloned();
-    let server_running = crate::server_detect::is_server_running(
-        &config,
-        &state.dirs,
-        state.container_mgr.as_deref(),
-    )
-    .await
-    .unwrap_or(false);
-
-    if server_running {
-        set_flash(
-            &session,
-            "Cannot apply queue while server is running. Stop the server first.",
-            FlashType::Error,
-        );
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", "/quma/mods#queue"))
-            .finish());
-    }
-
-    let db = state.db.clone();
-    let ops = web::block(move || {
-        let db = db.lock();
-        db.list_pending_ops()
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let task_id = match state.tasks.start_if_no_active(
-        "Applying queue",
-        &format!("{} operations", ops.len()),
-        0,
-    ) {
-        Some(id) => id,
-        None => {
-            set_flash(
-                &session,
-                "Queue is already being applied. Please wait.",
-                FlashType::Warning,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods#queue"))
-                .finish());
+    let scope = match form.scope.as_deref() {
+        Some("protected") => ReviewScope::Protected,
+        Some("automatic") => ReviewScope::Automatic,
+        _ => {
+            return Ok(HttpResponse::Conflict()
+                .body("Missing or invalid review scope. Refresh and confirm again."))
         }
     };
-    let tasks = state.tasks.clone();
-    let state_clone = state.clone();
-
-    tokio::spawn(async move {
-        let result = async {
-            let guard = crate::server_transition::acquire(&state_clone.dirs).await?;
-            drain_under_transition(&state_clone, guard).await
+    let Some(digest) = form
+        .digest
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Ok(HttpResponse::Conflict()
+            .body("Missing or invalid review digest. Refresh and confirm again."));
+    };
+    let guard = match crate::server_transition::acquire(&state.dirs).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            return Ok(HttpResponse::Conflict().body(format!(
+                "Apply unavailable: {error:#}. Refresh before confirming."
+            )))
         }
-        .await;
-        match result {
-            Ok(total) => tasks.complete(
-                task_id,
-                format!("Queue applied: {total} operation(s) completed"),
-            ),
-            Err(e) => tasks.fail(task_id, format!("{e:#}")),
+    };
+    let config = state.config.read().clone();
+    let ctx = ApplyContext {
+        config: &config,
+        dirs: &state.dirs,
+        forge: &state.forge,
+        container_mgr: state.container_mgr.as_deref(),
+        svm: Some(&state.svm),
+        db: state.db.clone(),
+    };
+    let report = match execute_with_progress(
+        &state,
+        &ctx,
+        guard,
+        ApplySelection::Confirmed {
+            scope,
+            digest: digest.to_owned(),
+        },
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            return Ok(HttpResponse::Conflict().body(format!(
+                "Apply rejected: {error:#}. Refresh and make a fresh decision."
+            )))
         }
-    });
-
-    set_flash(&session, "Queue is being applied...", FlashType::Success);
+    };
+    let message = format!("{} applied, {} failed, {} blocked, {} uncertain. Durable item outcomes are shown in the queue.",
+        report.applied.len(), report.failed.len(), report.blocked.len(), report.uncertain.len());
+    let failed = !report.failed.is_empty() || !report.uncertain.is_empty();
+    set_flash(
+        &session,
+        &message,
+        if failed {
+            FlashType::Error
+        } else {
+            FlashType::Success
+        },
+    );
+    if req.headers().contains_key("HX-Request") {
+        return Ok(HttpResponse::Ok()
+            .insert_header(("HX-Redirect", "/quma/mods#queue"))
+            .body(message));
+    }
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/mods#queue"))
         .finish())
@@ -298,503 +314,97 @@ impl std::fmt::Display for QueueApplyFailures {
 }
 impl std::error::Error for QueueApplyFailures {}
 
-pub(super) async fn drain_under_transition(
+/// A batch task starts only once the core has admitted and prepared real work.
+/// Rejected confirmations never create progress tasks or invalidate caches.
+async fn execute_with_progress(
+    state: &AppState,
+    ctx: &ApplyContext<'_>,
+    guard: Arc<crate::server_transition::TransitionGuard>,
+    selection: ApplySelection,
+) -> anyhow::Result<ApplyReport> {
+    let task_id = Arc::new(parking_lot::Mutex::new(None));
+    let started = task_id.clone();
+    let tasks = state.tasks.clone();
+    let notify = Box::new(move || {
+        *started.lock() = Some(tasks.start("Applying", "queued changes", 0));
+    });
+    let result = apply_selection_with_prepared(ctx, guard, selection, Some(notify)).await;
+    if let Ok(report) = &result {
+        if !report.applied.is_empty() {
+            state.refresh_svm();
+            state.regenerate_convoy();
+            state.integrity_cache.invalidate();
+            state.update_cache.invalidate();
+            state.clear_fika_items();
+            let _ = state.events.send(crate::web::sse::ServerEvent::ModsChanged);
+        }
+    }
+    let task_id = task_id.lock().take();
+    if let Some(id) = task_id {
+        match &result {
+            Ok(report) => {
+                let blockers = report
+                    .blocked
+                    .iter()
+                    .filter(|item| !report.protected_remaining.contains(&item.row_id))
+                    .collect::<Vec<_>>();
+                let message = report
+                    .applied
+                    .iter()
+                    .chain(&report.failed)
+                    .chain(&report.uncertain)
+                    .chain(blockers.iter().copied())
+                    .map(|item| item.reason.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if report.failed.is_empty() && report.uncertain.is_empty() && blockers.is_empty() {
+                    state.tasks.complete(id, message);
+                } else {
+                    state.tasks.fail(id, message);
+                }
+            }
+            Err(error) => state
+                .tasks
+                .fail(id, format!("Queue execution failed: {error:#}")),
+        }
+    }
+    result
+}
+
+/// Thin lifecycle adapter; shared executor owns selection, claims and mutation.
+pub async fn drain_automatic_under_transition(
     state: &AppState,
     guard: Arc<crate::server_transition::TransitionGuard>,
 ) -> anyhow::Result<usize> {
-    let prepared = crate::server_transition::prepare_update(
-        guard,
-        &state.config_cloned(),
-        &state.dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await?;
-    let db = state.db.clone();
-    let ops = web::block(move || db.lock().list_pending_ops()).await??;
-    let state_clone = state;
-    let mut failures: Vec<String> = Vec::new();
-    let total = ops.len();
-
-    for op in &ops {
-        let result = match op.action {
-            crate::db::users::QueueAction::Install => {
-                apply_install(prepared.clone(), op, state_clone).await
-            }
-            crate::db::users::QueueAction::Update => {
-                apply_update(prepared.clone(), op, state_clone).await
-            }
-            crate::db::users::QueueAction::Remove => {
-                apply_remove(prepared.clone(), op, state_clone).await
-            }
-        };
-
-        match result {
-            Ok(()) => {
-                crate::queue::cleanup_queued_archive(op);
-                let db = state_clone.db.clone();
-                let op_id = op.id;
-                if let Err(e) = web::block(move || {
-                    let db = db.lock();
-                    db.delete_pending_op(op_id)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .and_then(|r| r.map_err(|e| anyhow::anyhow!("{e}")))
-                {
-                    tracing::error!(
-                        mod_name = %op.mod_name,
-                        err = %e,
-                        "failed to delete pending op after successful apply"
-                    );
-                    failures.push(format!(
-                        "{}: completed but queue entry not removed: {}",
-                        op.mod_name, e
-                    ));
-                }
-
-                // Transition linked request on install
-                if op.action == crate::db::users::QueueAction::Install {
-                    if let Some(request_id) = extract_request_id(op.metadata.as_deref()) {
-                        let db = state_clone.db.clone();
-                        let _ = web::block(move || {
-                            let db = db.lock();
-                            db.transition_request_status(
-                                request_id,
-                                &[crate::db::requests::RequestStatus::Queued],
-                                crate::db::requests::RequestStatus::Installed,
-                                None,
-                                Some("Installed via queue"),
-                            )
-                        })
-                        .await;
-                    }
-                }
-
-                // Transition linked request on remove (installed → approved)
-                if op.action == crate::db::users::QueueAction::Remove {
-                    if let Some(forge_mod_id) = op.forge_mod_id {
-                        let db = state_clone.db.clone();
-                        let _ = web::block(move || {
-                            let db = db.lock();
-                            db.transition_request_by_forge_mod_id(
-                                forge_mod_id,
-                                &[crate::db::requests::RequestStatus::Installed],
-                                crate::db::requests::RequestStatus::Approved,
-                                None,
-                                Some("Mod removed via queue"),
-                            )
-                        })
-                        .await;
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    action = %op.action,
-                    mod_name = %op.mod_name,
-                    err = %format!("{e:#}"),
-                    "queue apply failed"
-                );
-                failures.push(format!("{}: {e:#}", op.mod_name));
-            }
-        }
-    }
-
-    // Regenerate convoy catalog after all operations
-    state_clone.regenerate_convoy();
-    state_clone.integrity_cache.invalidate();
-
-    state.clear_fika_items();
+    let config = state.config.read().clone();
+    let ctx = ApplyContext {
+        config: &config,
+        dirs: &state.dirs,
+        forge: &state.forge,
+        container_mgr: state.container_mgr.as_deref(),
+        svm: Some(&state.svm),
+        db: state.db.clone(),
+    };
+    let report = execute_with_progress(state, &ctx, guard, ApplySelection::AutomaticOnly).await?;
+    let failures: Vec<_> = report
+        .failed
+        .iter()
+        .chain(&report.uncertain)
+        .chain(
+            report
+                .blocked
+                .iter()
+                .filter(|item| !report.protected_remaining.contains(&item.row_id)),
+        )
+        .map(|item| format!("#{}: {}", item.row_id, item.reason))
+        .collect();
     if !failures.is_empty() {
         return Err(QueueApplyFailures(format!(
-            "Queue: {} succeeded, {} failed — {}",
-            total - failures.len(),
-            failures.len(),
+            "Queue: {} succeeded; {}",
+            report.applied.len(),
             failures.join("; ")
         ))
         .into());
     }
-    Ok(total)
-}
-
-pub(super) async fn apply_install(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    if op.item_type == "addon" {
-        return apply_addon_install(prepared, op, state).await;
-    }
-
-    let archive_path = op
-        .archive_path
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("queued install for {} has no archive_path", op.mod_name))?;
-    let archive = std::path::Path::new(archive_path);
-    if !archive.exists() {
-        anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
-    let forge_mod_id = op.forge_mod_id;
-    let version_id = op.forge_version_id;
-    let source = crate::ops::ModSource::parse(&op.source).unwrap_or(crate::ops::ModSource::Forge);
-
-    // Skip if already installed (dep may have been installed by a previous op in this batch)
-    if let Some(fid) = forge_mod_id {
-        let db = state.db.lock();
-        if db.get_mod_by_forge_id(fid)?.is_some() {
-            return Ok(());
-        }
-    }
-
-    let version_str = crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
-
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let mod_name = op.mod_name.clone();
-    let source_url = op.source_url.clone();
-    let archive_owned = archive.to_path_buf();
-
-    let installed_db_id = web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id,
-            version_id,
-            name: &mod_name,
-            slug: None,
-            version: &version_str,
-            archive_path: &archive_owned,
-            source,
-            source_url: source_url.as_deref(),
-            guid: None,
-        })
-    })
-    .await??;
-
-    // Record dependency edges: if this op was queued as a dep (has queued_for),
-    // each entry is a parent forge_mod_id that depends on us.
-    if !queued_for.is_empty() {
-        let db = state.db.lock();
-        for parent_forge_mod_id in &queued_for {
-            if let Ok(Some(parent)) = db.get_mod_by_forge_id(*parent_forge_mod_id) {
-                match db.insert_dependency(
-                    parent.id,
-                    Some(installed_db_id),
-                    op.forge_mod_id,
-                    Some(&op.mod_name),
-                    None,
-                ) {
-                    Ok(_) => {}
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.code == rusqlite::ffi::ErrorCode::ConstraintViolation => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            parent_id = parent.id,
-                            dep_id = installed_db_id,
-                            err = %e,
-                            "failed to record dependency edge from queue"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    state.refresh_svm();
-    Ok(())
-}
-
-pub(super) async fn apply_update(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    if op.item_type == "addon" {
-        return apply_addon_update(prepared, op, state).await;
-    }
-
-    let archive_path = op
-        .archive_path
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("queued update for {} has no archive_path", op.mod_name))?;
-    let archive = std::path::Path::new(archive_path);
-    if !archive.exists() {
-        anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
-    let forge_mod_id = op
-        .forge_mod_id
-        .ok_or_else(|| anyhow::anyhow!("update op missing forge_mod_id"))?;
-    let version_id = op
-        .forge_version_id
-        .ok_or_else(|| anyhow::anyhow!("update op missing version_id"))?;
-
-    let version_str = crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let archive_owned = archive.to_path_buf();
-
-    web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let installed = db
-            .get_mod_by_forge_id(forge_mod_id)?
-            .ok_or_else(|| anyhow::anyhow!("mod not found for forge_id {forge_mod_id}"))?;
-        crate::ops::update_mod_from_archive(
-            &prepared,
-            &db,
-            &dirs,
-            &config,
-            installed.id,
-            Some(version_id),
-            &version_str,
-            &archive_owned,
-            None,
-        )
-    })
-    .await??;
-
-    state.refresh_svm();
-    Ok(())
-}
-
-pub(super) async fn apply_remove(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    if op.item_type == "addon" {
-        return apply_addon_remove(prepared, op, state).await;
-    }
-
-    let forge_mod_id = op
-        .forge_mod_id
-        .expect("mod operation must have forge_mod_id");
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-
-    web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let installed = db
-            .get_mod_by_forge_id(forge_mod_id)?
-            .ok_or_else(|| anyhow::anyhow!("mod not found for forge_id {forge_mod_id}"))?;
-
-        // Collect and remove reverse dependencies (same as CLI drain_all)
-        let reverse_deps = crate::ops::collect_all_reverse_deps(&db, installed.id)?;
-        for dep in reverse_deps.iter().rev() {
-            crate::ops::remove_mod_by_id(&db, &dirs, &config, dep.id)?;
-        }
-
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, installed.id)
-    })
-    .await??;
-
-    state.refresh_svm();
-    Ok(())
-}
-
-// ── Addon Queue Operations ───────────────────────────────────────────
-
-async fn apply_addon_install(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    let forge_addon_id = op
-        .forge_addon_id
-        .ok_or_else(|| anyhow::anyhow!("addon operation missing forge_addon_id"))?;
-    let version_id = op
-        .forge_version_id
-        .ok_or_else(|| anyhow::anyhow!("addon install op missing version_id"))?;
-
-    let archive_path = op.archive_path.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "queued addon install for {} has no archive_path",
-            op.mod_name
-        )
-    })?;
-    let archive = std::path::Path::new(archive_path);
-    if !archive.exists() {
-        anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
-    // Check if already installed
-    {
-        let db = state.db.lock();
-        if db.get_addon_by_forge_id(forge_addon_id)?.is_some() {
-            return Ok(());
-        }
-    }
-
-    // Extract parent_forge_mod_id from metadata (stored at staging time)
-    let metadata_val: serde_json::Value = op
-        .metadata
-        .as_deref()
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let parent_forge_mod_id = metadata_val
-        .get("parent_forge_mod_id")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| anyhow::anyhow!("addon op missing parent_forge_mod_id in metadata"))?;
-    let version_str = metadata_val
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let mod_version_constraint = metadata_val
-        .get("mod_version_constraint")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    // Find parent mod in DB
-    let parent_mod_db_id = {
-        let db = state.db.lock();
-        let parent_mod = db
-            .get_mod_by_forge_id(parent_forge_mod_id)?
-            .ok_or_else(|| anyhow::anyhow!("parent mod {} not installed", parent_forge_mod_id))?;
-        parent_mod.id
-    };
-
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let addon_name = op.mod_name.clone();
-    let archive_owned = archive.to_path_buf();
-
-    web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let req = crate::ops::InstallAddonRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_addon_id: Some(forge_addon_id),
-            parent_mod_id: parent_mod_db_id,
-            version_id: Some(version_id),
-            name: &addon_name,
-            slug: None,
-            version: &version_str,
-            mod_version_constraint: mod_version_constraint.as_deref(),
-            archive_path: &archive_owned,
-            source: crate::ops::ModSource::Forge,
-            source_url: None,
-        };
-        crate::ops::install_addon_from_archive(&req)?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-
-    Ok(())
-}
-
-async fn apply_addon_update(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    let forge_addon_id = op
-        .forge_addon_id
-        .ok_or_else(|| anyhow::anyhow!("addon operation missing forge_addon_id"))?;
-    let version_id = op
-        .forge_version_id
-        .ok_or_else(|| anyhow::anyhow!("addon update op missing version_id"))?;
-
-    let archive_path = op.archive_path.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "queued addon update for {} has no archive_path",
-            op.mod_name
-        )
-    })?;
-    let archive = std::path::Path::new(archive_path);
-    if !archive.exists() {
-        anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
-    // Get installed addon
-    let addon_db_id = {
-        let db = state.db.lock();
-        let addon = db
-            .get_addon_by_forge_id(forge_addon_id)?
-            .ok_or_else(|| anyhow::anyhow!("addon not installed"))?;
-        addon.id
-    };
-
-    // Extract version info from metadata
-    let version_str = crate::queue::extract_version_from_metadata(op.metadata.as_deref())
-        .unwrap_or_else(|| "unknown".to_string());
-    let mod_version_constraint = op
-        .metadata
-        .as_deref()
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get("mod_version_constraint")?.as_str().map(String::from));
-
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let archive_owned = archive.to_path_buf();
-
-    web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        crate::ops::update_addon_from_archive(
-            &prepared,
-            &db,
-            &dirs,
-            &config,
-            addon_db_id,
-            version_id,
-            &version_str,
-            mod_version_constraint.as_deref(),
-            &archive_owned,
-        )
-    })
-    .await??;
-
-    Ok(())
-}
-
-async fn apply_addon_remove(
-    prepared: crate::server_transition::PreparedUpdate,
-    op: &PendingOperation,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    let forge_addon_id = op
-        .forge_addon_id
-        .ok_or_else(|| anyhow::anyhow!("addon operation missing forge_addon_id"))?;
-
-    let db = state.db.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-
-    web::block(move || {
-        prepared.validate(&dirs)?;
-        let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let addon = db
-            .get_addon_by_forge_id(forge_addon_id)?
-            .ok_or_else(|| anyhow::anyhow!("addon not found for forge_id {forge_addon_id}"))?;
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon.id)
-    })
-    .await??;
-
-    Ok(())
+    Ok(report.applied.len())
 }

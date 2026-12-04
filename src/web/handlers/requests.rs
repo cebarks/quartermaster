@@ -243,8 +243,12 @@ async fn trigger_install_for_request(
         {
             let db = state.db.lock();
             if db
-                .has_pending_op(forge_mod_id, crate::db::users::QueueAction::Install)
-                .unwrap_or(false)
+                .pending_for_policy(
+                    &format!("mod:forge:{forge_mod_id}"),
+                    crate::db::users::QueueAction::Install,
+                    crate::db::queue_review::ReviewPolicy::ReviewRequired,
+                )
+                .map_err(|e| e.to_string())?
             {
                 return Ok("Already queued for install.".to_string());
             }

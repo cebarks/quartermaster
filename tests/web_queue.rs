@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/legacy_queue.rs"]
+mod legacy_queue;
 
 use actix_web::http::StatusCode;
 use common::TestAppBuilder;
@@ -9,6 +11,8 @@ fn seed_private_pending_item(app: &common::TestApp) {
     app.db
         .lock()
         .insert_pending_op(&InsertPendingOp {
+            origin: "web",
+            review_policy: spt_quartermaster::db::queue_review::ReviewPolicy::ReviewRequired,
             action: QueueAction::Install,
             forge_mod_id: Some(42),
             forge_version_id: Some(43),
@@ -59,6 +63,8 @@ async fn workbench_player_cannot_read_batch() {
     assert_eq!(queue.status(), StatusCode::FORBIDDEN);
     let queue_html = String::from_utf8(actix_web::test::read_body(queue).await.to_vec()).unwrap();
     assert!(!queue_html.contains("workbench-private-pending-item"));
+    assert!(!queue_html.contains("data-review-digest"));
+    assert!(!queue_html.contains("1 pending"));
 
     let tasks = app.get("/quma/api/tasks/status").await;
     assert_eq!(tasks.status(), StatusCode::FORBIDDEN);
@@ -134,6 +140,241 @@ async fn task_visibility_applies_to_reads_and_dismissals() {
     let queue_html =
         String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
     assert!(queue_html.contains("workbench-visible-task"));
+}
+
+#[actix_web::test]
+async fn reviewed_queue_get_shows_scopes_and_legacy_blocker() {
+    let mut app = TestAppBuilder::new()
+        .with_user("manager", "pass", "admin")
+        .with_mod(42, "workbench-private-pending-item", "1.0")
+        .build()
+        .await;
+    seed_private_pending_item(&app);
+    {
+        let db = app.db.lock();
+        db.create_role("queue-only", "Queue only", &[Permission::QueueManage])
+            .unwrap();
+        let user = db.get_user_by_username("manager").unwrap().unwrap();
+        db.update_user_role(user.id, "queue-only").unwrap();
+        db.conn().execute("INSERT INTO pending_operations (action, mod_name, source, source_url) VALUES ('install', 'unresolved legacy file', 'file', 'https://example.invalid/legacy.zip')", []).unwrap();
+        db.conn().execute("INSERT INTO pending_operations (action, forge_mod_id, mod_name, origin, review_policy) VALUES ('install', 500, 'automatic legacy metadata', 'cli', 'cli_automatic')", []).unwrap();
+    }
+    app.db
+        .lock()
+        .conn()
+        .execute(
+            "UPDATE pending_operations SET metadata = '{\"version\":\"2.0\"}'",
+            [],
+        )
+        .unwrap();
+    app.login_as("manager", "pass").await;
+    let response = app.get("/quma/api/queue/content").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    for text in [
+        "Protected review",
+        "Automatic review",
+        "review_required",
+        "forge",
+        "web",
+        "1.0",
+        "2.0",
+        "Artifact identity unavailable",
+        "data-review-digest=",
+        "legacy",
+        "https://example.invalid/legacy.zip",
+        "Automatic policy: selected",
+        "Review blocked",
+    ] {
+        assert!(html.contains(text), "missing {text}: {html}");
+    }
+    assert!(!html.contains("Apply All"));
+    assert!(html.contains("Reviewed Apply is unavailable"));
+}
+
+#[actix_web::test]
+async fn reviewed_queue_old_form_cannot_start_or_consume_batch() {
+    let mut app = TestAppBuilder::new()
+        .with_user("manager", "pass", "admin")
+        .build()
+        .await;
+    seed_private_pending_item(&app);
+    let live = app.dirs().spt_server.join("SPT/user/mods/untouched.txt");
+    std::fs::write(&live, b"original").unwrap();
+    app.login_as("manager", "pass").await;
+    let csrf = app.csrf_token_from("/quma/").await;
+    let digest = spt_quartermaster::queue::review::review(
+        &app.db.lock(),
+        spt_quartermaster::queue::review::ReviewScope::Protected,
+    )
+    .unwrap()
+    .digest;
+    let exact = format!("&scope=protected&digest={digest}");
+    for extra in ["", "&scope=protected&digest=stale", exact.as_str()] {
+        let response = app
+            .post_form("/quma/queue/apply", &format!("csrf_token={csrf}{extra}"))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&live).unwrap(), b"original");
+    }
+    let response = app.get("/quma/api/tasks/status").await;
+    let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    assert!(!html.contains("Applying queue"));
+}
+
+#[actix_web::test]
+async fn reviewed_queue_web_auto_drain_preserves_protected_closure_and_removals() {
+    use spt_quartermaster::db::queue_review::ReviewPolicy;
+    use std::io::Write;
+    let app = TestAppBuilder::new().build().await;
+    let mut protected_archive = None;
+    let mut protected_bytes = None;
+    {
+        let db = app.db.lock();
+        legacy_queue::with_preexisting_links(&db, || {
+            for (id, name, policy) in [
+                (10, "Protected", ReviewPolicy::ReviewRequired),
+                (20, "Dependent", ReviewPolicy::CliAutomatic),
+                (30, "Control", ReviewPolicy::CliAutomatic),
+            ] {
+                let archive = app.dirs().root.join(format!("{name}.zip"));
+                let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+                zip.start_file(
+                    format!("SPT/user/mods/{name}/package.json"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(b"fixture payload").unwrap();
+                zip.finish().unwrap();
+                if id == 10 {
+                    protected_bytes = Some(std::fs::read(&archive).unwrap());
+                    protected_archive = Some(archive.clone());
+                }
+                db.insert_pending_op(&InsertPendingOp {
+                    action: QueueAction::Install,
+                    forge_mod_id: Some(id),
+                    forge_version_id: Some(1),
+                    mod_name: name,
+                    metadata: Some(if id == 10 {
+                        r#"{"version":"1","dependencies":[],"queued_for":[20]}"#
+                    } else {
+                        r#"{"version":"1","dependencies":[]}"#
+                    }),
+                    queued_by: None,
+                    item_type: "mod",
+                    forge_addon_id: None,
+                    archive_path: archive.to_str(),
+                    source: "forge",
+                    source_url: None,
+                    origin: if id == 10 { "web" } else { "cli" },
+                    review_policy: policy,
+                })
+                .unwrap();
+            }
+        });
+    }
+    // Queue first, then expand the installed graph: execution must recheck effects.
+    let db = app.db.lock();
+    let installed = db
+        .insert_mod(Some(40), Some(1), "Keep", None, "1", "forge", None, None)
+        .unwrap();
+    db.insert_pending_op(&InsertPendingOp {
+        action: QueueAction::Remove,
+        forge_mod_id: Some(40),
+        forge_version_id: None,
+        mod_name: "Keep",
+        metadata: None,
+        queued_by: None,
+        item_type: "mod",
+        forge_addon_id: None,
+        archive_path: None,
+        source: "forge",
+        source_url: None,
+        origin: "cli",
+        review_policy: ReviewPolicy::CliAutomatic,
+    })
+    .unwrap();
+    let dependent = db
+        .insert_mod(
+            Some(10),
+            Some(1),
+            "Protected installed",
+            None,
+            "1",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+    db.insert_dependency(dependent, Some(installed), Some(40), None, None)
+        .unwrap();
+    let safe = db
+        .insert_mod(
+            Some(50),
+            Some(1),
+            "Safe removal",
+            None,
+            "1",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+    db.conn().execute("INSERT INTO pending_operations(action,forge_mod_id,mod_name,origin,review_policy) VALUES ('remove',50,'Safe removal','cli','cli_automatic')", []).unwrap();
+    for (id, name) in [
+        (installed, "Keep"),
+        (dependent, "ProtectedInstalled"),
+        (safe, "SafeRemoval"),
+    ] {
+        let relative = format!("SPT/user/mods/{name}/payload");
+        let path = app.dirs().mod_file_path(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"original payload").unwrap();
+        db.insert_file(id, &relative, Some("hash"), Some(16))
+            .unwrap();
+    }
+    let before = db.list_pending_ops().unwrap().remove(0);
+    drop(db);
+    let guard = spt_quartermaster::server_transition::acquire(app.dirs())
+        .await
+        .unwrap();
+    let error = spt_quartermaster::web::handlers::queue::drain_automatic_under_transition(
+        &app.app_state,
+        guard,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("protected"));
+    let db = app.db.lock();
+    assert!(db.get_mod(safe).unwrap().is_none());
+    assert!(!app
+        .dirs()
+        .mod_file_path("SPT/user/mods/SafeRemoval/payload")
+        .exists());
+    for name in ["Keep", "ProtectedInstalled"] {
+        assert_eq!(
+            std::fs::read(
+                app.dirs()
+                    .mod_file_path(&format!("SPT/user/mods/{name}/payload"))
+            )
+            .unwrap(),
+            b"original payload"
+        );
+    }
+    assert!(db.get_mod_by_forge_id(30).unwrap().is_some());
+    assert!(db.get_mod_by_forge_id(20).unwrap().is_none());
+    assert!(db.get_mod_by_forge_id(10).unwrap().is_some());
+    assert!(db.get_mod(installed).unwrap().is_some());
+    let remaining = db.list_pending_ops().unwrap();
+    assert_eq!(remaining.len(), 3);
+    let after = remaining.iter().find(|op| op.id == before.id).unwrap();
+    assert_eq!(after.metadata, before.metadata);
+    assert_eq!(after.archive_path, before.archive_path);
+    assert_eq!(
+        std::fs::read(protected_archive.unwrap()).unwrap(),
+        protected_bytes.unwrap()
+    );
 }
 
 #[actix_web::test]

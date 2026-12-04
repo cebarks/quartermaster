@@ -263,6 +263,27 @@ impl Database {
         changed_by: Option<i64>,
         comment: Option<&str>,
     ) -> rusqlite::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let count = self.transition_request_by_forge_mod_id_in_transaction(
+            forge_mod_id,
+            from_statuses,
+            new_status,
+            changed_by,
+            comment,
+        )?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Caller owns the transaction, including any installed-target/edge bookkeeping.
+    pub(crate) fn transition_request_by_forge_mod_id_in_transaction(
+        &self,
+        forge_mod_id: i64,
+        from_statuses: &[RequestStatus],
+        new_status: RequestStatus,
+        changed_by: Option<i64>,
+        comment: Option<&str>,
+    ) -> rusqlite::Result<usize> {
         let from_strs: Vec<&str> = from_statuses.iter().map(|s| s.as_str()).collect();
 
         let ids: Vec<(i64, String)> = {
@@ -284,19 +305,17 @@ impl Database {
             return Ok(0);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
         for (id, current_status) in &matching {
-            tx.execute(
+            self.conn.execute(
                 "UPDATE mod_requests SET status = ?1 WHERE id = ?2",
                 params![new_status.as_str(), id],
             )?;
-            tx.execute(
+            self.conn.execute(
                 "INSERT INTO request_status_log (request_id, from_status, to_status, changed_by, comment)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, current_status, new_status.as_str(), changed_by, comment],
             )?;
         }
-        tx.commit()?;
         Ok(matching.len())
     }
 

@@ -244,6 +244,15 @@ pub struct InstallAddonRequest<'a> {
 }
 
 pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
+    install_mod_archive(req, true)
+}
+
+/// Reviewed execution publishes requests only in its durable completion transaction.
+pub(crate) fn install_reviewed_mod(req: &InstallRequest<'_>) -> Result<i64> {
+    install_mod_archive(req, false)
+}
+
+fn install_mod_archive(req: &InstallRequest<'_>, publish_requests: bool) -> Result<i64> {
     tracing::info!(
         mod_name = req.name,
         mod_id = ?req.forge_mod_id,
@@ -284,8 +293,8 @@ pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
         "mod installed, files recorded"
     );
 
-    // Transition matching request to installed
-    if let Some(forge_mod_id) = req.forge_mod_id {
+    // Direct callers retain legacy request publication semantics.
+    if let Some(forge_mod_id) = req.forge_mod_id.filter(|_| publish_requests) {
         let _ = req.db.transition_request_by_forge_mod_id(
             forge_mod_id,
             &[
@@ -1023,19 +1032,35 @@ pub fn remove_mod_by_id(
     config: &crate::config::Config,
     mod_db_id: i64,
 ) -> Result<()> {
+    let guard = crate::server_transition::TransitionGuard::try_acquire(dirs)?;
+    crate::queue::removal::reserve(
+        db,
+        dirs,
+        guard,
+        crate::queue::removal::RemovalRequest::TargetMod(mod_db_id),
+        None,
+    )?
+    .execute(db, dirs, config)
+}
+
+pub(crate) fn remove_mod_reserved(
+    db: &Database,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    mod_db_id: i64,
+) -> Result<()> {
     tracing::info!(mod_db_id, "removing mod");
 
     // Remove child addons first
     let child_addons = db.list_addons_for_mod(mod_db_id)?;
     for addon in &child_addons {
         tracing::info!(addon_name = %addon.name, "removing child addon before parent mod removal");
-        remove_addon_by_id(db, dirs, config, addon.id)?;
+        remove_addon_reserved(db, dirs, config, addon.id)?;
     }
 
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_remove")?;
     let mod_info_for_disable = db.get_mod(mod_db_id)?;
     let is_disabled = mod_info_for_disable.as_ref().is_some_and(|m| m.disabled);
-    let forge_mod_id = mod_info_for_disable.and_then(|m| m.forge_mod_id);
     let files = db.get_files_for_mod(mod_db_id)?;
     let file_paths: Vec<String> = files.into_iter().map(|f| f.file_path).collect();
     tracing::debug!(file_count = file_paths.len(), "deleting mod files");
@@ -1048,16 +1073,7 @@ pub fn remove_mod_by_id(
 
     // Group membership cleanup is implicit — deleting the mod row removes its group_id.
 
-    // Transition matching request back to approved
-    if let Some(forge_mod_id) = forge_mod_id {
-        let _ = db.transition_request_by_forge_mod_id(
-            forge_mod_id,
-            &[crate::db::requests::RequestStatus::Installed],
-            crate::db::requests::RequestStatus::Approved,
-            None,
-            Some("Mod removed"),
-        );
-    }
+    // Request publication belongs to the reservation completion transaction.
 
     Ok(())
 }
@@ -1067,6 +1083,23 @@ pub fn remove_mod_by_id(
 /// This function backs up the addon files, deletes them from disk, and removes
 /// the database record.
 pub fn remove_addon_by_id(
+    db: &Database,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    addon_db_id: i64,
+) -> Result<()> {
+    let guard = crate::server_transition::TransitionGuard::try_acquire(dirs)?;
+    crate::queue::removal::reserve(
+        db,
+        dirs,
+        guard,
+        crate::queue::removal::RemovalRequest::Addon(addon_db_id),
+        None,
+    )?
+    .execute(db, dirs, config)
+}
+
+pub(crate) fn remove_addon_reserved(
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
