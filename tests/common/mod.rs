@@ -28,6 +28,7 @@ pub struct TestAppBuilder {
     api_token: Option<String>,
     proxy_auth: bool,
     nested_layout: bool,
+    fika_installed: bool,
 }
 
 impl TestAppBuilder {
@@ -41,6 +42,7 @@ impl TestAppBuilder {
             api_token: None,
             proxy_auth: false,
             nested_layout: false,
+            fika_installed: false,
         }
     }
 
@@ -91,6 +93,12 @@ impl TestAppBuilder {
 
     pub fn with_nested_layout(mut self) -> Self {
         self.nested_layout = true;
+        self
+    }
+
+    /// Enable the Fika feature flag for navigation and page fixture coverage.
+    pub fn with_fika_installed(mut self) -> Self {
+        self.fika_installed = true;
         self
     }
 
@@ -222,7 +230,7 @@ impl TestAppBuilder {
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
             container_mgr: None,
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fika_installed: false,
+            fika_installed: self.fika_installed,
             fika_client: None,
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
             headless_service: None,

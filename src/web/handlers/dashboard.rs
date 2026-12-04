@@ -3,6 +3,7 @@ use actix_web::web::{self, Data, Html};
 use actix_web::HttpRequest;
 use askama::Template;
 
+use crate::db::rbac::Permission;
 use crate::health::{self, ModsHealth, ServerHealth};
 use crate::server_detect::resolve_server_addr;
 use crate::spt::server::SptClient;
@@ -89,19 +90,24 @@ pub async fn server_partial(
 #[template(path = "partials/dashboard_mods.html")]
 struct DashboardModsTemplate {
     report: ModsHealth,
-    pending_count: usize,
+    pending_count: Option<usize>,
 }
 
 pub async fn mods_partial(state: Data<AppState>, req: HttpRequest) -> actix_web::Result<Html> {
-    require_auth(&req)?;
+    let user = require_auth(&req)?;
+    let can_read_queue = user.has_permission(Permission::QueueManage);
     let db = state.db.clone();
     let (installed_mods, pending_count, server_mod_ids, spt_names) = web::block(move || {
         let db = db.lock();
         let mods = db.list_mods()?;
-        let pending = db.list_pending_ops()?;
+        let pending_count = if can_read_queue {
+            Some(db.list_pending_ops()?.len())
+        } else {
+            None
+        };
         let server_ids = db.mods_with_server_files()?;
         let names = health::resolve_spt_names(&db, &server_ids);
-        Ok::<_, anyhow::Error>((mods, pending.len(), server_ids, names))
+        Ok::<_, anyhow::Error>((mods, pending_count, server_ids, names))
     })
     .await
     .map_err(WebError::from)?

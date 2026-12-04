@@ -21,7 +21,8 @@ pub async fn task_status_partial(
     req: HttpRequest,
     session: Session,
 ) -> actix_web::Result<Html> {
-    require_auth(&req)?;
+    let user = require_auth(&req)?;
+    require_permission(&user, Permission::QueueManage)?;
     let csrf_token = crate::web::csrf::get_or_create_token(&session);
     let tasks = state.tasks.task_views();
     let tmpl = TaskStatusTemplate { tasks, csrf_token };

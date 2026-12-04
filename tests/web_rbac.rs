@@ -1,8 +1,83 @@
+mod common;
+
+use actix_web::http::StatusCode;
+use common::TestAppBuilder;
+use spt_quartermaster::config::ConvoyConfig;
 use spt_quartermaster::db::rbac::Permission;
 use std::collections::HashSet;
 
 /// Validates that all permission strings used in templates via `user.can("...")`
 /// correspond to valid Permission enum variants. Catches typos at test time.
+#[actix_web::test]
+async fn workbench_only_child_is_reachable() {
+    let mut giver = TestAppBuilder::new()
+        .with_user("giver", "pass", "player")
+        .with_fika_installed()
+        .build()
+        .await;
+    {
+        let db = giver.db.lock();
+        db.create_role("give-only", "Give only", &[Permission::ItemsGive])
+            .unwrap();
+        let user = db.get_user_by_username("giver").unwrap().unwrap();
+        db.update_user_role(user.id, "give-only").unwrap();
+    }
+    giver.login_as("giver", "pass").await;
+    let giver_response = giver.get("/quma/").await;
+    assert_eq!(giver_response.status(), StatusCode::OK);
+    let giver_html =
+        String::from_utf8(actix_web::test::read_body(giver_response).await.to_vec()).unwrap();
+    assert!(
+        giver_html.contains("/quma/give-items") && !giver_html.contains("href=\"/quma/admin\"")
+    );
+    assert!(giver_html.contains("href=\"/quma/give-items\">Manage server"));
+
+    let mut convoy = TestAppBuilder::new()
+        .with_user("convoy", "pass", "player")
+        .build()
+        .await;
+    {
+        let db = convoy.db.lock();
+        db.create_role("convoy-only", "Convoy only", &[Permission::ConvoyManage])
+            .unwrap();
+        let user = db.get_user_by_username("convoy").unwrap().unwrap();
+        db.update_user_role(user.id, "convoy-only").unwrap();
+    }
+    convoy.set_convoy_config(Some(ConvoyConfig {
+        enabled: true,
+        ..ConvoyConfig::default()
+    }));
+    convoy.login_as("convoy", "pass").await;
+    let convoy_response = convoy.get("/quma/").await;
+    assert_eq!(convoy_response.status(), StatusCode::OK);
+    let convoy_html =
+        String::from_utf8(actix_web::test::read_body(convoy_response).await.to_vec()).unwrap();
+    assert!(convoy_html.contains("href=\"/quma/convoy\">Manage server"));
+
+    let mut settings = TestAppBuilder::new()
+        .with_user("settings", "pass", "player")
+        .with_fika_installed()
+        .build()
+        .await;
+    {
+        let db = settings.db.lock();
+        db.create_role(
+            "settings-only",
+            "Settings only",
+            &[Permission::SettingsManage],
+        )
+        .unwrap();
+        let user = db.get_user_by_username("settings").unwrap().unwrap();
+        db.update_user_role(user.id, "settings-only").unwrap();
+    }
+    settings.login_as("settings", "pass").await;
+    let settings_response = settings.get("/quma/").await;
+    assert_eq!(settings_response.status(), StatusCode::OK);
+    let settings_html =
+        String::from_utf8(actix_web::test::read_body(settings_response).await.to_vec()).unwrap();
+    assert!(settings_html.contains("href=\"/quma/headless\">Headless</a>"));
+}
+
 #[test]
 fn template_permission_strings_are_valid() {
     let valid_slugs: HashSet<&str> = Permission::ALL.iter().map(|p| p.as_str()).collect();

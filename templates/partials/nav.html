@@ -1,67 +1,57 @@
-{% import "partials/icons.html" as icons %}
 {% macro nav(active, user, csrf_token, nav) %}
-<div class="links">
-    <a href="/quma/"{% if active == "dashboard" %} class="active"{% endif %}>{% call icons::home() %}{% endcall %} Dashboard</a>
-    <a href="/quma/mods"{% if active == "mods" %} class="active"{% endif %}>{% call icons::package() %}{% endcall %} Mods</a>
-    <a href="/quma/stats"{% if active == "stats" %} class="active"{% endif %}>{% call icons::crosshair() %}{% endcall %} Stats</a>
-    <a href="/quma/profiles/{{ user.username }}"{% if active == "profile" %} class="active"{% endif %}>{% call icons::user() %}{% endcall %} Profile</a>
-    <a href="/quma/setup"{% if active == "setup" %} class="active"{% endif %}>{% call icons::download() %}{% endcall %} Setup</a>
-    <a href="/quma/notes"{% if active == "notes" %} class="active"{% endif %}>{% call icons::list() %}{% endcall %} Notes</a>
-    {% if nav.has_configs %}
-    <a href="/quma/configs"{% if active == "configs" %} class="active"{% endif %}>{% call icons::settings() %}{% endcall %} Configs</a>
-    {% endif %}
-    {% if user.can("server.control") || user.can("server.logs") || user.can("server.metrics") || user.can("users.manage") || user.can("settings.manage") || user.can("items.give") || (nav.svm_installed && user.can("svm.edit")) %}
-    <div class="nav-dropdown" id="admin-dropdown">
-        <button class="nav-dropdown-toggle{% if active == "logs" || active == "metrics" || active == "settings" || active == "admin" || active == "backups" || active == "convoy" || active == "svm" || active == "headless" || active == "give_items" %} active{% endif %}"
-                onclick="event.stopPropagation(); document.getElementById('admin-dropdown').classList.toggle('open')">
-            {% call icons::shield() %}{% endcall %} Admin ▾
-        </button>
-        <div class="nav-dropdown-menu">
-            {% if user.can("users.manage") %}
-            <a href="/quma/admin"{% if active == "admin" %} class="active"{% endif %}>Users & Invites</a>
+<a class="skip-link" href="#main-content">Skip to content</a>
+<button class="sidebar-toggle" type="button" aria-controls="signed-in-sidebar" aria-expanded="false">
+    Menu
+</button>
+<aside class="signed-in-sidebar" id="signed-in-sidebar" aria-label="Signed-in navigation">
+    <a class="brand" href="/quma/">Quartermaster</a>
+    <nav class="sidebar-nav" aria-label="Workspace navigation">
+        {% for section in nav.sections(user, active) %}
+        <section class="nav-section" aria-labelledby="nav-section-{{ loop.index }}">
+            {% if section.links.len() == 1 %}
+            <a class="nav-section-title" id="nav-section-{{ loop.index }}" href="{{ section.links[0].href }}">{{ section.label }}</a>
+            {% else %}
+            <p class="nav-section-title" id="nav-section-{{ loop.index }}">{{ section.label }}</p>
             {% endif %}
-            {% if user.can("server.logs") %}
-            <a href="/quma/logs"{% if active == "logs" %} class="active"{% endif %}>Logs</a>
-            {% endif %}
-            {% if user.can("server.metrics") %}
-            <a href="/quma/metrics"{% if active == "metrics" %} class="active"{% endif %}>Metrics</a>
-            {% endif %}
-            {% if user.can("settings.manage") %}
-            <a href="/quma/settings"{% if active == "settings" %} class="active"{% endif %}>Settings</a>
-            {% endif %}
-            {% if user.can("settings.manage") %}
-            <a href="/quma/admin/backups"{% if active == "backups" %} class="active"{% endif %}>Backups</a>
-            {% endif %}
-            {% if nav.convoy_enabled && user.can("convoy.manage") %}
-            <a href="/quma/convoy"{% if active == "convoy" %} class="active"{% endif %}>Convoy</a>
-            {% endif %}
-            {% if nav.svm_installed && (user.can("settings.manage") || user.can("svm.edit")) %}
-            <a href="/quma/svm"{% if active == "svm" %} class="active"{% endif %}>SVM Config</a>
-            {% endif %}
-            {% if nav.fika_installed && user.can("settings.manage") %}
-            <a href="/quma/headless"{% if active == "headless" %} class="active"{% endif %}>Headless</a>
-            {% endif %}
-            {% if nav.fika_installed && user.can("settings.manage") %}
-            <a href="/quma/settings/fika"{% if active == "fika_settings" %} class="active"{% endif %}>Fika Config</a>
-            {% endif %}
-            {% if nav.fika_installed && user.can("items.give") %}
-            <a href="/quma/give-items"{% if active == "give_items" %} class="active"{% endif %}>Give Items</a>
-            {% endif %}
-        </div>
+            <ul>
+                {% for link in section.links %}
+                <li><a href="{{ link.href }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endfor %}
+    </nav>
+    <div class="sidebar-account">
+        <p>{{ user.username }} <span>{{ user.role_display_name }}</span></p>
+        {% if user.has_password %}<a href="/quma/change-password">Change password</a>{% endif %}
+        <form method="post" action="/quma/logout">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-sm btn-outline">Log out</button>
+        </form>
     </div>
-    {% endif %}
-</div>
-<div class="user-info">
-    {{ user.username }} ({{ user.role_display_name }})
-    {% if user.has_password %}<a href="/quma/change-password" class="btn btn-sm btn-outline" style="margin-left:0.5rem">{% call icons::key() %}{% endcall %} Change Password</a>{% endif %}
-    <form method="post" action="/quma/logout" style="display:inline">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-sm btn-outline" style="margin-left:0.5rem">{% call icons::log_out() %}{% endcall %} Logout</button>
-    </form>
-</div>
+</aside>
 <script>
-document.addEventListener('click', function() {
-    document.getElementById('admin-dropdown')?.classList.remove('open');
-});
+(function() {
+    var toggle = document.querySelector('.sidebar-toggle');
+    var sidebar = document.getElementById('signed-in-sidebar');
+    if (!toggle || !sidebar) return;
+
+    function closeSidebar(returnFocus) {
+        sidebar.classList.remove('open');
+        toggle.setAttribute('aria-expanded', 'false');
+        if (returnFocus) toggle.focus();
+    }
+
+    toggle.addEventListener('click', function() {
+        var open = sidebar.classList.toggle('open');
+        toggle.setAttribute('aria-expanded', String(open));
+        if (!open) toggle.focus();
+    });
+    document.addEventListener('keydown', function(event) {
+        if (event.key === 'Escape' && sidebar.classList.contains('open')) {
+            closeSidebar(true);
+        }
+    });
+}());
 </script>
 {% endmacro %}

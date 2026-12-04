@@ -33,12 +33,14 @@
             {% endfor %}
         </td></tr>
         {% endif %}
+        {% if let Some(pending_count) = pending_count %}
         <tr><th>Queue</th><td>
-            {% if pending_count > 0 %}
+            {% if *pending_count > 0 %}
             <span class="badge badge-warning">{{ pending_count }} pending</span>
             {% else %}
             <span class="text-muted">Empty</span>
             {% endif %}
         </td></tr>
+        {% endif %}
     </table>
 </a>
