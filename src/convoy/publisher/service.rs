@@ -9,6 +9,29 @@ const STAMP_QUEUE: usize = 32;
 // Objects beyond this bound are retained and still count against storage.
 const MAX_RETIRED_HANDLES: usize = 64;
 
+fn warn_if_locks_missing(db_path: &Path) -> bool {
+    let present = crate::db::lock_audit::holds_sqlite_locks(db_path);
+    if present {
+        tracing::info!(
+            db_path = %db_path.display(),
+            locks_present = true,
+            parked_descriptors = crate::db::parked_descriptor_count(),
+            "SQLite database locks verified during publisher startup"
+        );
+    } else {
+        let mut shm = db_path.as_os_str().to_os_string();
+        shm.push("-shm");
+        tracing::error!(
+            db_path = %db_path.display(),
+            locks_present = false,
+            main_locks = ?crate::db::lock_audit::locks_held_on(db_path),
+            shm_locks = ?crate::db::lock_audit::locks_held_on(Path::new(&shm)),
+            "SQLite database locks missing during publisher startup"
+        );
+    }
+    present
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationStatus {
     Disabled,
@@ -120,6 +143,7 @@ impl Publisher {
         let capture_db = Database::open_read_only(&dirs.db_path())?;
         let writer = Database::open(&dirs.db_path())?;
         writer.conn().busy_timeout(Duration::ZERO)?;
+        warn_if_locks_missing(&dirs.db_path());
         let (stamps, queries) = mpsc::sync_channel::<StampReply>(STAMP_QUEUE);
         #[cfg(test)]
         let stamp_gate = dirs.root.join("stamp");
@@ -657,6 +681,10 @@ impl Worker {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lock_tripwire_tests.rs"]
+mod lock_tripwire_tests;
 
 #[cfg(test)]
 #[path = "promotion_tests.rs"]

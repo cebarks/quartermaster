@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Log startup verification of SQLite MAIN/SHM locks and the parked validation descriptor count; report missing locks without aborting the service.
+
 ### Breaking
 
 - Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
@@ -16,6 +20,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Prevent read-only database validation from silently releasing SQLite locks and allowing another process to remove a live WAL, which can cause database corruption. Preserve locks on refused opens as well as successful ones.
 - Submit exact SPT edition identifiers during invite registration: `Prepare To Escape`, `Edge Of Darkness`, and `Unheard` (#391).
 - Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.
