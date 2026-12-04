@@ -20,7 +20,6 @@ import uuid
 import zipfile
 
 CONFIG = json.loads(base64.b64decode('__QUMA_CONFIG_BASE64__'))
-CONFIG_SUFFIXES = {'.cfg', '.ini', '.json', '.jsonc', '.yaml', '.yml', '.toml', '.xml'}
 RESERVED = re.compile(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', re.I)
 MARGIN = 16 * 1024 * 1024
 
@@ -166,16 +165,16 @@ def archive_name(info):
     return '/'.join(components)
 
 
-def editable_config(name):
-    return name.lower().startswith('bepinex/config/') and Path(name).suffix.lower() in CONFIG_SUFFIXES
-
-
 def inspect_archive(archive, root):
     entries, seen, files = [], {}, set()
     for info in archive.infolist():
         name = archive_name(info)
         key = name.casefold()
         directory = info.is_dir() or stat.S_ISDIR(info.external_attr >> 16)
+        allowed = (any(required.startswith(name + '/') for required in CONFIG['required_files'])
+                   if directory else name in CONFIG['required_files'])
+        if not allowed:
+            raise ValueError('Non-Convoy ZIP entry is not permitted: ' + name)
         if key in seen:
             raise ValueError('Duplicate/case-colliding ZIP path: ' + name)
         seen[key] = directory
@@ -194,7 +193,7 @@ def inspect_archive(archive, root):
             raise ValueError('Instance ZIP is missing required client component: ' + required)
     total = sum(info.file_size for info, _, directory in entries if not directory)
     backups = sum((root / name).stat().st_size for _, name, directory in entries
-                  if not directory and (root / name).exists() and not editable_config(name))
+                  if not directory and (root / name).exists())
     runtime = prepare_client(root)
     settings_relative, settings_bytes, _ = launcher_update(root, runtime)
     settings_path = safe_target(root, settings_relative)
@@ -212,7 +211,7 @@ def download(destination, root):
     parsed = urlsplit(CONFIG['archive_url'])
     if parsed.scheme != 'https' and not (parsed.scheme == 'http' and parsed.hostname in ('127.0.0.1', '::1', 'localhost')):
         raise ValueError('Archive download requires HTTPS')
-    print('Downloading instance client pack (this can be several gigabytes)...', flush=True)
+    print('Downloading the server\'s installed Convoy build...', flush=True)
     request = Request(CONFIG['archive_url'], headers={'User-Agent': 'Quartermaster-Bootstrap'})
     with urlopen(request, timeout=60) as response:
         final = urlsplit(response.url)
@@ -291,12 +290,8 @@ def verify_installed(root, settings_relative):
 
 def apply_files(root, staged, settings_relative, settings_bytes, snapshot, temp):
     changes = []
-    preserved = []
     for name, incoming in staged:
         destination = safe_target(root, name)
-        if destination.exists() and editable_config(name):
-            preserved.append(name)
-            continue
         if destination.exists() and digest(destination) == digest(incoming):
             continue
         changes.append((name, incoming))
@@ -307,7 +302,7 @@ def apply_files(root, staged, settings_relative, settings_bytes, snapshot, temp)
     if not changes:
         verify_installed(root, settings_relative)
         print('Client files and launcher are already configured.')
-        return None, preserved
+        return None
     backup_parent = safe_target(root, '.quma-bootstrap-backups', directory=True)
     backup_parent.mkdir(mode=0o700, exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%dT%H%M%S-'), dir=backup_parent))
@@ -345,13 +340,13 @@ def apply_files(root, staged, settings_relative, settings_bytes, snapshot, temp)
         manifest['status'] = 'rolled_back'
         journal.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
         raise
-    return backup, preserved
+    return backup
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Configure an existing matching SPT client for ' + CONFIG['server_name'])
+    parser = argparse.ArgumentParser(description='Install Convoy into an existing matching SPT client for ' + CONFIG['server_name'])
     parser.add_argument('--spt-dir', type=Path, default=Path.cwd())
-    parser.add_argument('--archive', type=Path, help='Use an already downloaded instance client ZIP')
+    parser.add_argument('--archive', type=Path, help='Use an already downloaded Convoy-only ZIP (Convoy.dll and System.IO.Hashing.dll)')
     parser.add_argument('--yes', action='store_true', help='Apply an already-approved plan without prompting')
     parser.add_argument('--dry-run', '--check', action='store_true', help='Validate and print a plan without changing files')
     args = parser.parse_args()
@@ -367,7 +362,7 @@ def main():
     print('Instance: ' + CONFIG['server_name'] + ' (' + CONFIG['server_url'] + ')')
     print('Target: ' + str(root))
     print('Required SPT: ' + CONFIG['spt_version'] + '; EFT compatibility: ' + CONFIG['tarkov_version'])
-    print('Plan: install instance client mods; preserve existing editable configs; back up replaced files; merge launcher server.')
+    print('Plan: install only Convoy; back up replaced files; merge launcher server. Launch and approve in-game sync afterward.')
     if args.dry_run:
         print('Dry run: no files changed. Wine/Proton and game installation are not configured by this script.')
         return
@@ -382,7 +377,7 @@ def main():
             raise ValueError('Setup cancelled; no client files changed')
     with tempfile.TemporaryDirectory(prefix='.quma-bootstrap-stage-', dir=root) as temporary:
         temp = Path(temporary)
-        archive_path = args.archive.resolve(strict=True) if args.archive else temp / 'client-pack.zip'
+        archive_path = args.archive.resolve(strict=True) if args.archive else temp / 'convoy.zip'
         if not args.archive:
             download(archive_path, root)
         with zipfile.ZipFile(archive_path) as archive:
@@ -392,13 +387,13 @@ def main():
         current_snapshot = digest(settings_path) if settings_path.exists() else None
         if current_snapshot != snapshot or prepare_client(root) != runtime:
             raise ValueError('Client/launcher settings changed during setup; close the launcher and retry')
-        backup, preserved = apply_files(root, staged, settings_relative, settings_bytes, snapshot, temp)
-
-        print('Preserved editable configurations: ' + str(len(preserved)))
+        backup = apply_files(root, staged, settings_relative, settings_bytes, snapshot, temp)
         if backup:
             print('Backups: ' + str(backup))
     print('=== Setup Complete ===')
+    print('Convoy installed; server mods have not been synced yet.')
     print('Launch the existing SPT launcher and select ' + CONFIG['server_name'] + '.')
+    print('In game, approve Convoy sync and restart if requested.')
     print('Existing Wine/Proton configuration is unchanged; actual game startup is not tested by bootstrap.')
 
 

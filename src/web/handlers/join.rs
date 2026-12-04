@@ -14,9 +14,9 @@ pub(crate) const DEFAULT_SERVER_NAME: &str = "SPT Server";
 const SPT_EDITIONS: &[&str] = &[
     "Standard",
     "Left Behind",
-    "Prepare for Escape",
-    "Edge of Darkness",
-    "The Unheard Edition",
+    "Prepare To Escape",
+    "Edge Of Darkness",
+    "Unheard",
 ];
 
 #[derive(serde::Deserialize)]
@@ -428,8 +428,8 @@ pub async fn join_submit(
     }
 }
 
-/// Serve the full filtered client pack after validating the invite.
-pub async fn mod_archive(
+/// Serve only installed Convoy after validating the invite.
+pub async fn convoy_archive(
     query: web::Query<JoinQuery>,
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -454,9 +454,8 @@ pub async fn mod_archive(
         ));
     }
 
-    // The complete filtered instance pack contains Fika and dependencies too.
-    // Reuse setup's disk cache/Range behavior, while retaining invite validation.
-    let response = crate::web::handlers::setup::setup_mods_zip(state, req).await?;
+    // Share the restricted payload builder while retaining invite validation.
+    let response = crate::web::handlers::setup::setup_convoy_zip(state, req).await?;
     Ok(referrer_policy(response))
 }
 
@@ -505,7 +504,7 @@ pub async fn bootstrap_bash(
     let spt_server_url = build_spt_server_url(&external_url);
 
     let archive_url = format!(
-        "{}/quma/join/mods.zip?code={}",
+        "{}/quma/join/convoy.zip?code={}",
         external_url.trim_end_matches('/'),
         code
     );
@@ -568,7 +567,7 @@ pub async fn bootstrap_powershell(
     let spt_server_url = build_spt_server_url(&external_url);
 
     let archive_url = format!(
-        "{}/quma/join/mods.zip?code={}",
+        "{}/quma/join/convoy.zip?code={}",
         external_url.trim_end_matches('/'),
         code
     );
@@ -595,22 +594,37 @@ pub(crate) fn build_spt_server_url(external_url: &str) -> String {
     format!("https://{}", without_scheme)
 }
 
-pub(crate) fn build_mod_zip(
-    dirs: &crate::dirs::QumaDirs,
-    files: &[crate::db::mods::InstalledFile],
-) -> anyhow::Result<Vec<u8>> {
-    let cursor = crate::web::mod_zip_cache::build_mod_zip_to_writer(
-        dirs,
-        files,
-        std::io::Cursor::new(Vec::new()),
-        false,
-    )?;
-    Ok(cursor.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spt_editions_match_exact_registration_identifiers() {
+        assert_eq!(
+            SPT_EDITIONS,
+            &[
+                "Standard",
+                "Left Behind",
+                "Prepare To Escape",
+                "Edge Of Darkness",
+                "Unheard",
+            ]
+        );
+    }
+
+    #[test]
+    fn spt_editions_exclude_obsolete_display_names() {
+        for obsolete in [
+            "Prepare for Escape",
+            "Edge of Darkness",
+            "The Unheard Edition",
+        ] {
+            assert!(
+                !SPT_EDITIONS.contains(&obsolete),
+                "obsolete edition: {obsolete}"
+            );
+        }
+    }
 
     #[test]
     fn build_spt_server_url_normalizes_external_url() {
@@ -639,51 +653,5 @@ mod tests {
             result, "https://",
             "empty input produces invalid URL — callers must guard"
         );
-    }
-
-    #[test]
-    fn build_mod_zip_rejects_path_traversal() {
-        let spt_dir = tempfile::tempdir().unwrap();
-        let secret = spt_dir.path().join("../secret.txt");
-        std::fs::write(&secret, b"sensitive data").unwrap();
-
-        let files = vec![crate::db::mods::InstalledFile {
-            id: 0,
-            mod_id: Some(1),
-            addon_id: None,
-            file_path: "../secret.txt".to_string(),
-            file_hash: None,
-            file_size: None,
-            source: "archive".to_string(),
-            legacy_pending: false,
-        }];
-
-        let dirs = crate::dirs::QumaDirs::from_legacy(spt_dir.path().to_path_buf());
-        let zip_bytes = build_mod_zip(&dirs, &files).unwrap();
-        let reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
-        assert_eq!(reader.len(), 0, "traversal path should be skipped");
-
-        std::fs::remove_file(&secret).ok();
-    }
-
-    #[test]
-    fn build_mod_zip_rejects_absolute_path() {
-        let spt_dir = tempfile::tempdir().unwrap();
-
-        let files = vec![crate::db::mods::InstalledFile {
-            id: 0,
-            mod_id: Some(1),
-            addon_id: None,
-            file_path: "/etc/passwd".to_string(),
-            file_hash: None,
-            file_size: None,
-            source: "archive".to_string(),
-            legacy_pending: false,
-        }];
-
-        let dirs = crate::dirs::QumaDirs::from_legacy(spt_dir.path().to_path_buf());
-        let zip_bytes = build_mod_zip(&dirs, &files).unwrap();
-        let reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
-        assert_eq!(reader.len(), 0, "absolute path should be skipped");
     }
 }

@@ -46,16 +46,10 @@ pub fn staging_tempdir(dirs: &QumaDirs) -> Result<tempfile::TempDir> {
     tempfile::tempdir_in(&staging_root).context("failed to create staging tempdir")
 }
 
-/// Remove leftover staging tempdirs from a previous crash.
-/// Safe to call on startup — nothing should be actively staging yet.
-pub fn cleanup_staging(dirs: &QumaDirs) {
-    let staging_root = dirs.staging_dir();
-    if let Ok(entries) = std::fs::read_dir(&staging_root) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
+/// Defer cleanup of unowned staging directories. Another process may still be
+/// downloading before acquiring transition ownership, or need crash evidence.
+/// Normal staging tempdirs clean themselves up when their owning job finishes.
+pub fn cleanup_staging(_dirs: &QumaDirs) {}
 
 /// A "client file" is anything that belongs in the game client install —
 /// everything EXCEPT server-side mods (`SPT/user/mods/`) and BepInEx config
@@ -362,6 +356,7 @@ pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> 
 /// passes its new download URL as `source_url` instead.
 #[allow(clippy::too_many_arguments)]
 pub fn update_mod_from_archive(
+    prepared: &crate::server_transition::PreparedUpdate,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
@@ -371,6 +366,7 @@ pub fn update_mod_from_archive(
     archive_path: &Path,
     source_url: Option<&str>,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     tracing::info!(
         mod_db_id,
         version = version_str,
@@ -417,6 +413,7 @@ pub fn update_mod_from_archive(
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_addon_from_archive(
+    prepared: &crate::server_transition::PreparedUpdate,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
@@ -426,6 +423,7 @@ pub fn update_addon_from_archive(
     mod_version_constraint: Option<&str>,
     archive_path: &Path,
 ) -> Result<()> {
+    prepared.validate(dirs)?;
     tracing::info!(
         addon_db_id,
         version = version_str,
@@ -484,6 +482,7 @@ pub fn update_addon_from_archive(
 /// [`crate::spt::mods::extract_mod`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_mod_update(
+    prepared: crate::server_transition::PreparedUpdate,
     db: Arc<parking_lot::Mutex<Database>>,
     dirs: QumaDirs,
     config: crate::config::Config,
@@ -492,6 +491,34 @@ pub async fn apply_mod_update(
     mod_db_id: i64,
     version_id: i64,
     version_str: String,
+) -> Result<()> {
+    apply_mod_update_with_swap(
+        prepared,
+        db,
+        dirs,
+        config,
+        staging_path,
+        extracted,
+        mod_db_id,
+        version_id,
+        version_str,
+        move_staged_files,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_mod_update_with_swap(
+    prepared: crate::server_transition::PreparedUpdate,
+    db: Arc<parking_lot::Mutex<Database>>,
+    dirs: QumaDirs,
+    config: crate::config::Config,
+    staging_path: PathBuf,
+    extracted: Vec<ExtractedFile>,
+    mod_db_id: i64,
+    version_id: i64,
+    version_str: String,
+    swap: impl FnOnce(&Path, &Path, &[ExtractedFile]) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     // Serialize file metadata for the pending_updates marker
     let new_files_json =
@@ -503,7 +530,11 @@ pub async fn apply_mod_update(
     let config_backup = config;
     let version_str_step1 = version_str.clone();
     let new_files_json_step1 = new_files_json;
+    prepared.validate(&dirs)?;
+    let ownership = prepared.clone();
     let (old_paths, pending_id, is_disabled) = actix_web::web::block(move || {
+        ownership.validate(&dirs_backup)?;
+        let _svm = ownership.svm().map(|s| s.write());
         let db = db_step1.lock();
         crate::backup::auto_backup_mod(
             &db,
@@ -539,9 +570,12 @@ pub async fn apply_mod_update(
     // Copy new files first, then delete stale-only old files. If copying
     // fails partway, old files that weren't overwritten remain intact.
     let dirs_fs = dirs.clone();
+    let ownership = prepared.clone();
     let extracted = actix_web::web::block(move || {
+        ownership.validate(&dirs_fs)?;
+        let _svm = ownership.svm().map(|s| s.write());
         let effective_root = resolve_mod_root(&dirs_fs, is_disabled);
-        move_staged_files(&staging_path, &effective_root, &extracted)?;
+        swap(&staging_path, &effective_root, &extracted)?;
         remove_stale_files(&effective_root, old_paths, &extracted)?;
         Ok::<_, anyhow::Error>(extracted)
     })
@@ -552,6 +586,7 @@ pub async fn apply_mod_update(
     let result = actix_web::web::block(move || {
         let db = db_step3.lock();
         let tx = db.begin_transaction()?;
+        let _ownership = prepared;
         db.delete_files_for_mod(mod_db_id)?;
         record_extracted_files(&db, mod_db_id, &extracted)?;
         db.update_mod(mod_db_id, version_id, &version_str)?;
@@ -592,6 +627,7 @@ pub async fn apply_mod_update(
 #[allow(dead_code)] // Used in Task 7
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_addon_update(
+    prepared: crate::server_transition::PreparedUpdate,
     db: Arc<parking_lot::Mutex<Database>>,
     dirs: QumaDirs,
     config: crate::config::Config,
@@ -613,7 +649,11 @@ pub async fn apply_addon_update(
     let config_backup = config;
     let version_str_step1 = version_str.clone();
     let new_files_json_step1 = new_files_json;
+    prepared.validate(&dirs)?;
+    let ownership = prepared.clone();
     let (old_paths, pending_id, _parent_mod_id, is_disabled) = actix_web::web::block(move || {
+        ownership.validate(&dirs_backup)?;
+        let _svm = ownership.svm().map(|s| s.write());
         let db = db_step1.lock();
         let addon = db
             .get_addon(addon_db_id)?
@@ -654,7 +694,10 @@ pub async fn apply_addon_update(
     // Copy new files first, then delete stale-only old files. If copying
     // fails partway, old files that weren't overwritten remain intact.
     let dirs_fs = dirs;
+    let ownership = prepared.clone();
     let extracted = actix_web::web::block(move || {
+        ownership.validate(&dirs_fs)?;
+        let _svm = ownership.svm().map(|s| s.write());
         let effective_root = resolve_mod_root(&dirs_fs, is_disabled);
         move_staged_files(&staging_path, &effective_root, &extracted)?;
         remove_stale_files(&effective_root, old_paths, &extracted)?;
@@ -667,6 +710,7 @@ pub async fn apply_addon_update(
     let result = actix_web::web::block(move || {
         let db = db_step3.lock();
         let tx = db.begin_transaction()?;
+        let _ownership = prepared;
         db.delete_files_for_addon(addon_db_id)?;
         record_extracted_addon_files(&db, addon_db_id, &extracted)?;
         db.update_addon(
@@ -709,7 +753,12 @@ pub async fn apply_addon_update(
 ///
 /// This should be called once during server startup, before the HTTP server begins
 /// accepting requests.
-pub fn recover_pending_updates(db: &Database, dirs: &QumaDirs) -> Result<()> {
+pub fn recover_pending_updates(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
     let pending = db.list_pending_updates()?;
     if pending.is_empty() {
         return Ok(());
@@ -721,21 +770,16 @@ pub fn recover_pending_updates(db: &Database, dirs: &QumaDirs) -> Result<()> {
     );
 
     for record in &pending {
-        if let Err(e) = recover_single_update(db, dirs, record) {
-            tracing::error!(
-                pending_id = record.id,
-                mod_db_id = record.mod_db_id,
-                error = %e,
-                "failed to recover pending update — manual intervention may be needed"
-            );
-        }
+        recover_single_update(db, dirs, record).with_context(|| {
+            format!("failed to recover pending update {}; preserve recovery evidence and resolve the error before retrying startup", record.id)
+        })?;
     }
 
     Ok(())
 }
 
 /// Count how many files from `new_files` exist on disk under `spt_dir` with
-/// correct SHA256 hashes. Used by recovery to determine update completion state.
+/// correct XXH3-128 hashes. Used by recovery to determine update completion state.
 fn count_verified_files(root: &Path, new_files: &[ExtractedFile]) -> usize {
     let mut verified = 0usize;
     for file in new_files {
@@ -1094,16 +1138,33 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
     }
 }
 
-/// One-time migration: convert mods disabled under the old `.disabled` suffix
-/// scheme to the new stash-directory scheme. Idempotent — safe to call on
-/// every startup.
+/// Legacy standalone migration, retaining its disabled-mod prerequisite.
+/// Addon-only migration is available only to prepared web/serve startup.
 pub fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
+    migrate_disabled_to_stash_inner(db, dirs, false)
+}
+
+/// Migrate legacy disabled files, including addon-only installations, while
+/// startup owns a prepared stopped runtime. The caller retains SVM/DB ordering.
+pub(crate) fn migrate_disabled_to_stash_prepared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    migrate_disabled_to_stash_inner(db, dirs, true)
+}
+
+fn migrate_disabled_to_stash_inner(
+    db: &Database,
+    dirs: &QumaDirs,
+    include_addon_only: bool,
+) -> Result<()> {
     let all_mods = db.list_mods()?;
     let disabled_mods: Vec<_> = all_mods.into_iter().filter(|m| m.disabled).collect();
-    if disabled_mods.is_empty() {
+    if disabled_mods.is_empty() && !include_addon_only {
         return Ok(());
     }
-
     let stash = dirs.disabled_dir();
 
     for m in &disabled_mods {
@@ -1684,6 +1745,51 @@ pub async fn resolve_and_install_deps(
     forge_mod_id: i64,
     selected_version: &crate::forge::models::ForgeVersion,
 ) -> Result<(Vec<i64>, Vec<crate::forge::models::DependencyNode>)> {
+    resolve_and_install_deps_inner(
+        None,
+        forge,
+        db,
+        dirs,
+        config,
+        forge_mod_id,
+        selected_version,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_and_install_deps_for_update(
+    prepared: crate::server_transition::PreparedUpdate,
+    forge: &crate::forge::client::ForgeClient,
+    db: &Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    forge_mod_id: i64,
+    selected_version: &crate::forge::models::ForgeVersion,
+) -> Result<(Vec<i64>, Vec<crate::forge::models::DependencyNode>)> {
+    prepared.validate(dirs)?;
+    resolve_and_install_deps_inner(
+        Some(prepared),
+        forge,
+        db,
+        dirs,
+        config,
+        forge_mod_id,
+        selected_version,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_and_install_deps_inner(
+    prepared: Option<crate::server_transition::PreparedUpdate>,
+    forge: &crate::forge::client::ForgeClient,
+    db: &Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    forge_mod_id: i64,
+    selected_version: &crate::forge::models::ForgeVersion,
+) -> Result<(Vec<i64>, Vec<crate::forge::models::DependencyNode>)> {
     let dep_nodes = forge
         .get_dependencies(
             &[(&forge_mod_id.to_string(), &selected_version.version)],
@@ -1737,22 +1843,29 @@ pub async fn resolve_and_install_deps(
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("no download link for {} v{}", dep.name, dep.version))?;
 
-        let db_id = crate::cli::install::download_and_install_with_arc(
-            forge,
-            db,
-            dirs,
-            config,
-            &crate::cli::install::ModInstallParams {
-                forge_mod_id: dep.mod_id,
-                forge_version_id: dep.version_id,
-                download_url: link,
-                name: &dep.name,
-                slug: dep.slug.as_deref(),
-                version: &dep.version,
-                guid: dep.guid.as_deref(),
-            },
-        )
-        .await?;
+        let params = crate::cli::install::ModInstallParams {
+            forge_mod_id: dep.mod_id,
+            forge_version_id: dep.version_id,
+            download_url: link,
+            name: &dep.name,
+            slug: dep.slug.as_deref(),
+            version: &dep.version,
+            guid: dep.guid.as_deref(),
+        };
+        let db_id = if let Some(prepared) = &prepared {
+            crate::cli::install::download_and_install_for_update_with_arc(
+                prepared.clone(),
+                forge,
+                db,
+                dirs,
+                config,
+                &params,
+            )
+            .await?
+        } else {
+            crate::cli::install::download_and_install_with_arc(forge, db, dirs, config, &params)
+                .await?
+        };
 
         tracing::info!(
             dep.mod_id,
@@ -2023,6 +2136,140 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn runtime_update_cancelled_waiter_keeps_lock_until_blocking_swap_finishes() {
+        let root = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let config = Config {
+            server_port: Some(1),
+            ..Config::default()
+        };
+        let db = Database::open_in_memory().unwrap();
+        let old = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"old")]);
+        let id = install_mod_from_archive(&InstallRequest {
+            db: &db,
+            dirs: &dirs,
+            config: &config,
+            forge_mod_id: Some(100),
+            version_id: Some(200),
+            name: "TestMod",
+            slug: None,
+            version: "1",
+            archive_path: old.path(),
+            source: ModSource::Forge,
+            source_url: None,
+            guid: None,
+        })
+        .unwrap();
+        let new = create_test_zip(&[("SPT/user/mods/TestMod/package.json", b"new")]);
+        let staging = staging_tempdir(&dirs).unwrap();
+        let extracted = crate::spt::mods::extract_mod_for_layout(
+            new.path(),
+            staging.path(),
+            crate::spt::layout::detect_layout(&dirs.spt_server).unwrap(),
+        )
+        .unwrap();
+        let guard = crate::server_transition::acquire(&dirs).await.unwrap();
+        let svm = Arc::new(parking_lot::RwLock::new(None));
+        let prepared = crate::server_transition::prepare_update(
+            guard,
+            &config,
+            &dirs,
+            None,
+            Some(svm.clone()),
+        )
+        .await
+        .unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        let observed_svm = svm.clone();
+        let observed_db = db.clone();
+        let observed_dirs = dirs.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = tokio::spawn(apply_mod_update_with_swap(
+            prepared,
+            db.clone(),
+            dirs.clone(),
+            config,
+            staging.path().into(),
+            extracted,
+            id,
+            201,
+            "2".into(),
+            move |staging, root, files| {
+                assert!(
+                    crate::server_transition::TransitionGuard::try_acquire(&observed_dirs).is_err()
+                );
+                assert!(
+                    observed_svm.try_write().is_none(),
+                    "filesystem swap retains existing SVM exclusion"
+                );
+                let db = observed_db
+                    .try_lock()
+                    .expect("no DB guard across filesystem swap");
+                assert_eq!(
+                    db.list_pending_updates().unwrap().len(),
+                    1,
+                    "marker precedes replacement"
+                );
+                assert_eq!(db.get_mod(id).unwrap().unwrap().version, "1");
+                drop(db);
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                move_staged_files(staging, root, files)
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(crate::server_transition::TransitionGuard::try_acquire(&dirs).is_err());
+        assert_eq!(
+            std::fs::read(
+                dirs.mod_overlay()
+                    .join("SPT/user/mods/TestMod/package.json")
+            )
+            .unwrap(),
+            b"old"
+        );
+        let lock_path = dirs.root.join(".quma-server-transition.lock");
+        let observer = tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            file.lock().unwrap();
+        });
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), observer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(
+                dirs.mod_overlay()
+                    .join("SPT/user/mods/TestMod/package.json")
+            )
+            .unwrap(),
+            b"new"
+        );
+        assert_eq!(db.lock().get_mod(id).unwrap().unwrap().version, "1");
+        assert_eq!(
+            db.lock().list_pending_updates().unwrap().len(),
+            1,
+            "cancelled commit remains recoverable"
+        );
+        assert!(
+            svm.try_write().is_some(),
+            "refresh can run outside SVM write ownership"
+        );
+    }
+
     #[test]
     fn update_uses_staging_so_failure_preserves_old_files() {
         let spt_dir = setup_spt_dir();
@@ -2053,6 +2300,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_file.ts", b"new"),
         ]);
         update_mod_from_archive(
+            &crate::server_transition::test_prepared(&dirs),
             &db,
             &dirs,
             &Config::default(),
@@ -2119,6 +2367,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_only.ts", b"new content"),
         ]);
         update_mod_from_archive(
+            &crate::server_transition::test_prepared(&dirs),
             &db,
             &dirs,
             &Config::default(),
@@ -2597,7 +2846,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should now reflect v2
         let m = db.get_mod(db_id).unwrap().unwrap();
@@ -2658,7 +2908,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // DB should still say v1
         let m = db.get_mod(db_id).unwrap().unwrap();
@@ -2679,7 +2930,8 @@ mod tests {
             .unwrap();
 
         // Run recovery — should not error
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // Marker should be cleared
         assert!(db.list_pending_updates().unwrap().is_empty());
@@ -2742,7 +2994,8 @@ mod tests {
         .unwrap();
 
         // Run recovery
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
 
         // The partially-copied new_a.ts (not in old set) should be deleted
         assert!(!spt_dir.path().join(new_file_a_path).exists());
@@ -2762,7 +3015,8 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
 
         // Should succeed with nothing to do
-        recover_pending_updates(&db, &dirs).unwrap();
+        let prepared = crate::server_transition::test_prepared(&dirs);
+        recover_pending_updates(&prepared, &db, &dirs).unwrap();
         assert!(db.list_pending_updates().unwrap().is_empty());
     }
 
@@ -2832,6 +3086,51 @@ mod tests {
             .exists());
         // DB record gone
         assert!(db.get_mod(db_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn standalone_migration_leaves_addon_only_install_untouched() {
+        // Removing the standalone disabled-mod prerequisite would rename these
+        // bytes and rewrite the tracked path without lifecycle preparation.
+        for layout in ["SPT", "SPT_Runtime"] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let db = Database::open_in_memory().unwrap();
+            let parent = db
+                .insert_mod(
+                    Some(9002),
+                    Some(1),
+                    "Parent",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let addon = db
+                .insert_addon(9003, parent, 1, "Addon", None, "1", None)
+                .unwrap();
+            db.set_addon_disabled(addon, true).unwrap();
+            let old = format!("{layout}/user/mods/Addon.disabled/config.json");
+            let target = dirs.spt_server.join(&old);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"old").unwrap();
+            db.insert_addon_file(addon, &old, Some(&"a".repeat(32)), Some(3))
+                .unwrap();
+            migrate_disabled_to_stash(&db, &dirs).unwrap();
+            assert_eq!(std::fs::read(target).unwrap(), b"old");
+            assert!(!dirs
+                .disabled_dir()
+                .join(format!("{layout}/user/mods/Addon/config.json"))
+                .exists());
+            let files = db.get_files_for_addon(addon).unwrap();
+            assert_eq!(files[0].file_path, old);
+            assert_eq!(
+                files[0].file_hash.as_deref(),
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+        }
     }
 
     #[test]
@@ -2960,6 +3259,7 @@ mod tests {
             ("SPT/user/mods/TestMod/new_file.ts", b"new"),
         ]);
         update_mod_from_archive(
+            &crate::server_transition::test_prepared(&dirs),
             &db,
             &dirs,
             &Config::default(),

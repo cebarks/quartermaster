@@ -58,7 +58,7 @@ prevents outside-installation reads independently of that classification prerequ
 - **Mod requests** — Players can request mods; admins review and approve with a voting system
 - **Mod enable/disable** — Toggle mods on and off without uninstalling
 - **Backup/restore** — Per-mod and full snapshots of mod files, profiles, and config with CLI and web UI support
-- **Join page** — Client bootstrapping with mod archive download and setup scripts
+- **Join page** — Convoy-only client bootstrap scripts for existing matching SPT/BepInEx installations; launch SPT, approve in-game mod sync, and restart if requested (see [Player Client Bootstrap](USAGE.md#player-client-bootstrap))
 - **Give Items** — Admin tool to send items to players via the Fika API
 - **Fika settings** — Edit Fika server configuration (fika.jsonc) from the web UI
 - **Mod config management** — Git-backed config history with diff viewer
@@ -115,7 +115,21 @@ Options:
   -V, --version              Print version
 ```
 
-Mods can be referenced by name, Forge slug, or numeric Forge ID. Use `--force` on install/update/remove to bypass the change queue and apply immediately.
+Mods can be referenced by name, Forge slug, or numeric Forge ID. `--force` bypasses queue admission, but never authorizes updating beneath an active server or mounted runtime.
+
+### Safe server-runtime updates
+
+Updates (including update-triggered dependencies and queued updates) share installation-scoped ownership with CLI/web Start, Stop, and Restart. A competing operation fails fast with a busy error; retry after the current operation finishes. Slow dependency downloads can extend this busy window. Different installations remain independent.
+
+For a managed server, Quartermaster inspects the container again before applying an update. It refuses running or unknown states. A stopped container can still have a mounted runtime: Quartermaster automatically unmounts it before any update backup, pending marker, dependency installation, or file replacement, and leaves it unmounted until the next Start/Restart. Required unmount failure stops the operation; it does not continue to drain the queue or start the server.
+
+`quma server recreate` creates a stopped replacement before any configured automatic queue drain. Failed creation or runtime preparation preserves pending operations and their archives; recreation does not start the replacement.
+
+Without a managed container, a failed HTTP ping does **not** authorize automatic unmount. Mounted-runtime updates are refused: stop the server and explicitly unmount its runtime first. Already-unmounted and flat legacy installations retain best-effort HTTP running detection. Quartermaster's lock coordinates its own operations, not external container or mount commands. Successfully installed dependencies are retained if the later parent update fails.
+
+Addon-only legacy disabled-file migration is enabled only during guarded web/serve startup; standalone CLI migration retains its existing disabled-mod prerequisite.
+
+Interrupted-update recovery and necessary legacy disabled-file migration run before auto-start and before the dashboard accepts requests, using the same runtime safety checks and transition ownership. If recovery is busy, container state is active/unknown, or preparation/unmount fails, startup reports the blocker and keeps pending markers and staging for retry. Safely stop the managed server (or stop and explicitly unmount an unmanaged runtime), resolve any inspection/unmount error, then retry `quma serve`. Auto-start never bypasses recovery or a required mount failure. With no pending repair or migration, starting the dashboard does not stop or unmount a running server. Unowned staging directories are left in place because another CLI process may still be downloading; retain recovery evidence and remove abandoned staging only after confirming no process needs it.
 
 ### Headless mod exclusions
 

@@ -1122,11 +1122,11 @@ fn i1_later_unowned_native_mask_is_not_consumed() {
     let upper = Scope::open(&f.dirs.headless_upper(1)).unwrap();
     let id = upper.identity(Path::new(REL)).unwrap();
     assert!(id.is_some());
-    assert!(f
-        .apply()
-        .unwrap_err()
-        .to_string()
-        .contains("unowned restoration mask"));
+    let error = f.apply().unwrap_err();
+    assert!(
+        error.to_string().contains("unowned restoration mask"),
+        "unexpected reconciliation error: {error:#}"
+    );
     assert_eq!(upper.identity(Path::new(REL)).unwrap(), id);
     assert_eq!(f.visible(), None);
 }

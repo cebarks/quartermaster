@@ -25,21 +25,42 @@ fn embedded_bootstrap_config(script: &str) -> serde_json::Value {
     .unwrap()
 }
 
+fn seed_bootstrap_convoy(app: &common::TestApp) {
+    let db = app.db.lock();
+    let id = db
+        .get_mod_by_forge_id(2806)
+        .unwrap()
+        .map(|m| m.id)
+        .unwrap_or_else(|| {
+            db.insert_mod(Some(2806), None, "Convoy", None, "1", "forge", None, None)
+                .unwrap()
+        });
+    for path in [
+        "BepInEx/plugins/Convoy/Convoy.dll",
+        "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
+    ] {
+        db.insert_file(id, path, None, None).unwrap();
+        let target = app.dirs().spt_server.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, b"convoy fixture").unwrap();
+    }
+}
+
 #[actix_web::test]
 async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
     for (path, archive_path, authenticated) in [
         (
             "/quma/join/bootstrap.sh?code=quma-bootstrap-contract",
-            "/quma/join/mods.zip?code=quma-bootstrap-contract",
+            "/quma/join/convoy.zip?code=quma-bootstrap-contract",
             false,
         ),
         (
             "/quma/join/bootstrap.ps1?code=quma-bootstrap-contract",
-            "/quma/join/mods.zip?code=quma-bootstrap-contract",
+            "/quma/join/convoy.zip?code=quma-bootstrap-contract",
             false,
         ),
-        ("/quma/setup/bootstrap.sh", "/quma/setup/mods.zip", true),
-        ("/quma/setup/bootstrap.ps1", "/quma/setup/mods.zip", true),
+        ("/quma/setup/bootstrap.sh", "/quma/setup/convoy.zip", true),
+        ("/quma/setup/bootstrap.ps1", "/quma/setup/convoy.zip", true),
     ] {
         let mut app = TestAppBuilder::new()
             .with_user("bootstrap-player", "fixture-password-123", "player")
@@ -48,6 +69,7 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
             .with_external_url("https://client.example.test:9190")
             .build()
             .await;
+        seed_bootstrap_convoy(&app);
         if authenticated {
             assert_eq!(app.get(path).await.status(), StatusCode::SEE_OTHER);
             app.login_as("bootstrap-player", "fixture-password-123")
@@ -65,77 +87,74 @@ async fn client_bootstrap_routes_embed_instance_contract_and_keep_auth() {
         );
         assert_eq!(config["spt_version"], "3.10.0");
         assert_eq!(config["tarkov_version"], "0.16.0.xxxxx");
-        assert!(config["required_files"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("BepInEx/plugins/Convoy/Convoy.dll")));
+        assert_eq!(
+            config["required_files"],
+            serde_json::json!([
+                "BepInEx/plugins/Convoy/Convoy.dll",
+                "BepInEx/plugins/Convoy/System.IO.Hashing.dll"
+            ])
+        );
         assert!(!script.contains("wine Fika-Installer.exe"));
         assert!(!script.contains("Invoke-WebRequest -Uri $FikaInstallerUrl"));
     }
 }
 
 #[actix_web::test]
-async fn invite_archive_contains_full_filtered_instance_pack_cold_and_cached() {
+async fn invite_archive_contains_only_convoy_on_repeated_requests() {
     use std::io::Read;
-    for cached in [false, true] {
-        let mut app = TestAppBuilder::new()
-            .with_nested_layout()
-            .with_invite("quma-fullpack", None)
-            .with_mod(2806, "Convoy", "0.6.1")
-            .with_mod(999001, "Fika client fixture", "2.4.6")
-            .build()
-            .await;
-        for (forge, relative, data) in [
-            (
-                2806,
-                "BepInEx/plugins/Convoy/Convoy.dll",
-                b"convoy fixture".as_slice(),
-            ),
-            (
-                999001,
-                "BepInEx/plugins/Fika/Fika.Core.dll",
-                b"fika fixture".as_slice(),
-            ),
-            (
-                999001,
-                "SPT_Runtime/user/profiles/never-export.json",
-                b"private fixture".as_slice(),
-            ),
-        ] {
-            let destination = app.dirs().mod_overlay().join(relative);
-            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::write(destination, data).unwrap();
-            let db = app.db.lock();
-            let id = db.get_mod_by_forge_id(forge).unwrap().unwrap().id;
-            db.insert_file(id, relative, None, None).unwrap();
-        }
-        if cached {
-            let warmup = app.get("/quma/setup/mods.zip").await;
-            assert_eq!(warmup.status(), StatusCode::OK);
-            let bytes = actix_web::test::read_body(warmup).await;
-            let cache = app
-                .dirs()
-                .spt_server
-                .join("quartermaster-cache/all-mods.zip");
-            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-            std::fs::write(cache, bytes).unwrap();
-        }
-        let response = app.get("/quma/join/mods.zip?code=quma-fullpack").await;
+    let mut app = TestAppBuilder::new()
+        .with_nested_layout()
+        .with_invite("quma-fullpack", None)
+        .with_mod(2806, "Convoy", "0.6.1")
+        .with_mod(999001, "Fika client fixture", "2.4.6")
+        .build()
+        .await;
+    for (forge, relative, data) in [
+        (
+            2806,
+            "BepInEx/plugins/Convoy/Convoy.dll",
+            b"convoy fixture".as_slice(),
+        ),
+        (
+            2806,
+            "BepInEx/plugins/Convoy/System.IO.Hashing.dll",
+            b"hashing fixture".as_slice(),
+        ),
+        (
+            999001,
+            "BepInEx/plugins/Fika/Fika.Core.dll",
+            b"fika fixture".as_slice(),
+        ),
+        (
+            999001,
+            "SPT_Runtime/user/profiles/never-export.json",
+            b"private fixture".as_slice(),
+        ),
+    ] {
+        let destination = app.dirs().mod_overlay().join(relative);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::write(destination, data).unwrap();
+        let db = app.db.lock();
+        let id = db.get_mod_by_forge_id(forge).unwrap().unwrap().id;
+        db.insert_file(id, relative, None, None).unwrap();
+    }
+    for _ in 0..2 {
+        let response = app.get("/quma/join/convoy.zip?code=quma-fullpack").await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = actix_web::test::read_body(response).await;
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(
             archive.len(),
             2,
-            "invite must include the complete client pack, never runtime profiles"
+            "invite must include only the two Convoy DLLs"
         );
         let mut data = String::new();
         archive
-            .by_name("BepInEx/plugins/Fika/Fika.Core.dll")
+            .by_name("BepInEx/plugins/Convoy/System.IO.Hashing.dll")
             .unwrap()
             .read_to_string(&mut data)
             .unwrap();
-        assert_eq!(data, "fika fixture");
+        assert_eq!(data, "hashing fixture");
     }
 }
 
@@ -222,16 +241,16 @@ async fn join_page_has_referrer_policy_header() {
 async fn mod_archive_requires_invite_code() {
     let mut app = TestAppBuilder::new().build().await;
 
-    let resp = app.get("/quma/join/mods.zip").await;
+    let resp = app.get("/quma/join/convoy.zip").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[actix_web::test]
-async fn review_two_join_and_setup_fallback_export_overlay_only_files() {
+async fn join_and_setup_export_overlay_only_convoy_files() {
     use std::io::Read;
     for endpoint in [
-        "/quma/join/mods.zip?code=quma-testcode1",
-        "/quma/setup/mods.zip",
+        "/quma/join/convoy.zip?code=quma-testcode1",
+        "/quma/setup/convoy.zip",
     ] {
         let mut app = TestAppBuilder::new()
             .with_nested_layout()
@@ -240,10 +259,14 @@ async fn review_two_join_and_setup_fallback_export_overlay_only_files() {
             .build()
             .await;
         for (root, name, contents) in [
-            (app.dirs().runtime_upper(), "upper.dll", "upper data"),
-            (app.dirs().mod_overlay(), "mod.dll", "mod data"),
+            (app.dirs().runtime_upper(), "Convoy.dll", "upper data"),
+            (
+                app.dirs().mod_overlay(),
+                "System.IO.Hashing.dll",
+                "mod data",
+            ),
         ] {
-            let relative = format!("BepInEx/plugins/{name}");
+            let relative = format!("BepInEx/plugins/Convoy/{name}");
             let path = root.join(&relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
@@ -256,10 +279,13 @@ async fn review_two_join_and_setup_fallback_export_overlay_only_files() {
         let bytes = actix_web::test::read_body(response).await;
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(archive.len(), 2);
-        for (name, expected) in [("upper.dll", "upper data"), ("mod.dll", "mod data")] {
+        for (name, expected) in [
+            ("Convoy.dll", "upper data"),
+            ("System.IO.Hashing.dll", "mod data"),
+        ] {
             let mut contents = String::new();
             archive
-                .by_name(&format!("BepInEx/plugins/{name}"))
+                .by_name(&format!("BepInEx/plugins/Convoy/{name}"))
                 .unwrap()
                 .read_to_string(&mut contents)
                 .unwrap();
@@ -275,7 +301,7 @@ async fn mod_archive_returns_503_when_no_mods_installed() {
         .build()
         .await;
 
-    let resp = app.get("/quma/join/mods.zip?code=quma-testcode1").await;
+    let resp = app.get("/quma/join/convoy.zip?code=quma-testcode1").await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -295,6 +321,7 @@ async fn bootstrap_bash_returns_script_with_valid_code() {
         .build()
         .await;
 
+    seed_bootstrap_convoy(&app);
     let resp = app.get("/quma/join/bootstrap.sh?code=quma-testcode1").await;
     assert!(resp.status().is_success());
 
@@ -325,6 +352,7 @@ async fn bootstrap_powershell_returns_script_with_valid_code() {
         .build()
         .await;
 
+    seed_bootstrap_convoy(&app);
     let resp = app
         .get("/quma/join/bootstrap.ps1?code=quma-testcode1")
         .await;

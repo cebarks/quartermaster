@@ -582,7 +582,18 @@ impl ContainerManager {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn manager(uri: &str) -> super::ContainerManager {
+        super::ContainerManager {
+            docker: std::sync::Arc::new(
+                bollard::Docker::connect_with_http(uri, 5, bollard::API_DEFAULT_VERSION).unwrap(),
+            ),
+            stop_timeout: 5,
+            created_receipt: None,
+            initial_create_inspect: None,
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
 

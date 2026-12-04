@@ -668,6 +668,29 @@ pub async fn download_and_install_with_arc(
     config: &Config,
     params: &ModInstallParams<'_>,
 ) -> Result<i64> {
+    download_and_install_arc_inner(None, forge, db, dirs, config, params).await
+}
+
+pub async fn download_and_install_for_update_with_arc(
+    prepared: crate::server_transition::PreparedUpdate,
+    forge: &ForgeClient,
+    db: &std::sync::Arc<parking_lot::Mutex<Database>>,
+    dirs: &QumaDirs,
+    config: &Config,
+    params: &ModInstallParams<'_>,
+) -> Result<i64> {
+    prepared.validate(dirs)?;
+    download_and_install_arc_inner(Some(prepared), forge, db, dirs, config, params).await
+}
+
+async fn download_and_install_arc_inner(
+    prepared: Option<crate::server_transition::PreparedUpdate>,
+    forge: &ForgeClient,
+    db: &std::sync::Arc<parking_lot::Mutex<Database>>,
+    dirs: &QumaDirs,
+    config: &Config,
+    params: &ModInstallParams<'_>,
+) -> Result<i64> {
     let ModInstallParams {
         forge_mod_id,
         forge_version_id,
@@ -689,23 +712,39 @@ pub async fn download_and_install_with_arc(
     }
 
     tracing::info!(name, "extracting mod");
-    let db_id = {
-        let db_guard = db.lock();
+    let db_worker = db.clone();
+    let dirs = dirs.clone();
+    let config = config.clone();
+    let forge_mod_id = *forge_mod_id;
+    let forge_version_id = *forge_version_id;
+    let worker_name = name.to_string();
+    let slug = slug.map(str::to_owned);
+    let version = version.to_string();
+    let guid = guid.map(str::to_owned);
+    let db_id = tokio::task::spawn_blocking(move || {
+        // The worker owns both the archive and capability even after caller cancellation.
+        let _archive_owner = tmp_dir;
+        if let Some(p) = &prepared {
+            p.validate(&dirs)?;
+        }
+        let _svm = prepared.as_ref().and_then(|p| p.svm()).map(|s| s.write());
+        let db_guard = db_worker.lock();
         crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
             db: &db_guard,
-            dirs,
-            config,
-            forge_mod_id: Some(*forge_mod_id),
-            version_id: Some(*forge_version_id),
-            name,
-            slug: *slug,
-            version,
+            dirs: &dirs,
+            config: &config,
+            forge_mod_id: Some(forge_mod_id),
+            version_id: Some(forge_version_id),
+            name: &worker_name,
+            slug: slug.as_deref(),
+            version: &version,
             archive_path: &archive_path,
             source: crate::ops::ModSource::Forge,
             source_url: None,
-            guid: *guid,
-        })?
-    };
+            guid: guid.as_deref(),
+        })
+    })
+    .await??;
 
     let file_count = db.lock().get_files_for_mod(db_id)?.len();
     tracing::info!(name, file_count, "mod extracted");

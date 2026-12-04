@@ -18,9 +18,8 @@ fn app_state(
         logging,
         spt::{detect::SptInfo, game_data::GameData},
         web::{
-            integrity_cache::IntegrityCache, mod_zip_cache::ModZipCache,
-            proxy_metrics::ProxyMetrics, state::AppState, tasks::TaskTracker,
-            update_cache::UpdateCache,
+            integrity_cache::IntegrityCache, proxy_metrics::ProxyMetrics, state::AppState,
+            tasks::TaskTracker, update_cache::UpdateCache,
         },
     };
     use std::sync::atomic::AtomicUsize;
@@ -63,7 +62,6 @@ fn app_state(
             .danger_accept_invalid_certs(true)
             .build()
             .expect("create disposable TLS client"),
-        mod_zip_cache: ModZipCache::new(f.dirs.clone(), f.db.clone(), f.config.clone()),
         log_level_counts: Default::default(),
         fika_client: None,
         fika_config_lock: Default::default(),
