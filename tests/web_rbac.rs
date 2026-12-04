@@ -78,6 +78,45 @@ async fn workbench_only_child_is_reachable() {
     assert!(settings_html.contains("href=\"/quma/headless\">Headless</a>"));
 }
 
+#[actix_web::test]
+async fn config_reader_navigation_matches_read_access() {
+    let mut reader = TestAppBuilder::new()
+        .with_user("config-reader", "pass", "player")
+        .with_mod(981, "Config Reader", "1")
+        .build()
+        .await;
+    let config_path = reader
+        .dirs()
+        .spt_server
+        .join("SPT/user/mods/Config Reader/config/settings.json");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "{}").unwrap();
+    reader.login_as("config-reader", "pass").await;
+
+    let dashboard = reader.get("/quma/").await;
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let dashboard_html =
+        String::from_utf8(actix_web::test::read_body(dashboard).await.to_vec()).unwrap();
+    assert!(dashboard_html.contains("href=\"/quma/configs\""));
+
+    let configs = reader.get("/quma/configs").await;
+    assert_eq!(configs.status(), StatusCode::OK);
+    let configs_html =
+        String::from_utf8(actix_web::test::read_body(configs).await.to_vec()).unwrap();
+    assert!(configs_html.contains("Config Reader"));
+
+    let mut no_configs = TestAppBuilder::new()
+        .with_user("no-configs", "pass", "player")
+        .build()
+        .await;
+    no_configs.login_as("no-configs", "pass").await;
+    let dashboard = no_configs.get("/quma/").await;
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let dashboard_html =
+        String::from_utf8(actix_web::test::read_body(dashboard).await.to_vec()).unwrap();
+    assert!(!dashboard_html.contains("href=\"/quma/configs\""));
+}
+
 #[test]
 fn template_permission_strings_are_valid() {
     let valid_slugs: HashSet<&str> = Permission::ALL.iter().map(|p| p.as_str()).collect();

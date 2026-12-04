@@ -310,6 +310,11 @@ impl TestApp {
         self.app_state.config.write().proxy_auth = enabled;
     }
 
+    /// Start a real tracked task so route tests can assert rendered task visibility.
+    pub fn start_task(&self, action: &str, subject: &str, forge_mod_id: i64) -> u64 {
+        self.app_state.tasks.start(action, subject, forge_mod_id)
+    }
+
     #[allow(dead_code)] // Opt-in for the production-route cutover matrix.
     pub fn enable_fixture_governor(&mut self) {
         self.governor = Some(

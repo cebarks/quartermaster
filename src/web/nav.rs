@@ -73,7 +73,7 @@ impl NavContext {
             },
         ];
 
-        if self.has_configs && user.has_permission(Permission::ModsConfigEdit) {
+        if self.has_configs {
             sections[0]
                 .links
                 .push(link("Configs", "/quma/configs", "configs"));

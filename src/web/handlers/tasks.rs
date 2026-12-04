@@ -16,6 +16,21 @@ struct TaskStatusTemplate {
     csrf_token: String,
 }
 
+fn render_task_status(
+    state: &AppState,
+    session: &Session,
+    can_read_tasks: bool,
+) -> actix_web::Result<Html> {
+    let csrf_token = crate::web::csrf::get_or_create_token(session);
+    let tasks = if can_read_tasks {
+        state.tasks.task_views()
+    } else {
+        Vec::new()
+    };
+    let tmpl = TaskStatusTemplate { tasks, csrf_token };
+    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+}
+
 pub async fn task_status_partial(
     state: Data<AppState>,
     req: HttpRequest,
@@ -23,10 +38,7 @@ pub async fn task_status_partial(
 ) -> actix_web::Result<Html> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::QueueManage)?;
-    let csrf_token = crate::web::csrf::get_or_create_token(&session);
-    let tasks = state.tasks.task_views();
-    let tmpl = TaskStatusTemplate { tasks, csrf_token };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    render_task_status(&state, &session, true)
 }
 
 pub async fn dismiss_task(
@@ -43,8 +55,9 @@ pub async fn dismiss_task(
     }
     state.tasks.dismiss(path.into_inner());
 
-    let csrf_token = crate::web::csrf::get_or_create_token(&session);
-    let tasks = state.tasks.task_views();
-    let tmpl = TaskStatusTemplate { tasks, csrf_token };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    render_task_status(
+        &state,
+        &session,
+        user.has_permission(Permission::QueueManage),
+    )
 }

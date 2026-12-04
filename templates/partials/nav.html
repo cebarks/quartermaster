@@ -34,24 +34,38 @@
 (function() {
     var toggle = document.querySelector('.sidebar-toggle');
     var sidebar = document.getElementById('signed-in-sidebar');
+    var mobile = window.matchMedia('(max-width: 700px)');
     if (!toggle || !sidebar) return;
+
+    function syncSidebar() {
+        var open = mobile.matches && sidebar.classList.contains('open');
+        var hidden = mobile.matches && !open;
+        sidebar.toggleAttribute('inert', hidden);
+        sidebar.setAttribute('aria-hidden', String(hidden));
+        toggle.setAttribute('aria-expanded', String(open));
+    }
 
     function closeSidebar(returnFocus) {
         sidebar.classList.remove('open');
-        toggle.setAttribute('aria-expanded', 'false');
+        syncSidebar();
         if (returnFocus) toggle.focus();
     }
 
     toggle.addEventListener('click', function() {
-        var open = sidebar.classList.toggle('open');
-        toggle.setAttribute('aria-expanded', String(open));
-        if (!open) toggle.focus();
+        sidebar.classList.toggle('open');
+        syncSidebar();
+        if (!sidebar.classList.contains('open')) toggle.focus();
     });
     document.addEventListener('keydown', function(event) {
         if (event.key === 'Escape' && sidebar.classList.contains('open')) {
             closeSidebar(true);
         }
     });
+    mobile.addEventListener('change', function() {
+        if (!mobile.matches) sidebar.classList.remove('open');
+        syncSidebar();
+    });
+    syncSidebar();
 }());
 </script>
 {% endmacro %}
