@@ -188,6 +188,8 @@ quma headless graceful-restart 1  # graceful restart via Fika API
 quma headless rename 1         # rename a headless client (sets Fika alias)
 quma headless rebuild          # tear down and recreate all client containers and overlays
 quma headless logs 1           # stream client logs
+quma headless prepare 1 --check  # inspect a running/stopped client's preparation needs
+quma headless prepare 1 --full   # fully check/place files for a stopped client
 quma headless reconcile-exclusions 1 --check  # inspect policy for an already stopped client
 quma headless reconcile-exclusions 1          # apply policy without starting the client
 ```
@@ -353,6 +355,36 @@ exclusions = ["**/*.nosync"]   # glob patterns to exclude from sync
 ```
 
 ### Headless Clients
+
+In the authenticated Headless Clients settings page, the headless data location is
+displayed from Quartermaster's data directory; it is not an editable install path.
+Saving the form updates the shown settings without deleting an existing `[headless]`
+definition, client selections, or options not present in the form. A legacy form
+submission with an empty or omitted `install_dir` is accepted but does not disable
+headless management or change the saved legacy path. Saving settings does not
+start or stop clients; use the separate lifecycle controls for that. A new
+definition can be saved without entering a placeholder path.
+
+Before starting a new or stopped managed client, Quartermaster validates the complete
+published plugin/patcher/config inventory, tracked direct `EscapeFromTarkov_Data/Managed/*.dll`
+dependencies, and SPT bundle inventory, then additively prepares the private upper.
+Existing per-client configuration is preserved; missing defaults are copied from the
+effective installation layers. Managed DLLs require recorded canonical hash/size
+evidence matching current bytes; pending, stale, malformed, or mismatched evidence
+blocks startup. A conflicting private file or missing/invalid bundle also blocks
+start without overwriting it. An ordinary preparation failure can be retried
+after diagnosing and fixing the publication or conflict. Failed fresh-client creation is different: automatic
+container removal is conditional, and refusal or cancellation may leave state
+requiring inspection before further action. Preserve both the initiating error
+and any rollback diagnostic; never delete an uncertain container or policy
+evidence just to retry. Running clients are not rewritten merely because the
+supervisor observes them. Current `SPT_Runtime/` and legacy `SPT/` server layouts
+are supported. For a stopped, originally managed client, `headless prepare N --check`
+reports pending/conflicting work without creating state; `headless prepare N --full`
+checks each existing destination's bytes as it proceeds and places missing files
+incrementally. Earlier missing files may be placed before a later conflict stops
+preparation; conflicting existing bytes are never overwritten. See [headless
+preparation](docs/headless-exclusions.md).
 
 ```toml
 [headless]

@@ -3,6 +3,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BundleManifestEntry {
+    pub mod_path: String,
+    pub file_name: String,
+    pub crc: u32,
+    pub size: u64,
+}
+
 pub struct PingResult {
     pub ok: bool,
     pub latency_ms: u64,
@@ -132,6 +141,19 @@ impl SptClient {
         Ok(reply.response)
     }
 
+    pub async fn bundle_manifest(&self) -> Result<Vec<BundleManifestEntry>> {
+        let resp = self
+            .client
+            .get(format!("{}/singleplayer/bundles", self.base_url))
+            .header("responsecompressed", "0")
+            .send()
+            .await
+            .context("failed to reach SPT bundle manifest")?
+            .error_for_status()
+            .context("SPT bundle manifest returned error")?;
+        resp.json().await.context("invalid SPT bundle manifest")
+    }
+
     pub async fn headless_clients(&self) -> Result<crate::spt::headless::GetHeadlessesResponse> {
         let resp = self
             .client
@@ -174,6 +196,13 @@ impl SptClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_url(url: &str) -> Result<Self> {
+        let mut client = Self::new("127.0.0.1", 6969)?;
+        client.base_url = url.to_owned();
+        Ok(client)
     }
 }
 

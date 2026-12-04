@@ -1,0 +1,1578 @@
+//! Private, additive headless payload preparation. Receipts prove verification,
+//! never grant deletion or overwrite authority over an unowned client file.
+use crate::{
+    dirs::QumaDirs,
+    headless::exclusions::{PolicyOperationGuard, PolicySnapshot},
+    spt::{
+        layered::LayeredFiles,
+        scoped::{relative_path, ScopedDir},
+        server::SptClient,
+    },
+};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use xxhash_rust::xxh3::Xxh3;
+
+#[cfg(test)]
+static BULK_READS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Inventory calls, bytes hashed from publication, bytes copied from publication.
+#[cfg(test)]
+pub(crate) fn take_bulk_reads() -> [u64; 3] {
+    std::array::from_fn(|index| BULK_READS[index].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) mod copy_probe {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct Probe {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        fail: bool,
+    }
+    static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+
+    pub(crate) fn arm(fail: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        assert!(
+            PROBE
+                .lock()
+                .unwrap()
+                .replace(Probe {
+                    entered: entered_tx,
+                    release: release_rx,
+                    fail,
+                })
+                .is_none(),
+            "copy probe already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn after_write() -> anyhow::Result<()> {
+        let probe = PROBE.lock().unwrap().take();
+        if let Some(probe) = probe {
+            probe
+                .entered
+                .send(())
+                .map_err(|_| anyhow::anyhow!("copy observer gone"))?;
+            probe.release.recv_timeout(Duration::from_secs(10))?;
+            if probe.fail {
+                anyhow::bail!("injected mid-copy I/O failure");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod inventory_probe {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct Probe {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+
+    pub(crate) fn arm() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        assert!(
+            PROBE
+                .lock()
+                .unwrap()
+                .replace(Probe {
+                    entered: entered_tx,
+                    release: release_rx,
+                })
+                .is_none(),
+            "inventory probe already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn after_open() -> anyhow::Result<()> {
+        if let Some(probe) = PROBE.lock().unwrap().take() {
+            probe
+                .entered
+                .send(())
+                .map_err(|_| anyhow::anyhow!("inventory observer gone"))?;
+            probe.release.recv_timeout(Duration::from_secs(10))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize, Deserialize))]
+pub enum VerificationMode {
+    Cached,
+    Full,
+}
+
+#[derive(Debug, Clone)]
+struct PublishedFile {
+    source: PathBuf,
+    digest: String,
+    size: u64,
+    crc: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ManagedEvidence {
+    hash: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct InventoryDefinition {
+    source: PathBuf,
+    bundle: Option<(u64, u32)>,
+    managed: Option<ManagedEvidence>,
+}
+
+#[derive(Debug, Clone)]
+struct FileDigests {
+    sha256: String,
+    xxh3: String,
+    size: u64,
+    crc: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparationInventory {
+    files: BTreeMap<PathBuf, PublishedFile>,
+    identity: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PreparationReport {
+    pub completed: usize,
+    pub pending: usize,
+    pub conflicting: Vec<PathBuf>,
+    pub source_bytes_read: u64,
+    pub destination_bytes_read: u64,
+    pub cached: usize,
+}
+
+#[cfg(test)]
+pub(crate) mod success_observer {
+    use super::{PreparationReport, VerificationMode};
+    use serde::{Deserialize, Serialize};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct Observation {
+        pub root: PathBuf,
+        pub client: u32,
+        pub phase: String,
+        pub mode: VerificationMode,
+        pub guarded: bool,
+        pub completed: usize,
+        pub pending: usize,
+        pub conflicting: Vec<PathBuf>,
+        pub cached: usize,
+        pub destination_bytes_read: u64,
+        pub source_bytes_read: u64,
+    }
+    struct Sink {
+        root: PathBuf,
+        client: u32,
+        phase: &'static str,
+        reports: Vec<Observation>,
+    }
+    static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+    fn sink_path(root: &Path, client: u32, phase: &str) -> PathBuf {
+        root.join(format!(
+            ".quma-test-preparation-client-{client}-{phase}.json"
+        ))
+    }
+
+    pub(crate) fn arm(root: &Path, client: u32, phase: &'static str) {
+        let mut sink = SINK.lock().unwrap();
+        assert!(sink.is_none(), "success observer already armed");
+        assert!(
+            !sink_path(root, client, phase).exists(),
+            "prior observer artifact"
+        );
+        *sink = Some(Sink {
+            root: root.to_owned(),
+            client,
+            phase,
+            reports: Vec::new(),
+        });
+    }
+    pub(crate) fn drain() -> Vec<Observation> {
+        let sink = SINK.lock().unwrap().take().expect("observer not armed");
+        let path = sink_path(&sink.root, sink.client, sink.phase);
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+        sink.reports
+    }
+    pub(crate) fn disarm_after_panic() {
+        if let Some(sink) = SINK.lock().unwrap().take() {
+            let path = sink_path(&sink.root, sink.client, sink.phase);
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    pub(crate) fn read_owned(root: &Path, client: u32, phase: &str) -> Vec<Observation> {
+        serde_json::from_slice(
+            &std::fs::read(sink_path(root, client, phase))
+                .expect("actual guarded report absent before Docker start"),
+        )
+        .unwrap()
+    }
+    pub(super) fn observe(
+        root: &Path,
+        client: u32,
+        mode: VerificationMode,
+        guarded: bool,
+        report: &PreparationReport,
+    ) {
+        let mut sink = SINK.lock().unwrap();
+        if let Some(sink) = sink.as_mut() {
+            if sink.root == root && sink.client == client {
+                sink.reports.push(Observation {
+                    root: root.to_owned(),
+                    client,
+                    phase: sink.phase.to_owned(),
+                    mode,
+                    guarded,
+                    completed: report.completed,
+                    pending: report.pending,
+                    conflicting: report.conflicting.clone(),
+                    cached: report.cached,
+                    destination_bytes_read: report.destination_bytes_read,
+                    source_bytes_read: report.source_bytes_read,
+                });
+                std::fs::write(
+                    sink_path(root, client, sink.phase),
+                    serde_json::to_vec(&sink.reports).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Receipt {
+    version: u32,
+    upper_dev: u64,
+    upper_ino: u64,
+    inventory: String,
+    files: BTreeMap<PathBuf, FileEvidence>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct FileEvidence {
+    digest: String,
+    #[serde(default)]
+    sample: String,
+    size: u64,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    #[serde(default)]
+    ctime: i64,
+    #[serde(default)]
+    ctime_nsec: i64,
+}
+
+// Bound the unchanged-client content check to two small windows per file.
+// Metadata alone is not evidence that a receipt still describes the bytes.
+fn sample_file(file: &mut File, size: u64) -> Result<(String, u64)> {
+    let mut hash = Sha256::new();
+    let mut sampled = 0;
+    let mut buf = [0u8; 4096];
+    for offset in [0, size.saturating_sub(buf.len() as u64)] {
+        file.seek(SeekFrom::Start(offset))?;
+        let length = (size - offset).min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..length])?;
+        hash.update(offset.to_le_bytes());
+        hash.update(&buf[..length]);
+        sampled += length as u64;
+    }
+    Ok((format!("{:x}", hash.finalize()), sampled))
+}
+
+fn digest_file(mut file: File) -> Result<FileDigests> {
+    // try_clone shares the open-file description/offset with the evidence read.
+    file.seek(SeekFrom::Start(0))?;
+    let mut sha256 = Sha256::new();
+    let mut xxh3 = Xxh3::new();
+    let mut crc = !0u32;
+    let mut size = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size = size.checked_add(n as u64).context("file length overflow")?;
+        sha256.update(&buf[..n]);
+        xxh3.update(&buf[..n]);
+        for &byte in &buf[..n] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+    }
+    Ok(FileDigests {
+        sha256: format!("{:x}", sha256.finalize()),
+        xxh3: format!("{:032x}", xxh3.digest128()),
+        size,
+        crc: !crc,
+    })
+}
+
+fn canonical_xxh3_128(hash: &str) -> bool {
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn managed_evidence(
+    path: &Path,
+    file: &crate::headless::exclusions::PolicyFile,
+) -> Result<ManagedEvidence> {
+    if file.legacy_pending {
+        bail!(
+            "tracked Managed dependency has pending recorded baseline: {}",
+            path.display()
+        );
+    }
+    let hash = file.hash.as_deref().with_context(|| {
+        format!(
+            "tracked Managed dependency missing recorded hash: {}",
+            path.display()
+        )
+    })?;
+    let size = file.size.with_context(|| {
+        format!(
+            "tracked Managed dependency missing recorded size: {}",
+            path.display()
+        )
+    })?;
+    if !canonical_xxh3_128(hash) {
+        bail!(
+            "tracked Managed dependency has malformed recorded hash: {}",
+            path.display()
+        );
+    }
+    let size = u64::try_from(size).with_context(|| {
+        format!(
+            "tracked Managed dependency has negative recorded size: {}",
+            path.display()
+        )
+    })?;
+    Ok(ManagedEvidence {
+        hash: hash.to_owned(),
+        size,
+    })
+}
+
+fn exact_name(name: &str) -> Result<PathBuf> {
+    let path = relative_path(name)?;
+    if path.to_str() != Some(name) || path.components().collect::<PathBuf>() != path {
+        bail!("noncanonical published path");
+    }
+    Ok(path)
+}
+
+impl PreparationInventory {
+    async fn from_client(
+        dirs: &QumaDirs,
+        spt: &SptClient,
+        policy: &PolicySnapshot,
+    ) -> Result<Self> {
+        let manifest = spt.bundle_manifest().await?;
+        let dirs = dirs.clone();
+        let policy = policy.clone();
+        tokio::task::spawn_blocking(move || Self::from_manifest(&dirs, manifest, &policy)).await?
+    }
+
+    fn from_manifest(
+        dirs: &QumaDirs,
+        manifest: Vec<crate::spt::server::BundleManifestEntry>,
+        policy: &PolicySnapshot,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        BULK_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let layers = LayeredFiles::open(dirs)?;
+        #[cfg(test)]
+        inventory_probe::after_open()?;
+        let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
+        let runtime = layout.directory();
+        let mut definitions = BTreeMap::<PathBuf, InventoryDefinition>::new();
+        let mut bundle_sources = BTreeSet::new();
+        // Validate the complete typed inventory before opening or reducing a source.
+        for entry in &manifest {
+            let source = exact_name(&entry.mod_path)?;
+            let leaf = exact_name(&entry.file_name)?;
+            if leaf.components().count() != 1
+                || !source.starts_with(format!("{runtime}/user/mods"))
+                || source.components().count() < 6
+                || source.parent().and_then(|p| p.file_name())
+                    != Some(std::ffi::OsStr::new("bundles"))
+                || source.file_name() != leaf.file_name()
+            {
+                bail!("unsafe or inconsistent SPT bundle path");
+            }
+            let destination = PathBuf::from(format!(
+                "{runtime}/user/cache/bundles/{:08X}/{}",
+                entry.crc, entry.file_name
+            ));
+            if definitions.contains_key(&destination) || !bundle_sources.insert(source.clone()) {
+                bail!("duplicate or conflicting bundle inventory");
+            }
+            definitions.insert(
+                destination,
+                InventoryDefinition {
+                    source,
+                    bundle: Some((entry.size, entry.crc)),
+                    managed: None,
+                },
+            );
+        }
+        for folder in ["BepInEx/plugins", "BepInEx/patchers", "BepInEx/config"] {
+            for path in layers.visible_files(Path::new(folder))? {
+                if definitions
+                    .insert(
+                        path.clone(),
+                        InventoryDefinition {
+                            source: path,
+                            bundle: None,
+                            managed: None,
+                        },
+                    )
+                    .is_some()
+                {
+                    bail!("duplicate client publication identity");
+                }
+            }
+        }
+        for (path, file) in policy.managed_dependencies() {
+            if definitions
+                .insert(
+                    path.clone(),
+                    InventoryDefinition {
+                        source: path.clone(),
+                        bundle: None,
+                        managed: Some(managed_evidence(path, file)?),
+                    },
+                )
+                .is_some()
+            {
+                bail!("duplicate Managed publication identity");
+            }
+        }
+        let mut files = BTreeMap::new();
+        let mut identity = Sha256::new();
+        for (destination, definition) in definitions {
+            let InventoryDefinition {
+                source,
+                bundle,
+                managed,
+            } = definition;
+            let (_, file) = layers
+                .read_exact_source(&source, false)?
+                .with_context(|| format!("missing published source {}", source.display()))?;
+            let digests = digest_file(file)?;
+            #[cfg(test)]
+            BULK_READS[1].fetch_add(digests.size, std::sync::atomic::Ordering::Relaxed);
+            if let Some(expected) = managed {
+                if digests.size != expected.size || digests.xxh3 != expected.hash {
+                    bail!(
+                        "tracked Managed source fails recorded hash/size verification: {}",
+                        source.display()
+                    );
+                }
+            }
+            if let Some((expected_size, expected_crc)) = bundle {
+                if digests.size != expected_size || digests.crc != expected_crc {
+                    bail!("bundle CRC/size mismatch: {}", source.display());
+                }
+            }
+            identity.update(destination.as_os_str().as_encoded_bytes());
+            identity.update([0]);
+            identity.update(source.as_os_str().as_encoded_bytes());
+            identity.update([0]);
+            identity.update(digests.sha256.as_bytes());
+            identity.update(digests.size.to_le_bytes());
+            files.insert(
+                destination,
+                PublishedFile {
+                    source,
+                    digest: digests.sha256,
+                    size: digests.size,
+                    crc: bundle.map(|b| b.1),
+                },
+            );
+        }
+        Ok(Self {
+            files,
+            identity: format!("{:x}", identity.finalize()),
+        })
+    }
+}
+
+pub async fn load_inventory(
+    dirs: &QumaDirs,
+    spt: &SptClient,
+    policy: &PolicySnapshot,
+) -> Result<PreparationInventory> {
+    #[cfg(test)]
+    if std::env::var_os("QUMA_TASK2_ROOT").is_some()
+        && !["tick-running", "guard-copy", "guard-resume"].contains(
+            &std::env::var("QUMA_TASK2_CASE")
+                .unwrap_or_default()
+                .as_str(),
+        )
+        && !std::env::var("QUMA_TASK2_CASE")
+            .unwrap_or_default()
+            .starts_with("diagnostic-")
+        && !std::env::var("QUMA_TASK2_CASE")
+            .unwrap_or_default()
+            .starts_with("cold-publication-")
+    {
+        // Legacy Docker-bound lifecycle fixtures have no SPT endpoint. New
+        // provisioning fixtures inject a real HTTP manifest via from_client.
+        return Ok(PreparationInventory {
+            files: BTreeMap::new(),
+            identity: String::new(),
+        });
+    }
+    load_inventory_from_client(dirs, spt, policy).await
+}
+
+pub(crate) async fn load_inventory_from_client(
+    dirs: &QumaDirs,
+    spt: &SptClient,
+    policy: &PolicySnapshot,
+) -> Result<PreparationInventory> {
+    PreparationInventory::from_client(dirs, spt, policy).await
+}
+
+fn receipt_path(client: u32) -> PathBuf {
+    PathBuf::from(format!("headless-policy/client-{client}/preparation.json"))
+}
+fn read_receipt(dirs: &QumaDirs, client: u32) -> Result<Option<Receipt>> {
+    let root = ScopedDir::open(&dirs.root)?;
+    match root.read_file(&receipt_path(client)) {
+        Ok(file) => Ok(Some(
+            serde_json::from_reader(file).context("invalid preparation receipt")?,
+        )),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+fn evidence(file: &File, digest: &str) -> Result<(FileEvidence, u64)> {
+    let m = file.metadata()?;
+    let (sample, sampled) = sample_file(&mut file.try_clone()?, m.len())?;
+    Ok((
+        FileEvidence {
+            digest: digest.to_string(),
+            sample,
+            size: m.len(),
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        },
+        sampled,
+    ))
+}
+fn same_evidence(a: &FileEvidence, b: &FileEvidence) -> bool {
+    a.digest == b.digest
+        && a.sample == b.sample
+        && a.size == b.size
+        && a.dev == b.dev
+        && a.ino == b.ino
+        && a.mtime == b.mtime
+        && a.mtime_nsec == b.mtime_nsec
+        && a.ctime == b.ctime
+        && a.ctime_nsec == b.ctime_nsec
+}
+
+/// A check never creates a lock, directory or receipt. Missing/conflicting
+/// entries remain visible in the report, rather than being adopted as owned.
+pub fn check_private_client(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    inventory: &PreparationInventory,
+    mode: VerificationMode,
+) -> Result<PreparationReport> {
+    evaluate(dirs, policy, client, inventory, mode, None)
+}
+
+pub fn prepare_private_client(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    guard: &PolicyOperationGuard,
+    inventory: &PreparationInventory,
+    mode: VerificationMode,
+) -> Result<PreparationReport> {
+    guard.validate(dirs, client)?;
+    evaluate(dirs, policy, client, inventory, mode, Some(guard))
+}
+
+fn evaluate(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    inventory: &PreparationInventory,
+    mode: VerificationMode,
+    guard: Option<&PolicyOperationGuard>,
+) -> Result<PreparationReport> {
+    let protected = crate::headless::exclusions::provisioning_preflight(dirs, policy, client)?;
+    let upper_path = dirs.headless_upper(client);
+    let upper = ScopedDir::open(&upper_path)?;
+    let metadata = std::fs::metadata(&upper_path)?;
+    let receipt = read_receipt(dirs, client)?;
+    let trusted = receipt.as_ref().filter(|r| {
+        r.version == 2
+            && r.upper_dev == metadata.dev()
+            && r.upper_ino == metadata.ino()
+            && r.inventory == inventory.identity
+    });
+    let layers = LayeredFiles::open(dirs)?;
+    let mut report = PreparationReport::default();
+    let mut verified = BTreeMap::new();
+    for (dest, published) in &inventory.files {
+        if protected.contains(dest) {
+            continue;
+        }
+        upper.require_unaliased_directories(dest)?;
+        let existing = match upper.read_file(dest) {
+            Ok(file) => Some(file),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(file) = existing {
+            let is_default = dest.starts_with("BepInEx/config/");
+            let receipt_evidence = trusted.and_then(|r| r.files.get(dest));
+            let (mut observed, sampled) = evidence(
+                &file,
+                receipt_evidence.map_or(published.digest.as_str(), |old| old.digest.as_str()),
+            )?;
+            report.destination_bytes_read += sampled;
+            if receipt_evidence.is_some_and(|old| same_evidence(old, &observed))
+                && mode == VerificationMode::Cached
+            {
+                report.cached += 1;
+            } else {
+                let digests = digest_file(file)?;
+                report.destination_bytes_read += digests.size;
+                if !is_default
+                    && (digests.sha256 != published.digest || digests.size != published.size)
+                {
+                    report.conflicting.push(dest.clone());
+                    continue;
+                }
+                // A published config is a seed, not synchronization. Record
+                // evidence of the existing operator bytes rather than claiming
+                // they equal the published default.
+                if is_default {
+                    observed.digest = digests.sha256;
+                }
+            }
+            verified.insert(dest.clone(), observed);
+            report.completed += 1;
+            continue;
+        }
+        report.pending += 1;
+        let Some(guard) = guard else {
+            continue;
+        };
+        guard.validate(dirs, client)?;
+        let (_, mut source) = layers
+            .read_exact_source(&published.source, false)?
+            .context("published source disappeared during preparation")?;
+        let parent = dest.parent().context("destination has no parent")?;
+        upper.create_dir_all(parent)?;
+        upper.require_unaliased_directories(parent)?;
+        let temporary = parent.join(format!(
+            ".quma-preparation-{}-{}",
+            std::process::id(),
+            report.completed
+        ));
+        let mut target = upper.create_new_file(&temporary)?;
+        let copy = (|| -> Result<()> {
+            let mut hash = Sha256::new();
+            let mut crc = !0u32;
+            let mut size = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                size += n as u64;
+                hash.update(&buf[..n]);
+                target.write_all(&buf[..n])?;
+                #[cfg(test)]
+                if size == 64 * 1024 {
+                    copy_probe::after_write()?;
+                }
+                for &byte in &buf[..n] {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+                    }
+                }
+            }
+            report.source_bytes_read += size;
+            #[cfg(test)]
+            BULK_READS[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            if size != published.size
+                || format!("{:x}", hash.finalize()) != published.digest
+                || published.crc.is_some_and(|expected| !crc != expected)
+            {
+                bail!("published source mutated or failed verification");
+            }
+            target.sync_all()?;
+            guard.validate(dirs, client)?;
+            layers.verify_identity()?;
+            upper.publish_new_file(&temporary, dest)?;
+            Ok(())
+        })();
+        if copy.is_err() {
+            let _ = upper.remove_file(&temporary);
+        }
+        copy?;
+        let placed = upper.read_file(dest)?;
+        let digests = digest_file(placed.try_clone()?)?;
+        report.destination_bytes_read += digests.size;
+        if digests.sha256 != published.digest || digests.size != published.size {
+            bail!("placed content failed verification");
+        }
+        let (observed, sampled) = evidence(&placed, &digests.sha256)?;
+        report.destination_bytes_read += sampled;
+        verified.insert(dest.clone(), observed);
+        report.completed += 1;
+        report.pending -= 1;
+    }
+    if guard.is_some() && !report.conflicting.is_empty() {
+        bail!(
+            "private client has {} conflicting published files: {:?}",
+            report.conflicting.len(),
+            report.conflicting
+        );
+    }
+    if let Some(guard) = guard {
+        guard.validate(dirs, client)?;
+        layers.verify_identity()?;
+        let state = ScopedDir::open(&dirs.root)?;
+        let receipt = Receipt {
+            version: 2,
+            upper_dev: metadata.dev(),
+            upper_ino: metadata.ino(),
+            inventory: inventory.identity.clone(),
+            files: verified,
+        };
+        let path = receipt_path(client);
+        let parent = path.parent().context("receipt has no parent")?;
+        state.create_dir_all(parent)?;
+        let tmp = parent.join("preparation.next");
+        // A stale temporary receipt grants no authority; refuse nonregular entries.
+        if state.read_file(&tmp).is_ok() {
+            state.remove_file(&tmp)?;
+        }
+        let mut file = state.create_new_file(&tmp)?;
+        serde_json::to_writer(&mut file, &receipt)?;
+        file.sync_all()?;
+        if let Err(error) = layers.verify_identity() {
+            let _ = state.remove_file(&tmp);
+            return Err(error);
+        }
+        state.replace_or_publish_file(&tmp, &path)?;
+    }
+    #[cfg(test)]
+    success_observer::observe(&dirs.root, client, mode, guard.is_some(), &report);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::spt::server::BundleManifestEntry;
+
+    fn inventory_from_manifest(
+        dirs: &QumaDirs,
+        manifest: Vec<BundleManifestEntry>,
+    ) -> Result<PreparationInventory> {
+        let policy = PolicySnapshot::load(&Database::open_in_memory()?)?;
+        PreparationInventory::from_manifest(dirs, manifest, &policy)
+    }
+
+    #[test]
+    fn current_and_legacy_bundles_require_exact_bytes_before_private_placement() {
+        for runtime in ["SPT_Runtime", "SPT"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(temp.path().to_owned());
+            let source = format!("{runtime}/user/mods/Native/bundles/native.bundle");
+            let published = dirs.mod_overlay().join(&source);
+            std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+            std::fs::write(&published, b"bundle").unwrap();
+            std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
+            for path in [
+                dirs.headless_base.clone(),
+                dirs.headless_upper(1),
+                dirs.headless_work(1),
+            ] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            let entry = BundleManifestEntry {
+                mod_path: source.clone(),
+                file_name: "native.bundle".into(),
+                crc: 2776314621,
+                size: 6,
+            };
+            let inventory = inventory_from_manifest(&dirs, vec![entry.clone()]).unwrap();
+            let target = dirs.headless_upper(1).join(format!(
+                "{runtime}/user/cache/bundles/A57B32FD/native.bundle"
+            ));
+            assert!(inventory.files.contains_key(&PathBuf::from(format!(
+                "{runtime}/user/cache/bundles/A57B32FD/native.bundle"
+            ))));
+            std::fs::write(&published, b"changed").unwrap();
+            assert!(inventory_from_manifest(&dirs, vec![entry.clone()]).is_err());
+            let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
+            let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+            assert!(prepare_private_client(
+                &dirs,
+                &policy,
+                1,
+                &guard,
+                &inventory,
+                VerificationMode::Full
+            )
+            .is_err());
+            assert!(!target.exists());
+            assert!(!dirs
+                .root
+                .join("headless-policy/client-1/preparation.json")
+                .exists());
+            std::fs::write(&published, b"bundle").unwrap();
+            assert_eq!(
+                prepare_private_client(
+                    &dirs,
+                    &policy,
+                    1,
+                    &guard,
+                    &inventory,
+                    VerificationMode::Full,
+                )
+                .unwrap_or_else(|err| panic!("{runtime}: {err:#}"))
+                .completed,
+                1
+            );
+            assert_eq!(std::fs::read(target).unwrap(), b"bundle");
+        }
+    }
+
+    #[test]
+    fn destination_alias_refuses_and_unowned_configuration_survives() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        let source = dirs.mod_overlay().join("BepInEx/config/native.cfg");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"published-default").unwrap();
+        for path in [
+            dirs.spt_server.clone(),
+            dirs.headless_base.clone(),
+            dirs.headless_upper(1),
+            dirs.headless_work(1),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
+        let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
+        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let dest = dirs.headless_upper(1).join("BepInEx/config/native.cfg");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"player-settings").unwrap();
+        let inode = std::fs::metadata(&dest).unwrap().ino();
+        assert_eq!(
+            prepare_private_client(
+                &dirs,
+                &policy,
+                1,
+                &guard,
+                &inventory,
+                VerificationMode::Full
+            )
+            .unwrap()
+            .completed,
+            1
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"player-settings");
+        assert_eq!(std::fs::metadata(&dest).unwrap().ino(), inode);
+        let receipt_path = dirs.root.join("headless-policy/client-1/preparation.json");
+        let receipt_before = std::fs::read(&receipt_path).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt_before).unwrap();
+        assert_eq!(
+            receipt["files"]["BepInEx/config/native.cfg"]["digest"],
+            format!("{:x}", Sha256::digest(b"player-settings"))
+        );
+        std::fs::remove_file(&dest).unwrap();
+        let sentinel = dirs.headless_upper(1).join("player.cfg");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        symlink(&sentinel, &dest).unwrap();
+        assert!(prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &inventory,
+            VerificationMode::Full
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(receipt_path).unwrap(), receipt_before);
+    }
+
+    #[test]
+    fn publication_honors_layer_precedence_whiteouts_and_opaque_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        let rel = Path::new("BepInEx/plugins/Layer.dll");
+        for (root, bytes) in [
+            (dirs.spt_server.clone(), b"base".as_slice()),
+            (dirs.mod_overlay(), b"mod".as_slice()),
+            (dirs.runtime_upper(), b"runtime".as_slice()),
+        ] {
+            let file = root.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        let identity = |dirs: &QumaDirs| {
+            inventory_from_manifest(dirs, vec![])
+                .unwrap()
+                .files
+                .get(rel)
+                .unwrap()
+                .digest
+                .clone()
+        };
+        assert_eq!(identity(&dirs), format!("{:x}", Sha256::digest(b"runtime")));
+        let upper = dirs.runtime_upper().join(rel);
+        std::fs::remove_file(&upper).unwrap();
+        assert_eq!(identity(&dirs), format!("{:x}", Sha256::digest(b"mod")));
+        std::fs::write(upper.with_file_name(".wh.Layer.dll"), b"").unwrap();
+        let hidden = inventory_from_manifest(&dirs, vec![]).unwrap();
+        assert!(!hidden.files.contains_key(rel));
+        std::fs::remove_file(upper.with_file_name(".wh.Layer.dll")).unwrap();
+        std::fs::write(upper.with_file_name(".wh..wh..opq"), b"").unwrap();
+        let opaque = inventory_from_manifest(&dirs, vec![]).unwrap();
+        assert!(!opaque.files.contains_key(rel));
+    }
+
+    #[test]
+    fn unsafe_published_entries_and_replaced_source_root_refuse() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        let folder = dirs.mod_overlay().join("BepInEx/plugins");
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("Safe.dll");
+        std::fs::write(&target, b"safe").unwrap();
+        let good = inventory_from_manifest(&dirs, vec![]).unwrap();
+        assert_eq!(good.files.len(), 1);
+        symlink(&target, folder.join("Alias.dll")).unwrap();
+        assert!(inventory_from_manifest(&dirs, vec![]).is_err());
+        std::fs::remove_file(folder.join("Alias.dll")).unwrap();
+        let fifo = folder.join("Special.dll");
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(inventory_from_manifest(&dirs, vec![]).is_err());
+        std::fs::remove_file(fifo).unwrap();
+
+        let layers = LayeredFiles::open(&dirs).unwrap();
+        let moved = dirs.root.join("old-publication");
+        std::fs::rename(dirs.mod_overlay(), &moved).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&target, b"replacement").unwrap();
+        assert!(layers
+            .read_exact_source(Path::new("BepInEx/plugins/Safe.dll"), true)
+            .is_err());
+        assert_eq!(
+            std::fs::read(moved.join("BepInEx/plugins/Safe.dll")).unwrap(),
+            b"safe"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn pending_managed_baseline_is_refused_with_matching_canonical_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        for path in [
+            dirs.headless_base.clone(),
+            dirs.headless_upper(1),
+            dirs.headless_work(1),
+            dirs.mod_overlay(),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let name = "EscapeFromTarkov_Data/Managed/Dependency.dll";
+        let bytes = b"unchanged managed dependency";
+        let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes));
+        let source = dirs.mod_overlay().join(name);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let first_mod = db
+            .insert_mod(None, None, "Dependency", None, "1", "local", None, None)
+            .unwrap();
+        let first_file = db
+            .insert_file(first_mod, name, Some(&hash), Some(bytes.len() as i64))
+            .unwrap();
+        let inventory =
+            PreparationInventory::from_manifest(&dirs, vec![], &PolicySnapshot::load(&db).unwrap())
+                .unwrap();
+        assert!(inventory.files.contains_key(Path::new(name)));
+        db.conn()
+            .execute(
+                "INSERT INTO pending_file_rehashes (file_id) VALUES (?1)",
+                [first_file],
+            )
+            .unwrap();
+        let tracked = db.get_all_tracked_files().unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].id, first_file);
+        assert!(tracked[0].legacy_pending);
+        let error =
+            PreparationInventory::from_manifest(&dirs, vec![], &PolicySnapshot::load(&db).unwrap())
+                .expect_err(
+                    "pending Managed baseline must refuse despite matching canonical evidence",
+                );
+        let diagnostic = format!("{error:#}");
+        assert!(
+            diagnostic.contains("pending") && diagnostic.contains(name),
+            "{diagnostic}"
+        );
+
+        let second_mod = db
+            .insert_mod(
+                None,
+                None,
+                "Duplicate dependency",
+                None,
+                "1",
+                "local",
+                None,
+                None,
+            )
+            .unwrap();
+        let second_file = db
+            .insert_file(
+                second_mod,
+                "EscapeFromTarkov_Data/Managed/./Dependency.dll",
+                Some(&hash),
+                Some(bytes.len() as i64),
+            )
+            .unwrap();
+        for pending_file in [first_file, second_file] {
+            db.conn()
+                .execute("DELETE FROM pending_file_rehashes", [])
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO pending_file_rehashes (file_id) VALUES (?1)",
+                    [pending_file],
+                )
+                .unwrap();
+            let tracked = db.get_all_tracked_files().unwrap();
+            assert_eq!(tracked.len(), 2);
+            assert_eq!(
+                tracked
+                    .iter()
+                    .map(|file| file.id)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                std::collections::BTreeSet::from([first_file, second_file]),
+            );
+            for file in &tracked {
+                assert_eq!(file.legacy_pending, file.id == pending_file);
+            }
+            let error = PreparationInventory::from_manifest(
+                &dirs,
+                vec![],
+                &PolicySnapshot::load(&db).unwrap(),
+            )
+            .expect_err(
+                "an identical fresh owner must not erase pending provenance in either order",
+            );
+            let diagnostic = format!("{error:#}");
+            assert!(
+                diagnostic.contains("pending") && diagnostic.contains(name),
+                "{diagnostic}"
+            );
+        }
+        db.save_groups_atomic(&[(
+            "No Headless".into(),
+            "no-headless".into(),
+            "optional".into(),
+            true,
+            vec![first_mod, second_mod],
+        )])
+        .unwrap();
+        let inventory =
+            PreparationInventory::from_manifest(&dirs, vec![], &PolicySnapshot::load(&db).unwrap())
+                .expect("excluded pending owners must not block inventory");
+        assert!(!inventory.files.contains_key(Path::new(name)));
+        db.save_groups_atomic(&[]).unwrap();
+        db.conn()
+            .execute("DELETE FROM pending_file_rehashes", [])
+            .unwrap();
+        assert!(db
+            .get_all_tracked_files()
+            .unwrap()
+            .iter()
+            .all(|file| !file.legacy_pending));
+        let inventory =
+            PreparationInventory::from_manifest(&dirs, vec![], &PolicySnapshot::load(&db).unwrap())
+                .expect("explicit marker removal restores otherwise valid Managed evidence");
+        assert!(inventory.files.contains_key(Path::new(name)));
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn tracked_managed_dependency_requires_stable_source_and_preserves_private_sentinels() {
+        let name = "EscapeFromTarkov_Data/Managed/Dependency.dll";
+        let original = b"original";
+        let valid_hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(original));
+        let legacy_hash = format!("{:x}", Sha256::digest(original));
+
+        let policy = |hash: Option<&str>, size: Option<i64>| {
+            let db = Database::open_in_memory().unwrap();
+            let id = db
+                .insert_mod(None, None, "Dependency", None, "1", "local", None, None)
+                .unwrap();
+            db.insert_file(id, name, hash, size).unwrap();
+            PolicySnapshot::load(&db).unwrap()
+        };
+        let dirs = || {
+            let temp = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(temp.path().to_owned());
+            for path in [
+                dirs.headless_base.clone(),
+                dirs.headless_upper(1),
+                dirs.headless_work(1),
+                dirs.mod_overlay(),
+            ] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            (temp, dirs)
+        };
+        let assert_inventory_error = |label: &str,
+                                      hash: Option<&str>,
+                                      size: Option<i64>,
+                                      bytes: Option<&[u8]>,
+                                      fragment: &str| {
+            let (_temp, dirs) = dirs();
+            let source = dirs.mod_overlay().join(name);
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            if let Some(bytes) = bytes {
+                std::fs::write(&source, bytes).unwrap();
+            }
+            let error = PreparationInventory::from_manifest(&dirs, vec![], &policy(hash, size))
+                .unwrap_err();
+            let actual = format!("{error:#}");
+            assert!(actual.contains(fragment), "{label}: {actual}");
+        };
+
+        assert_inventory_error(
+            "missing source",
+            Some(&valid_hash),
+            Some(original.len() as i64),
+            None,
+            "missing published source",
+        );
+        assert_inventory_error(
+            "missing hash",
+            None,
+            Some(original.len() as i64),
+            Some(original),
+            "missing recorded hash",
+        );
+        assert_inventory_error(
+            "missing size",
+            Some(&valid_hash),
+            None,
+            Some(original),
+            "missing recorded size",
+        );
+        assert_inventory_error(
+            "negative size",
+            Some(&valid_hash),
+            Some(-1),
+            Some(original),
+            "negative recorded size",
+        );
+        assert_inventory_error(
+            "legacy hash",
+            Some(&legacy_hash),
+            Some(original.len() as i64),
+            Some(original),
+            "malformed recorded hash",
+        );
+        assert_inventory_error(
+            "size mismatch before load",
+            Some(&valid_hash),
+            Some((original.len() - 1) as i64),
+            Some(original),
+            "fails recorded hash/size verification",
+        );
+        assert_inventory_error(
+            "mutation before load",
+            Some(&valid_hash),
+            Some(original.len() as i64),
+            Some(b"mutated!"),
+            "fails recorded hash/size verification",
+        );
+
+        let (_temp, dirs) = dirs();
+        let source = dirs.mod_overlay().join(name);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let sentinel = dirs.headless_upper(1).join("user/profiles/sentinel");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, b"profile unchanged").unwrap();
+        std::fs::write(&source, original).unwrap();
+        let policy = policy(Some(&valid_hash), Some(original.len() as i64));
+        let inventory = PreparationInventory::from_manifest(&dirs, vec![], &policy).unwrap();
+        assert!(inventory.files.contains_key(Path::new(name)));
+        std::fs::write(&source, b"mutation-after").unwrap();
+        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let error = prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &inventory,
+            VerificationMode::Full,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("published source mutated or failed verification"));
+        assert!(!dirs.headless_upper(1).join(name).exists());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"profile unchanged");
+    }
+
+    #[test]
+    fn diagnostic_is_read_only_and_cached_content_check_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        for path in [
+            dirs.headless_base.clone(),
+            dirs.headless_upper(1),
+            dirs.headless_work(1),
+            dirs.mod_overlay(),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let published = dirs.mod_overlay().join("BepInEx/plugins/Sample.dll");
+        std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+        let bytes = vec![b'x'; 16 * 1024];
+        std::fs::write(&published, &bytes).unwrap();
+        let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
+        let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
+        let state = dirs.root.join("headless-policy/client-1");
+        let initial =
+            check_private_client(&dirs, &policy, 1, &inventory, VerificationMode::Cached).unwrap();
+        assert_eq!((initial.pending, initial.completed), (1, 0));
+        assert!(
+            !state.exists(),
+            "diagnostic must not create a lock, journal or receipt"
+        );
+        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let first = prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &inventory,
+            VerificationMode::Full,
+        )
+        .unwrap();
+        assert_eq!((first.pending, first.completed), (0, 1));
+        let dest = dirs.headless_upper(1).join("BepInEx/plugins/Sample.dll");
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        assert!(state.join("preparation.json").is_file());
+        let cached =
+            check_private_client(&dirs, &policy, 1, &inventory, VerificationMode::Cached).unwrap();
+        assert_eq!((cached.completed, cached.cached, cached.pending), (1, 1, 0));
+        assert_eq!(cached.destination_bytes_read, 8192);
+        let full =
+            check_private_client(&dirs, &policy, 1, &inventory, VerificationMode::Full).unwrap();
+        assert_eq!(full.cached, 0);
+        assert_eq!(full.destination_bytes_read, bytes.len() as u64 + 8192);
+
+        let old_mtime = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&dest).unwrap();
+        file.write_all(b"bad!").unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old_mtime))
+            .unwrap();
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().modified().unwrap(),
+            old_mtime
+        );
+        let checked =
+            check_private_client(&dirs, &policy, 1, &inventory, VerificationMode::Cached).unwrap();
+        assert_eq!(checked.cached, 0);
+        assert_eq!(
+            checked.conflicting,
+            vec![PathBuf::from("BepInEx/plugins/Sample.dll")]
+        );
+        assert!(prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &inventory,
+            VerificationMode::Cached
+        )
+        .is_err());
+        assert_eq!(&std::fs::read(&dest).unwrap()[..4], b"bad!");
+
+        std::fs::write(&dest, &bytes).unwrap();
+        let receipt = state.join("preparation.json");
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        forged["version"] = 1.into();
+        std::fs::write(&receipt, serde_json::to_vec(&forged).unwrap()).unwrap();
+        let stale =
+            check_private_client(&dirs, &policy, 1, &inventory, VerificationMode::Cached).unwrap();
+        assert_eq!(
+            stale.cached, 0,
+            "old or forged receipt requires real verification"
+        );
+        assert!(stale.destination_bytes_read >= bytes.len() as u64);
+    }
+
+    #[test]
+    fn failed_completion_reopens_and_reuses_complete_file_without_adopting_edits() {
+        if let Some(root) = std::env::var_os("QUMA_TEST_PREPARATION_REOPEN") {
+            let dirs = QumaDirs::from_root(PathBuf::from(root));
+            let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
+            let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
+            let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+            let resumed = prepare_private_client(
+                &dirs,
+                &policy,
+                1,
+                &guard,
+                &inventory,
+                VerificationMode::Cached,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    resumed.completed,
+                    resumed.pending,
+                    resumed.source_bytes_read
+                ),
+                (1, 0, 0)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        for path in [
+            dirs.headless_base.clone(),
+            dirs.headless_upper(1),
+            dirs.headless_work(1),
+            dirs.mod_overlay(),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let rel = Path::new("BepInEx/plugins/Example.dll");
+        let source = dirs.mod_overlay().join(rel);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"published").unwrap();
+        let unrelated = dirs.headless_upper(1).join("unrelated.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
+        let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
+        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let state = dirs.root.join("headless-policy/client-1");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(state.join("preparation.next")).unwrap();
+        assert!(prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &inventory,
+            VerificationMode::Cached
+        )
+        .is_err());
+        let placed = dirs.headless_upper(1).join(rel);
+        assert_eq!(std::fs::read(&placed).unwrap(), b"published");
+        assert!(!state.join("preparation.json").exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        let placed_inode = std::fs::metadata(&placed).unwrap().ino();
+        drop(guard);
+        std::fs::remove_dir(state.join("preparation.next")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "headless::provisioning::tests::failed_completion_reopens_and_reuses_complete_file_without_adopting_edits"])
+            .env("QUMA_TEST_PREPARATION_REOPEN", &dirs.root)
+            .output().unwrap();
+        assert!(
+            child.status.success(),
+            "reopened process: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(std::fs::metadata(&placed).unwrap().ino(), placed_inode);
+        assert!(state.join("preparation.json").is_file());
+        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+
+        std::fs::write(&source, b"new-published").unwrap();
+        let changed = inventory_from_manifest(&dirs, vec![]).unwrap();
+        assert!(prepare_private_client(
+            &dirs,
+            &policy,
+            1,
+            &guard,
+            &changed,
+            VerificationMode::Cached
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&placed).unwrap(), b"published");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn manifest_rejects_incomplete_unsafe_and_conflicting_entries_before_preparation() {
+        for runtime in ["SPT_Runtime", "SPT"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(temp.path().to_owned());
+            let source = format!("{runtime}/user/mods/Example/bundles/example.bundle");
+            let published = dirs.mod_overlay().join(&source);
+            std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+            std::fs::write(&published, b"bundle").unwrap();
+            std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
+            let valid = BundleManifestEntry {
+                mod_path: source.clone(),
+                file_name: "example.bundle".into(),
+                crc: 2776314621,
+                size: 6,
+            };
+            let inventory = inventory_from_manifest(&dirs, vec![valid.clone()]).unwrap();
+            assert!(inventory.files.contains_key(&PathBuf::from(format!(
+                "{runtime}/user/cache/bundles/A57B32FD/example.bundle"
+            ))));
+            assert!(inventory_from_manifest(&dirs, vec![valid.clone(), valid.clone()]).is_err());
+            let second = format!("{runtime}/user/mods/Other/bundles/example.bundle");
+            let second_path = dirs.mod_overlay().join(&second);
+            std::fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+            std::fs::write(&second_path, b"bundle").unwrap();
+            assert!(
+                inventory_from_manifest(
+                    &dirs,
+                    vec![
+                        valid.clone(),
+                        BundleManifestEntry {
+                            mod_path: second,
+                            ..valid.clone()
+                        }
+                    ]
+                )
+                .is_err(),
+                "distinct sources cannot collide on one effective cache identity"
+            );
+            assert!(
+                inventory_from_manifest(
+                    &dirs,
+                    vec![
+                        valid.clone(),
+                        BundleManifestEntry {
+                            crc: 0,
+                            ..valid.clone()
+                        }
+                    ]
+                )
+                .is_err(),
+                "one source cannot carry conflicting cache identities"
+            );
+            for bad in [
+                BundleManifestEntry {
+                    size: 5,
+                    ..valid.clone()
+                },
+                BundleManifestEntry {
+                    crc: 0,
+                    ..valid.clone()
+                },
+                BundleManifestEntry {
+                    mod_path: format!("{runtime}/user/mods/bundles/example.bundle"),
+                    ..valid.clone()
+                },
+                BundleManifestEntry {
+                    mod_path: "../outside/example.bundle".into(),
+                    ..valid.clone()
+                },
+                BundleManifestEntry {
+                    file_name: "../example.bundle".into(),
+                    ..valid.clone()
+                },
+                BundleManifestEntry {
+                    file_name: "other.bundle".into(),
+                    ..valid.clone()
+                },
+            ] {
+                assert!(inventory_from_manifest(&dirs, vec![bad]).is_err());
+            }
+            std::fs::remove_file(&published).unwrap();
+            assert!(inventory_from_manifest(&dirs, vec![valid]).is_err());
+            assert!(
+                !dirs.headless_upper(1).exists(),
+                "inventory failure must not seed a client"
+            );
+        }
+    }
+}

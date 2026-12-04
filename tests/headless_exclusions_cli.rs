@@ -181,6 +181,313 @@ impl Fixture {
     }
 }
 
+// Only fixture-owned loopback HTTPS sockets are used by the preparation checks.
+struct ManifestServer {
+    port: u16,
+    calls: Arc<Mutex<Vec<String>>>,
+    done: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+impl ManifestServer {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                        .into(),
+                )
+                .unwrap(),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (recorded, ending) = (calls.clone(), done.clone());
+        let join = std::thread::spawn(move || {
+            while !ending.load(Ordering::SeqCst) {
+                let (socket, _) = match listener.accept() {
+                    Ok(socket) => socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("manifest listener: {e}"),
+                };
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let line = String::from_utf8(request)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let allowed = line == "GET /singleplayer/bundles HTTP/1.1";
+                recorded.lock().unwrap().push(line);
+                let (status, body) = if allowed {
+                    (200, "[]")
+                } else {
+                    (500, "unexpected API/control call")
+                };
+                write!(stream, "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        Self {
+            port,
+            calls,
+            done,
+            join: Some(join),
+        }
+    }
+}
+impl Drop for ManifestServer {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.join.take().unwrap().join().unwrap();
+    }
+}
+
+impl Fixture {
+    fn run_prepare(
+        &self,
+        server: &Server,
+        config: Option<&Path>,
+        env_config: Option<&Path>,
+    ) -> std::process::Output {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quma"));
+        // Child-only isolation: inherited endpoint/config overrides must not escape
+        // the fixture or interfere with the precedence witness.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("QUMA_") {
+                cmd.env_remove(key);
+            }
+        }
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("DOCKER_HOST", format!("unix://{}", server.socket.display()))
+            .current_dir(&self.dirs.root)
+            .arg("--quma-dir")
+            .arg(&self.dirs.root);
+        if let Some(config) = config {
+            cmd.arg("--config").arg(config);
+        }
+        if let Some(config) = env_config {
+            cmd.env("QUMA_CONFIG", config);
+        }
+        cmd.args(["headless", "prepare", "1", "--check"])
+            .output()
+            .unwrap()
+    }
+
+    fn assert_prepare_read_only(
+        &self,
+        server: &Server,
+        manifest: &ManifestServer,
+        before: &BTreeMap<std::path::PathBuf, Vec<u8>>,
+        output: &std::process::Output,
+    ) {
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(before, &snapshot(&self.dirs.root));
+        let calls = manifest.calls.lock().unwrap();
+        assert!(
+            !calls.is_empty(),
+            "selected manifest endpoint was not observed"
+        );
+        assert!(calls
+            .iter()
+            .all(|call| call == "GET /singleplayer/bundles HTTP/1.1"));
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| {
+            call.starts_with("GET ") && call.contains("/containers/fika-headless-1/json")
+        }));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("must-not-print"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-print"));
+        assert!(!self.dirs.root.join("headless-policy").exists());
+    }
+}
+
+#[test]
+fn prepare_check_respects_explicit_config() {
+    let f = Fixture::new();
+    let selected = ManifestServer::new();
+    let unselected = ManifestServer::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\n",
+            unselected.port
+        ),
+    )
+    .unwrap();
+    let config = f.dirs.root.join("selected.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\n",
+            selected.port
+        ),
+    )
+    .unwrap();
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    // CLI --config must beat both QUMA_CONFIG and the root default.
+    let output = f.run_prepare(&server, Some(&config), Some(&f.dirs.config_path()));
+    f.assert_prepare_read_only(&server, &selected, &before, &output);
+    assert!(unselected.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prepare_check_respects_quma_config() {
+    let f = Fixture::new();
+    let selected = ManifestServer::new();
+    let unselected = ManifestServer::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\n",
+            unselected.port
+        ),
+    )
+    .unwrap();
+    let config = f.dirs.root.join("selected.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\n",
+            selected.port
+        ),
+    )
+    .unwrap();
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare(&server, None, Some(&config));
+    f.assert_prepare_read_only(&server, &selected, &before, &output);
+    assert!(unselected.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prepare_check_does_not_migrate_legacy_config() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let f = Fixture::new();
+    let manifest = ManifestServer::new();
+    let path = f.dirs.config_path();
+    std::fs::write(
+        &path,
+        format!("server_host = '127.0.0.1'\nserver_port = {}\n\n[modsync]\nextra_sync_paths = ['BepInEx/config']\n", manifest.port),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let before = snapshot(&f.dirs.root);
+    let server = Server::new(200, f.inspect());
+    let output = f.run_prepare(&server, None, None);
+    f.assert_prepare_read_only(&server, &manifest, &before, &output);
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(metadata.mode(), after.mode());
+    assert_eq!((metadata.dev(), metadata.ino()), (after.dev(), after.ino()));
+    assert_eq!(metadata.modified().unwrap(), after.modified().unwrap());
+}
+
+// GREEN-only: never execute on the old loader, which ignores http.json and
+// could contact an unrelated localhost default service instead of this fixture.
+#[test]
+fn prepare_check_resolves_http_json_endpoint() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::new();
+    std::fs::write(f.dirs.config_path(), "").unwrap();
+    let configs = f
+        .dirs
+        .server_runtime_dir()
+        .expect("fixture runtime layout is unambiguous")
+        .join("SPT_Data/configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::write(
+        configs.join("http.json"),
+        serde_json::json!({"ip":"0.0.0.0", "port":manifest.port}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        spt_quartermaster::server_detect::resolve_server_addr(
+            &spt_quartermaster::config::Config::default(),
+            &f.dirs,
+        ),
+        ("127.0.0.1".to_owned(), manifest.port),
+        "fallback fixture must resolve only its owned endpoint",
+    );
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare(&server, None, None);
+    f.assert_prepare_read_only(&server, &manifest, &before, &output);
+}
+
+// GREEN-only for the same default-endpoint risk as the fallback test above.
+#[test]
+fn prepare_check_does_not_create_missing_config() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::new();
+    std::fs::remove_file(f.dirs.config_path()).unwrap();
+    let configs = f
+        .dirs
+        .server_runtime_dir()
+        .expect("fixture runtime layout is unambiguous")
+        .join("SPT_Data/configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::write(
+        configs.join("http.json"),
+        serde_json::json!({"ip":"0.0.0.0", "port":manifest.port}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        spt_quartermaster::server_detect::resolve_server_addr(
+            &spt_quartermaster::config::Config::default(),
+            &f.dirs,
+        ),
+        ("127.0.0.1".to_owned(), manifest.port),
+        "missing-config fixture must resolve only its owned endpoint",
+    );
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare(&server, None, None);
+    f.assert_prepare_read_only(&server, &manifest, &before, &output);
+    assert!(!f.dirs.config_path().exists());
+}
+
 #[test]
 fn offline_cli_check_is_read_only_and_bypasses_fika_and_tokens() {
     let f = Fixture::new();
@@ -262,6 +569,27 @@ fn offline_cli_rechecks_original_container_identity() {
 }
 
 #[test]
+fn offline_cli_mutation_rechecks_original_container_identity() {
+    let f = Fixture::new();
+    let mut replacement = f.inspect();
+    replacement["Id"] = "replacement-container".into();
+    let server = Server::new(200, serde_json::json!([f.inspect(), replacement]));
+    let output = f.run(&server, false);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("resolved merge descriptor does not belong to original container"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| {
+        call.starts_with("GET ") && call.contains("/containers/fika-headless-1/json")
+    }));
+}
+
+#[test]
 fn offline_cli_engine_error_returns_nonzero_without_start() {
     let f = Fixture::new();
     std::fs::write(
@@ -274,6 +602,11 @@ fn offline_cli_engine_error_returns_nonzero_without_start() {
     let server = Server::new(200, f.inspect());
     let output = f.run(&server, false);
     assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("modified/unverifiable upper"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read(
             f.dirs

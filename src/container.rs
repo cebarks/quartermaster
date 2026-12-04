@@ -23,6 +23,10 @@ pub const DEFAULT_SPT_PORT: u16 = 6969;
 pub struct ContainerManager {
     docker: Arc<Docker>,
     stop_timeout: i32,
+    #[cfg(test)]
+    created_receipt: Option<Arc<parking_lot::Mutex<Option<String>>>>,
+    #[cfg(test)]
+    initial_create_inspect: Option<Arc<parking_lot::Mutex<Option<serde_json::Value>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,7 +179,44 @@ impl ContainerManager {
         Ok(Self {
             docker: Arc::new(docker),
             stop_timeout: stop_timeout as i32,
+            #[cfg(test)]
+            created_receipt: None,
+            #[cfg(test)]
+            initial_create_inspect: None,
         })
+    }
+
+    /// Test-only explicit private connection; never consults the host socket or environment.
+    #[cfg(test)]
+    pub(crate) fn with_test_connection(
+        docker: Docker,
+        receipt: Arc<parking_lot::Mutex<Option<String>>>,
+        initial: Arc<parking_lot::Mutex<Option<serde_json::Value>>>,
+    ) -> Self {
+        Self {
+            docker: Arc::new(docker),
+            stop_timeout: 1,
+            created_receipt: Some(receipt),
+            initial_create_inspect: Some(initial),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_create_response(&self, id: &str) {
+        if let Some(slot) = &self.created_receipt {
+            *slot.lock() = Some(id.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_initial_inspect(
+        &self,
+        inspect: &ContainerInspectResponse,
+    ) -> Result<()> {
+        if let Some(slot) = &self.initial_create_inspect {
+            *slot.lock() = Some(serde_json::to_value(inspect)?);
+        }
+        Ok(())
     }
 
     pub fn docker(&self) -> &Docker {
@@ -462,6 +503,23 @@ impl ContainerManager {
             )
             .await
             .with_context(|| format!("failed to remove container '{container}'"))
+    }
+
+    pub(crate) async fn remove_container_exact_nonforced(&self, container: &str) -> Result<()> {
+        tracing::debug!(container, "removing container by exact id without force");
+        self.docker
+            .remove_container(
+                container,
+                Some(
+                    RemoveContainerOptionsBuilder::default()
+                        .force(false)
+                        .v(false)
+                        .link(false)
+                        .build(),
+                ),
+            )
+            .await
+            .with_context(|| format!("failed to remove container '{container}' by exact id"))
     }
 
     pub async fn detect_containers_by_label(&self, key: &str, value: &str) -> Result<Vec<String>> {

@@ -28,12 +28,13 @@ pub(crate) fn current_policy(db: &Mutex<Database>) -> Result<PolicySnapshot> {
 pub(crate) async fn start_locked(
     manager: &ContainerManager,
     dirs: &QumaDirs,
+    spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
     guard: Arc<PolicyOperationGuard>,
 ) -> Result<()> {
     let policy = current_policy(db)?;
-    runtime::prepare_stopped_client(manager, dirs, policy, client, guard.clone()).await?;
+    runtime::prepare_stopped_client(manager, dirs, spt, policy, client, guard.clone()).await?;
     guard.validate(dirs, client)?;
     manager.start(&format!("fika-headless-{client}")).await
 }
@@ -41,6 +42,7 @@ pub(crate) async fn start_locked(
 pub(crate) async fn restart_locked(
     manager: &ContainerManager,
     dirs: &QumaDirs,
+    spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
     guard: Arc<PolicyOperationGuard>,
@@ -50,5 +52,5 @@ pub(crate) async fn restart_locked(
     if manager.is_running(&name).await? {
         manager.stop(&name).await?;
     }
-    start_locked(manager, dirs, db, client, guard).await
+    start_locked(manager, dirs, spt, db, client, guard).await
 }

@@ -1,4 +1,70 @@
-# Headless exclusion reconciliation
+# Headless preparation and exclusion reconciliation
+
+## Cold private preparation
+
+Before the first configuration boot and again before the final boot or a stopped
+start/restart, Quartermaster reads the effective installation layers and a complete
+typed SPT bundle manifest. It verifies published plugin, patcher, tracked canonical
+direct `EscapeFromTarkov_Data/Managed/*.dll`, missing default configuration and
+bundle bytes, then copies missing entries to the client's private upper using
+verified same-filesystem placement. Bundle cache paths include the upstream CRC;
+invalid paths, duplicates, missing files or CRC/size mismatches block the start.
+Both current `SPT_Runtime/` and legacy `SPT/` server trees are supported; an
+installation with both server marker sets is ambiguous and refused.
+
+Managed DLL admission uses the same loaded policy snapshot as the rest of the
+inventory. Only direct tracked canonical Managed DLLs are considered: no vanilla,
+untracked, or nested-tree traversal occurs. Before inventory admission, each
+included DLL must have a recorded canonical XXH3-128 hash, a nonnegative recorded
+size, and current effective bytes matching that evidence; excluded entries are not
+resurrected by preparation. For selected legacy rebaseline or current-baseline
+rehash/republication recovery, see [Explicit server rebaseline](convoy-client-files.md#explicit-server-rebaseline).
+
+Preparation is additive: existing config and unrelated private files are retained.
+A differing existing file is a conflict, not an invitation to overwrite it.
+Interrupted copies leave no partially published destination; already completed
+files can be verified and reused on retry. A receipt records verification, not
+permission to delete or replace unowned bytes. The exclusion policy and its
+generation/journal ownership are checked before any seed; excluded, hidden,
+pending, retired and quarantined entries cannot be resurrected by preparation.
+Re-inclusion still belongs to the exclusion reconciler.
+
+An unchanged stopped client checks bound file identity/size/times and two bounded
+content windows (first and last 4 KiB) rather than rehashing every destination;
+`--full` hashes every destination byte. Inventory loading still hashes published
+sources before an eligible start. Running clients are not mutated
+or restarted by observation. A changed publication or invalid evidence requires
+fresh verification. An ordinary preparation failure must be diagnosed and
+corrected before retrying or starting, not bypassed by deleting journals or
+blindly rebuilding the overlay.
+
+For failed fresh-client creation, automatic removal is attempted only for the
+provably original, never-started container in its created state after its
+operation guard, exact ID, name, state and backing are validated; removal uses
+that ID without force or volume deletion. Refused or uncertain rollback can
+leave state behind, and cancellation does not promise automatic cleanup. Preserve the initiating
+error and any rollback diagnostic, inspect the original container and backing
+before further action, and never delete an uncertain container or policy
+evidence merely to retry.
+
+```sh
+quma --quma-dir /path/to/quma headless prepare 1 --check
+quma --quma-dir /path/to/quma headless prepare 1 --check --full
+quma --quma-dir /path/to/quma headless prepare 1 --full
+```
+
+The on-demand `--check` reports pending and conflicting paths for a strictly
+identified running or stopped client without creating a lock, receipt or policy
+state. It loads and verifies published inventory on request, then rechecks the
+container/backing and parsed exclusion journal plus directory-attached generation
+proofs before reporting success (including the stopped-client path). Concurrent
+semantic journal changes at the final inspection refuse a stale report. Ordinary
+unchanged supervisor ticks do not perform this bulk check. Running clients remain
+pending until a safe stopped preparation, never restarted by the diagnostic. Applying preparation
+without `--check` holds the regular per-client lifecycle guard
+and requires strict stopped-container inspection; it does not stop, start or
+create a client, drain the queue, or grant creation proof from an empty native
+inspection. Resolve conflicts or publication errors before retrying.
 
 Mod groups marked `exclude_headless` control tracked client files in each managed headless client's private native overlay. Exclusion never deletes shared player/server publications or per-client configuration. Existing private copies are verified and quarantined outside the game view; lower-only payloads are hidden through native copy-on-write overlay operations. Re-inclusion restores verified current published bytes rather than stale quarantined bytes, and unrelated files and unowned masks remain untouched.
 

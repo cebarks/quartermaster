@@ -46,7 +46,7 @@ impl ScopedDir {
         Ok(scope)
     }
 
-    fn verify_identity(&self) -> Result<()> {
+    pub(crate) fn verify_identity(&self) -> Result<()> {
         #[cfg(unix)]
         {
             use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -224,6 +224,16 @@ impl ScopedDir {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_native_whiteout(&self, path: &Path) -> Result<bool> {
+        use cap_std::fs::MetadataExt;
+        validate_relative(path)?;
+        self.verify_identity()?;
+        let metadata = self.dir.symlink_metadata(path)?;
+        self.verify_identity()?;
+        Ok(is_kernel_whiteout(metadata.mode(), metadata.rdev()))
+    }
+
     pub(crate) fn file_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>> {
         let child = self.child(path)?;
         let names = child
@@ -361,6 +371,35 @@ impl ScopedDir {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         Ok(self.dir.open_with(relative, &options)?.into_std())
+    }
+
+    /// Publish a fully synced temporary file without replacing an unowned target.
+    pub(crate) fn publish_new_file(&self, temporary: &Path, target: &Path) -> Result<()> {
+        validate_relative(temporary)?;
+        validate_relative(target)?;
+        self.verify_identity()?;
+        let parent = target.parent().context("target has no parent")?;
+        self.require_unaliased_directories(parent)?;
+        self.dir.hard_link(temporary, &self.dir, target)?;
+        self.dir.open_dir(parent)?.open(".")?.sync_all()?;
+        self.dir.remove_file(temporary)?;
+        self.verify_identity()
+    }
+
+    /// Atomic receipt replacement; never overwrite a nonregular state entry.
+    pub(crate) fn replace_or_publish_file(&self, temporary: &Path, target: &Path) -> Result<()> {
+        validate_relative(temporary)?;
+        validate_relative(target)?;
+        if self.entry_type(target)?.is_some_and(|kind| !kind.is_file()) {
+            bail!("receipt path is not a regular file");
+        }
+        self.verify_identity()?;
+        self.dir.rename(temporary, &self.dir, target)?;
+        self.dir
+            .open_dir(target.parent().context("receipt has no parent")?)?
+            .open(".")?
+            .sync_all()?;
+        self.verify_identity()
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> Result<()> {

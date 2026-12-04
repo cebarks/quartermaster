@@ -181,6 +181,7 @@ impl HeadlessService {
                 crate::headless::exclusions::lifecycle::start_locked(
                     &self.container_mgr,
                     &self.dirs,
+                    &self.spt_client(),
                     &self.db,
                     index,
                     guard.clone(),
@@ -192,6 +193,7 @@ impl HeadlessService {
                 crate::headless::exclusions::lifecycle::restart_locked(
                     &self.container_mgr,
                     &self.dirs,
+                    &self.spt_client(),
                     &self.db,
                     index,
                     guard.clone(),
@@ -285,6 +287,7 @@ impl HeadlessService {
                 crate::headless::exclusions::lifecycle::start_locked(
                     &self.container_mgr,
                     &self.dirs,
+                    &self.spt_client(),
                     &self.db,
                     index,
                     guard.clone(),
@@ -895,7 +898,7 @@ mod lifecycle_tests {
                     std::fs::create_dir_all(f.dirs.headless_upper(1)).unwrap();
                     std::fs::create_dir_all(f.dirs.headless_work(1)).unwrap();
                     let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
-                    crate::headless::exclusions::lifecycle::start_locked(&f.manager, &f.dirs, &f.db, 1, guard).await.unwrap();
+                    crate::headless::exclusions::lifecycle::start_locked(&f.manager, &f.dirs, &svc.spt_client(), &f.db, 1, guard).await.unwrap();
                 },
             );
         }

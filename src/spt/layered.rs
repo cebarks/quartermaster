@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 
@@ -10,9 +11,31 @@ use super::scoped::ScopedDir;
 /// Scoped reads from the installation's overlay view, without mounting it.
 pub(crate) struct LayeredFiles {
     scopes: Vec<(usize, ScopedDir)>,
+    missing_roots: Vec<std::path::PathBuf>,
 }
 
 impl LayeredFiles {
+    /// Enumerate candidates across layers; resolve their actual visibility
+    /// through the same capability-backed read used to copy the bytes.
+    pub(crate) fn visible_files(&self, root: &Path) -> Result<Vec<std::path::PathBuf>> {
+        let mut candidates = BTreeSet::new();
+        for (_, scope) in &self.scopes {
+            collect_candidates(scope, root, &mut candidates)?;
+        }
+        let mut files = Vec::new();
+        for path in candidates {
+            match self.read_exact_source(&path, true) {
+                Ok(Some(_)) => files.push(path),
+                Ok(None) => {}
+                Err(e)
+                    if e.to_string()
+                        .contains("file is deleted in an installation layer") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(files)
+    }
+
     pub(crate) fn open(dirs: &QumaDirs) -> Result<Self> {
         let roots = if dirs.is_legacy() {
             vec![dirs.spt_server.clone()]
@@ -24,14 +47,40 @@ impl LayeredFiles {
             ]
         };
         let mut scopes = Vec::new();
+        let mut missing_roots = Vec::new();
         for (layer, root) in roots.into_iter().enumerate() {
             match ScopedDir::open(&root) {
                 Ok(scope) => scopes.push((layer, scope)),
-                Err(e) if is_not_found(&e) => continue,
+                Err(e) if is_not_found(&e) => match std::fs::symlink_metadata(&root) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing_roots.push(root);
+                    }
+                    Ok(_) => bail!("installation layer root is present but cannot be opened"),
+                    Err(error) => return Err(error.into()),
+                },
                 Err(e) => return Err(e),
             }
         }
-        Ok(Self { scopes })
+        Ok(Self {
+            scopes,
+            missing_roots,
+        })
+    }
+
+    /// Recheck retained directories and absent candidates without reopening
+    /// source bytes or changing layer precedence.
+    pub(crate) fn verify_identity(&self) -> Result<()> {
+        for (_, scope) in &self.scopes {
+            scope.verify_identity()?;
+        }
+        for root in &self.missing_roots {
+            match std::fs::symlink_metadata(root) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => bail!("installation layer appeared during preparation"),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read(&self, relative: &Path, client_only: bool) -> Result<File> {
@@ -82,7 +131,18 @@ impl LayeredFiles {
                     return Ok(Some((*layer, file)));
                 }
                 Ok(None) => bail!("file is deleted in an installation layer"),
-                Err(e) if is_not_found(&e) && !scope.blocks_lower_layer(relative)? => continue,
+                Err(e) if is_not_found(&e) => {
+                    if scope.blocks_lower_layer(relative)? {
+                        bail!("file is deleted in an installation layer");
+                    }
+                    continue;
+                }
+                Err(e) if is_not_directory(&e) => {
+                    if scope.blocks_lower_layer(relative)? {
+                        bail!("file is deleted in an installation layer");
+                    }
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -90,8 +150,170 @@ impl LayeredFiles {
     }
 }
 
+fn collect_candidates(
+    scope: &ScopedDir,
+    root: &Path,
+    candidates: &mut BTreeSet<std::path::PathBuf>,
+) -> Result<()> {
+    let (names, _) = scope.overlay_directory(root)?;
+    for name in names {
+        if name.to_string_lossy().starts_with(".wh.") {
+            continue;
+        }
+        let child = root.join(name);
+        match scope.entry_type(&child)? {
+            Some(kind) if kind.is_dir() => collect_candidates(scope, &child, candidates)?,
+            Some(kind) if kind.is_file() => {
+                candidates.insert(child);
+            }
+            #[cfg(target_os = "linux")]
+            Some(_) if scope.is_native_whiteout(&child)? => (),
+            Some(_) => bail!("unsupported published entry: {}", child.display()),
+            None => (),
+        }
+    }
+    Ok(())
+}
+
 fn is_not_found(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(target_os = "linux")]
+fn is_not_directory(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.raw_os_error() == Some(libc::ENOTDIR))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_not_directory(_: &anyhow::Error) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod native_whiteout_tests {
+    use super::*;
+    use anyhow::{ensure, Context};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    // The caller owns a private temporary tree. This creates only a 0:0
+    // character node at a fixed basename relative to its open parent fd.
+    // The node is inspected through metadata only; it is never opened or read.
+    fn zero_device_whiteout(parent: &Path, name: &std::ffi::CStr) -> Result<()> {
+        let directory = File::open(parent)?;
+        // SAFETY: directory remains open throughout mknodat; name is a
+        // NUL-terminated constant without separators; mode is S_IFCHR and
+        // dev_t is zero. No device is opened, mounted, or accessed.
+        let result = unsafe {
+            libc::mknodat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::S_IFCHR | 0o600,
+                0,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("mknodat 0:0 in {}", parent.display()));
+        }
+        let metadata = std::fs::symlink_metadata(parent.join(name.to_str()?))?;
+        ensure!(
+            metadata.mode() & libc::S_IFMT == libc::S_IFCHR && metadata.rdev() == 0,
+            "native fixture is not a 0:0 character node"
+        );
+        Ok(())
+    }
+
+    fn with_preserved_failure(test: impl FnOnce(&Path) -> Result<()>) {
+        let temp = tempfile::Builder::new()
+            .prefix("quma-native-whiteout-")
+            .tempdir()
+            .expect("private fixture root");
+        // Catch only to retain the fixture; never recover from or continue after a panic.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(temp.path())));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let root = temp.keep();
+                let receipt = root.join("FAILURE.txt");
+                let receipt_result = std::fs::write(&receipt, format!("{error:#}\n"));
+                panic!(
+                    "native whiteout fixture/behavior failed: {error:#}; retained root and on-disk metadata: {}; receipt {}: {receipt_result:?}",
+                    root.display(),
+                    receipt.display()
+                );
+            }
+            Err(payload) => {
+                let root = temp.keep();
+                let receipt = root.join("FAILURE.txt");
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                let receipt_result = std::fs::write(&receipt, format!("panic: {message}\n"));
+                eprintln!(
+                    "native whiteout panic: retained root and on-disk metadata: {}; receipt {}: {receipt_result:?}",
+                    root.display(),
+                    receipt.display()
+                );
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    fn layers(lower: &Path, upper: &Path) -> Result<LayeredFiles> {
+        Ok(LayeredFiles {
+            scopes: vec![(0, ScopedDir::open(upper)?), (1, ScopedDir::open(lower)?)],
+            missing_roots: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn native_zero_whiteout_hides_lower_plugin_but_keeps_live_files() {
+        with_preserved_failure(|root| {
+            let lower = root.join("lower");
+            let upper = root.join("upper");
+            let relative = Path::new("BepInEx/plugins");
+            for base in [&lower, &upper] {
+                std::fs::create_dir_all(base.join(relative))?;
+            }
+            std::fs::write(lower.join(relative).join("Deleted.dll"), b"lower secret")?;
+            std::fs::write(lower.join(relative).join("Live.dll"), b"live")?;
+            zero_device_whiteout(&upper.join(relative), c"Deleted.dll")?;
+            let visible = layers(&lower, &upper)?.visible_files(relative)?;
+            ensure!(
+                visible == vec![relative.join("Live.dll")],
+                "unexpected visible files: {visible:?}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn native_zero_whiteout_directory_ancestor_hides_lower_child_without_enotdir() {
+        with_preserved_failure(|root| {
+            let lower = root.join("lower");
+            let upper = root.join("upper");
+            let relative = Path::new("BepInEx/plugins");
+            std::fs::create_dir_all(lower.join(relative).join("Deleted"))?;
+            std::fs::create_dir_all(upper.join(relative))?;
+            std::fs::write(
+                lower.join(relative).join("Deleted/Child.dll"),
+                b"lower secret",
+            )?;
+            std::fs::write(lower.join(relative).join("Live.dll"), b"live")?;
+            zero_device_whiteout(&upper.join(relative), c"Deleted")?;
+            let visible = layers(&lower, &upper)?.visible_files(relative)?;
+            ensure!(
+                visible == vec![relative.join("Live.dll")],
+                "unexpected visible files: {visible:?}"
+            );
+            Ok(())
+        });
+    }
 }

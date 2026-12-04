@@ -4,6 +4,16 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Add `quma headless prepare <client> [--check] [--full]` to inspect or prepare a stopped client's private mod payload and bundle cache.
+
+### Fixed
+
+- Prepare published client plugins, patchers, tracked direct Managed dependencies with recorded canonical XXH3-128/size matches, missing configuration defaults, and verified bundle-cache files before headless configuration or game startup. Additive preparation and fresh-create preserve client configuration, profiles, Wine state, and exclusion ownership; explicit full overlay/Wine-prefix rebuilds remain destructive. Stale, pending, malformed, or mismatched Managed evidence now blocks start instead of seeding unverified DLLs or booting a partial client.
+- Accept Podman's omitted pre-boot game-overlay binding only for the exact owned creation request, without relaxing ordinary stopped-client inspection.
+- Preserve headless client definitions and non-form settings when saving settings with a blank or absent deprecated install-directory field.
+
 ## [0.6.0] - 2026-11-26
 
 ### Breaking

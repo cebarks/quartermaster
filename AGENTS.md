@@ -86,7 +86,7 @@ Single Rust binary — the CLI and actix-web server share the same codebase. The
 - **`src/logging/`** — Structured logging with tracing. `mod.rs` has `LogBroadcast` (tokio broadcast + ring buffer), tracing subscriber setup, and per-layer target filtering. `compact.rs` is a custom compact console formatter. `writer.rs` is an async SQLite log writer for the log viewer. Supports console, file (with rotation), SQLite persistence, and web broadcast (SSE). Web log viewer caps DOM at 2000 entries with `trimOldEntries()` and disconnects SSE on hidden tabs.
 - **`src/config.rs`** — Config types (serde TOML), env var overrides (`QUMA_*` prefix), and config resolution logic.
 - **`src/convoy/`** — Convoy mod distribution (replaces deprecated modsync/NarcoNet). `catalog.rs` builds the mod catalog, `download.rs` handles mod file downloads, `migrate.rs` migrates from the old modsync config format.
-- **`src/headless_sync.rs`** — Syncs Fika-managed files (`BepInEx/plugins/Fika/`, `Fika.Headless/`) to headless client overlays.
+- **`src/headless/provisioning.rs`** — Validates published client payloads and bundle manifests, and prepares guarded private headless overlays before startup.
 - **`src/numa.rs`** — NUMA topology detection for container CPU pinning.
 - **`src/tls.rs`** — TLS certificate loading/generation for the HTTPS proxy.
 - **`src/dirs.rs`** — `QumaDirs` struct: resolves the data layout (`spt-server/`, `headless/`, `overlays/`) with legacy flat-layout migration, and exposes layout-aware accessors (`server_runtime_dir()`, `server_mods_dir()`, profile/overlay paths) that follow the `SPT_Runtime` versus legacy `SPT` runtime tree.

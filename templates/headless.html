@@ -208,8 +208,8 @@
         <h2>Configuration</h2>
 
         <div class="form-group">
-            <label for="clients_install_dir">Install Directory</label>
-            <input type="text" id="clients_install_dir" name="install_dir" value="{% if let Some(c) = &config.headless %}{{ c.install_dir.display() }}{% endif %}" placeholder="/path/to/fika-client">
+            <span>Headless data location</span>
+            <p class="text-muted text-sm"><code>{{ headless_location }}</code> (managed by Quartermaster; not changed by this form)</p>
         </div>
 
         <div class="form-group">

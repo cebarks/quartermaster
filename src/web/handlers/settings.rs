@@ -140,7 +140,9 @@ pub struct LoggingSettingsForm {
 #[derive(serde::Deserialize)]
 pub struct HeadlessSettingsForm {
     csrf_token: String,
-    install_dir: String,
+    // Older clients may still submit install_dir; it is no longer a setting.
+    #[serde(default, rename = "install_dir")]
+    _install_dir: Option<String>,
     restart_policy: String,
     max_restart_attempts: u32,
     restart_backoff_cap: u64,
@@ -385,7 +387,6 @@ pub async fn save_logging_settings(
         .finish())
 }
 
-#[allow(deprecated)]
 pub async fn save_headless_settings(
     state: Data<AppState>,
     req: HttpRequest,
@@ -402,7 +403,10 @@ pub async fn save_headless_settings(
 
     let _guard = state.config_lock.lock();
     let mut config = Config::load(&state.config_path).map_err(WebError::from)?;
-    let existing = config.headless.as_ref();
+    let mut headless = config
+        .headless
+        .take()
+        .unwrap_or_else(HeadlessConfig::default);
 
     let (numa_auto, numa_node) = match form.numa_policy.as_str() {
         "auto" => (true, None),
@@ -410,40 +414,21 @@ pub async fn save_headless_settings(
         "none" => (false, None),
         _ => {
             // Form fields absent (e.g., no NUMA hardware detected) — preserve existing config
-            existing
-                .map(|h| (h.numa_auto, h.numa_node))
-                .unwrap_or((false, None))
+            (headless.numa_auto, headless.numa_node)
         }
     };
 
-    let final_config = HeadlessConfig {
-        install_dir: std::path::PathBuf::from(form.install_dir.trim()),
-        restart_policy,
-        max_restart_attempts: form.max_restart_attempts,
-        restart_backoff_cap: form.restart_backoff_cap,
-        base_udp_port: form.base_udp_port,
-        force_ip: existing.and_then(|h| h.force_ip.clone()),
-        image: form.image.trim().to_string(),
-        numa_auto,
-        numa_node,
-        clients: existing.map(|h| h.clients.clone()).unwrap_or_default(),
-        ntsync: existing.map(|h| h.ntsync).unwrap_or(true),
-        esync: existing.map(|h| h.esync).unwrap_or(false),
-        fsync: existing.map(|h| h.fsync).unwrap_or(false),
-        server_ready_timeout: form.server_ready_timeout,
-        use_upnp: form.use_upnp.is_some(),
-        physical_cores_only: form.physical_cores_only.is_some(),
-        memory_restart_threshold: existing
-            .map(|h| h.memory_restart_threshold)
-            .unwrap_or(20_000),
-        numa_pin_memory: existing.map(|h| h.numa_pin_memory).unwrap_or(false),
-    };
-
-    config.headless = if form.install_dir.trim().is_empty() {
-        None
-    } else {
-        Some(final_config)
-    };
+    headless.restart_policy = restart_policy;
+    headless.max_restart_attempts = form.max_restart_attempts;
+    headless.restart_backoff_cap = form.restart_backoff_cap;
+    headless.base_udp_port = form.base_udp_port;
+    headless.image = form.image.trim().to_string();
+    headless.numa_auto = numa_auto;
+    headless.numa_node = numa_node;
+    headless.server_ready_timeout = form.server_ready_timeout;
+    headless.use_upnp = form.use_upnp.is_some();
+    headless.physical_cores_only = form.physical_cores_only.is_some();
+    config.headless = Some(headless);
 
     state.persist_config(&config)?;
 

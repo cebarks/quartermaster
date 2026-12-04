@@ -40,6 +40,19 @@ just test                       # run all tests
 cargo test <test_name>          # run a specific test
 ```
 
+The ordinary Linux test suite includes real native container fixtures. Run it only
+in an approved, capable environment with working local Podman and its OCI runtime
+and overlay helpers, `unshare` (util-linux), `ip` (iproute2), a C compiler and libc
+development files for the normal dynamic toolchain, `ldd`, and `tar`. The fixtures
+also require Linux namespace/private-mount capabilities and the ability to create
+an actual character-device 0:0 overlay whiteout. Missing capabilities fail visibly;
+these tests are not silently skipped. This is not an instruction to change host
+security policy to make them run.
+
+The native fixtures use a synthetic observer, not real Wine or EFT. Passing them
+does not qualify gameplay, host-rootless operation, or quota enforcement. Manual
+project validation gates remain required.
+
 Write tests for new features and bug fixes. Integration tests often provide more value than unit tests.
 
 ### Security audits
@@ -57,11 +70,15 @@ just audit
 python3 -m unittest discover -s scripts -p 'test_audit.py' -v
 ```
 
-There is one temporary risk acceptance: **RUSTSEC-2026-0258 for registry `h2` 0.3.27 only** (`registry+https://github.com/rust-lang/crates.io-index`). Actix still depends on that unpatched release; the [upstream migration issue](https://github.com/actix/actix-web/issues/4199) is open and the [old-series backport was declined](https://github.com/hyperium/h2/pull/948#issuecomment-5587273695).
+There is one temporary risk acceptance and one non-applicability exception, each scoped to an exact advisory, package version, and registry source.
 
-This is a real HTTP/2 memory-exhaustion/denial-of-service risk, not an unused dependency or a patched library. Native TLS and HTTP/2 behavior remain unchanged. The audit prints the acceptance on every affected run and still fails for the same advisory on any other version or source, any other vulnerability, or an audit execution/report error. Warnings remain visible. Advisory-wide ignores, severity/target filters, and suppression of the default `unmaintained`, `unsound`, and `notice` warning categories are rejected rather than silently hiding findings.
+The temporary risk acceptance is **RUSTSEC-2026-0258 for registry `h2` 0.3.27 only** (`registry+https://github.com/rust-lang/crates.io-index`). Actix still depends on that unpatched release; the [upstream migration issue](https://github.com/actix/actix-web/issues/4199) is open and the [old-series backport was declined](https://github.com/hyperium/h2/pull/948#issuecomment-5587273695).
 
-Remove the exception from `scripts/audit.py` when Actix no longer brings in this vulnerable release. Do not add the advisory to Cargo Audit's ignore list: that would also hide affected `h2` 0.4 versions. Raw `cargo audit` intentionally remains nonzero while the accepted finding exists; `just audit` is the policy-aware local/CI check.
+This is a real HTTP/2 memory-exhaustion/denial-of-service risk, not an unused dependency or a patched library. Native TLS and HTTP/2 behavior remain unchanged. The audit prints each exception on every affected run and still fails for either advisory on any other version or source, any vulnerability without an exact exception, or an audit execution/report error. Warnings remain visible. Advisory-wide ignores, severity/target filters, and suppression of the default `unmaintained`, `unsound`, and `notice` warning categories are rejected rather than silently hiding findings.
+
+Remove the exception from `scripts/audit.py` when Actix no longer brings in this vulnerable release. Do not add the advisory to Cargo Audit's ignore list: that would also hide affected `h2` 0.4 versions. Raw `cargo audit` intentionally remains nonzero while accepted findings exist; `just audit` is the policy-aware local/CI check.
+
+The non-applicability exception is **RUSTSEC-2026-0594 for registry `cookie` 0.16.2 only** (`registry+https://github.com/rust-lang/crates.io-index`). The [advisory](https://rustsec.org/advisories/RUSTSEC-2026-0594.html) requires a fork without a subsequent exec, followed by encrypted-cookie creation on the forking thread in multiple resulting processes using the same key. Quartermaster does not use this process model. Reassess this exception before introducing fork-without-exec workers or similar process-model changes. Remove it when Actix supports a patched cookie release (currently `cookie >=0.18.3`); do not add an advisory-wide ignore.
 
 ## Code Style
 

@@ -938,14 +938,14 @@ pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
     // Determine current count
     let current_count = managed.len() as u32;
 
-    // Only ensure headless plugin when we'll actually have containers.
-    // Mod sync is no longer needed — headless clients see mods via the
-    // overlay (mod_overlay is a lower layer in the headless mount), so
-    // changes from install/update/remove are visible automatically.
+    // Only ensure the headless plugin when we'll actually have containers.
+    // The mod overlay publishes inputs to guarded private preparation; it is
+    // not a lower layer in a headless client's game mount. Changes become
+    // visible only after a stopped client's next successful preparation.
     if desired_count > 0 {
         // Ensure Fika.Headless plugin is installed (GitHub-only, not on Forge).
-        // Write to mod_overlay so it's visible to both SPT server and headless
-        // overlays without modifying the base headless install directory.
+        // Publish to mod_overlay for the SPT server and for private headless
+        // preparation without modifying the base headless installation.
         ensure_fika_headless(forge, &dirs.mod_overlay()).await?;
     }
 
@@ -1107,6 +1107,7 @@ async fn restart_running_clients(
                         if let Err(e) = crate::headless::exclusions::lifecycle::restart_locked(
                             container_mgr,
                             ctx.dirs,
+                            ctx.spt_client,
                             ctx.db,
                             i,
                             guards[(i - 1) as usize].clone(),
@@ -1549,6 +1550,7 @@ async fn create_client_container(
         crate::headless::exclusions::runtime::prepare_created_client(
             container_mgr,
             dirs,
+            ctx.spt_client,
             policy,
             index,
             created.take().context("missing owned creation proof")?,
@@ -1594,6 +1596,7 @@ async fn create_client_container(
         crate::headless::exclusions::runtime::prepare_created_client(
             container_mgr,
             dirs,
+            ctx.spt_client,
             policy,
             index,
             created,
@@ -1605,6 +1608,7 @@ async fn create_client_container(
         crate::headless::exclusions::lifecycle::start_locked(
             container_mgr,
             dirs,
+            ctx.spt_client,
             ctx.db,
             index,
             guard.clone(),
@@ -1618,7 +1622,208 @@ async fn create_client_container(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
+    /// Real consumer with an explicit private provider and fixture-owned guard.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn native_create(
+        manager: &crate::container::ContainerManager,
+        dirs: &crate::dirs::QumaDirs,
+        db: &std::sync::Arc<parking_lot::Mutex<crate::db::Database>>,
+        config: &crate::config::Config,
+        hc: &crate::config::HeadlessConfig,
+        spt: &crate::spt::server::SptClient,
+        guard: std::sync::Arc<crate::headless::exclusions::PolicyOperationGuard>,
+    ) -> anyhow::Result<()> {
+        let forge = crate::forge::client::ForgeClient::new()?;
+        let flag = Default::default();
+        let ctx = super::ConvergeContext {
+            container_mgr: manager,
+            headless_config: hc,
+            config,
+            dirs,
+            spt_client: spt,
+            forge: &forge,
+            converging: &flag,
+            db,
+        };
+        super::create_client_container(
+            &ctx,
+            1,
+            Some("profile".into()),
+            false,
+            &crate::numa::NumaTopology::empty(),
+            None,
+            guard,
+        )
+        .await
+    }
+
+    pub(crate) async fn cold_create(
+        f: &crate::headless::exclusions::test_support::Fixture,
+        config: &crate::config::Config,
+        hc: &crate::config::HeadlessConfig,
+        guard: std::sync::Arc<crate::headless::exclusions::PolicyOperationGuard>,
+    ) -> anyhow::Result<()> {
+        let spt = crate::spt::server::SptClient::new(
+            config.server_host.as_deref().unwrap(),
+            config.server_port.unwrap(),
+        )?;
+        let forge = crate::forge::client::ForgeClient::new()?;
+        let flag = Default::default();
+        let ctx = super::ConvergeContext {
+            container_mgr: &f.manager,
+            headless_config: hc,
+            config,
+            dirs: &f.dirs,
+            spt_client: &spt,
+            forge: &forge,
+            converging: &flag,
+            db: &f.db,
+        };
+        super::create_client_container(
+            &ctx,
+            1,
+            Some("profile".into()),
+            false,
+            &crate::numa::NumaTopology::empty(),
+            None,
+            guard,
+        )
+        .await
+    }
+
+    #[test]
+    fn owned_unconfigured_cold_publication_two_boot_matrix() {
+        crate::headless::exclusions::test_support::run_cold_creation_matrix(
+            "client::converge::tests::owned_unconfigured_cold_publication_two_boot_matrix",
+        );
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct GuardPreservation {
+        files: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        journal: Vec<u8>,
+        receipt: Vec<u8>,
+        upper_shape: Vec<String>,
+        state_shape: Vec<String>,
+        large_sha256: String,
+        large_size: usize,
+    }
+
+    fn guard_shape(root: &std::path::Path) -> Vec<String> {
+        fn visit(root: &std::path::Path, at: &std::path::Path, entries: &mut Vec<String>) {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = path.strip_prefix(root).unwrap().display();
+                if path.is_dir() {
+                    entries.push(format!("dir:{name}"));
+                    visit(root, &path, entries);
+                } else {
+                    entries.push(format!("file:{name}"));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        visit(root, root, &mut entries);
+        entries.sort();
+        entries
+    }
+
+    fn guard_preservation(dirs: &crate::dirs::QumaDirs, large: &[u8]) -> GuardPreservation {
+        use sha2::Digest;
+        let upper = dirs.headless_upper(1);
+        let paths = [
+            upper.join("BepInEx/config/example.cfg"),
+            upper.join("BepInEx/patchers/Example.dll"),
+            upper.join("BepInEx/plugins/Example.dll"),
+            upper.join("SPT_Runtime/user/cache/bundles/A57B32FD/example.bundle"),
+            upper.join("BepInEx/config/com.fika.core.cfg"),
+            dirs.profiles_dir().unwrap().join("profile.json"),
+            dirs.headless_wine_prefix(1).join("user.reg"),
+            upper.join("unrelated-client.txt"),
+            dirs.config_path(),
+        ];
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let state = dirs.root.join("headless-policy/client-1");
+        GuardPreservation {
+            files,
+            journal: std::fs::read(state.join("journal.json")).unwrap(),
+            receipt: std::fs::read(state.join("preparation.json")).unwrap(),
+            upper_shape: guard_shape(&upper),
+            state_shape: guard_shape(&state),
+            large_sha256: format!("{:x}", sha2::Sha256::digest(large)),
+            large_size: large.len(),
+        }
+    }
+
+    fn assert_guard_preserved(
+        dirs: &crate::dirs::QumaDirs,
+        baseline: &GuardPreservation,
+        large_present: bool,
+        pending_directory: bool,
+        edited_plugin: bool,
+        current_receipt: bool,
+    ) {
+        use sha2::Digest;
+        let upper = dirs.headless_upper(1);
+        let state = dirs.root.join("headless-policy/client-1");
+        for (path, bytes) in &baseline.files {
+            let expected = if edited_plugin && path == &upper.join("BepInEx/plugins/Example.dll") {
+                b"edited".as_slice()
+            } else {
+                bytes.as_slice()
+            };
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                expected,
+                "changed owned/personal file: {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read(state.join("journal.json")).unwrap(),
+            baseline.journal
+        );
+        let receipt = std::fs::read(state.join("preparation.json")).unwrap();
+        if current_receipt {
+            assert_ne!(
+                receipt, baseline.receipt,
+                "current completion not published"
+            );
+        } else {
+            assert_eq!(receipt, baseline.receipt, "prior receipt changed");
+        }
+        let large = upper.join("BepInEx/plugins/A-large.dll");
+        if large_present {
+            let bytes = std::fs::read(&large).unwrap();
+            assert_eq!(bytes.len(), baseline.large_size);
+            assert_eq!(
+                format!("{:x}", sha2::Sha256::digest(&bytes)),
+                baseline.large_sha256
+            );
+        } else {
+            assert!(!large.exists(), "partial final placement");
+        }
+        let mut expected_upper = baseline.upper_shape.clone();
+        if large_present {
+            expected_upper.push("file:BepInEx/plugins/A-large.dll".into());
+            expected_upper.sort();
+        }
+        assert_eq!(guard_shape(&upper), expected_upper, "upper shape changed");
+        let mut expected_state = baseline.state_shape.clone();
+        if pending_directory {
+            expected_state.push("dir:preparation.next".into());
+            expected_state.sort();
+        }
+        assert_eq!(guard_shape(&state), expected_state, "state shape changed");
+    }
+
     #[test]
     fn scale_down_reuse_and_container_only_recreation_preserve_generation_boundaries() {
         for case in ["generation-scale", "generation-container"] {
@@ -1634,7 +1839,7 @@ mod tests {
                     let peer_before = std::fs::read(&peer).unwrap();
                     let config = crate::config::Config::default();
                     let hc = crate::config::HeadlessConfig::default();
-                    let spt = crate::spt::server::SptClient::new("127.0.0.1", 1).unwrap();
+                    let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
                     let forge = crate::forge::client::ForgeClient::new().unwrap();
                     let flag = Default::default();
                     let ctx = super::ConvergeContext {
@@ -1789,7 +1994,7 @@ mod tests {
                     }
                     let config = crate::config::Config::default();
                     let hc = crate::config::HeadlessConfig::default();
-                    let spt = crate::spt::server::SptClient::new("127.0.0.1", 1).unwrap();
+                    let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
                     let forge = crate::forge::client::ForgeClient::new().unwrap();
                     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db};
@@ -1812,6 +2017,561 @@ mod tests {
                         if ["valid","native","preconfigured"].contains(&case.as_str()) { result.unwrap(); } else { assert!(result.is_err(), "unsafe creation must refuse"); }
                         if case=="native" {assert_eq!(std::fs::read(f.dirs.headless_base.join("BepInEx/plugins/Excluded.dll")).unwrap(),b"published");assert_eq!(std::fs::read(f.dirs.mod_overlay().join("BepInEx/plugins/Excluded.dll")).unwrap(),b"published");}
                     }
+                },
+            );
+        }
+    }
+    #[test]
+    fn owned_creation_has_complete_published_payload_before_first_start() {
+        crate::headless::exclusions::test_support::run(
+            "client::converge::tests::owned_creation_has_complete_published_payload_before_first_start",
+            "payload-cold",
+            |f| async move {
+                use wiremock::matchers::{method, path};
+                use wiremock::{Mock, MockServer, ResponseTemplate};
+                let http = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .and(path("/singleplayer/bundles"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                        {"ModPath":"SPT_Runtime/user/mods/Example/bundles/example.bundle",
+                         "FileName":"example.bundle","Crc":2776314621u64,"Size":6}
+                    ])))
+                    .mount(&http).await;
+                let config = crate::config::Config::default();
+                let hc = crate::config::HeadlessConfig::default();
+                let spt = crate::spt::server::SptClient::for_test_url(&http.uri()).unwrap();
+                let forge = crate::forge::client::ForgeClient::new().unwrap();
+                let flag = Default::default();
+                let ctx = super::ConvergeContext {
+                    container_mgr: &f.manager, headless_config: &hc, config: &config,
+                    dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                };
+                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                super::create_client_container(&ctx, 1, Some("profile".into()), false,
+                    &crate::numa::NumaTopology::empty(), None, guard).await.unwrap();
+            },
+        );
+    }
+    #[test]
+    fn cancelled_stopped_start_keeps_copy_guard_until_completion() {
+        crate::headless::exclusions::test_support::run(
+            "client::converge::tests::cancelled_stopped_start_keeps_copy_guard_until_completion",
+            "guard-copy",
+            |f| async move {
+                use crate::headless::{exclusions::PolicyOperationGuard, provisioning::copy_probe};
+                use std::time::Duration;
+                let server = crate::headless::exclusions::test_support::ManifestServer::start();
+                let mut config = crate::config::Config::default();
+                config.server_host = Some("127.0.0.1".into());
+                config.server_port = Some(server.port);
+                config.save(&f.dirs.config_path()).unwrap();
+                let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
+                let upper = f.dirs.headless_upper(1);
+                let final_file = upper.join("BepInEx/plugins/A-large.dll");
+                let receipt = f
+                    .dirs
+                    .root
+                    .join("headless-policy/client-1/preparation.json");
+                let unrelated = upper.join("unrelated.txt");
+                std::fs::write(&unrelated, b"keep").unwrap();
+                let profile = f.dirs.root.join("profile-sentinel");
+                std::fs::write(&profile, b"profile").unwrap();
+                let wine = f.dirs.headless_overlay(1).join("wine-prefix/user.reg");
+                std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+                std::fs::write(&wine, b"wine").unwrap();
+                let (entered, release) = copy_probe::arm(false);
+                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                let mut future = Box::pin(crate::headless::exclusions::lifecycle::start_locked(
+                    &f.manager, &f.dirs, &spt, &f.db, 1, guard,
+                ));
+                let arrived = tokio::task::spawn_blocking(move || {
+                    entered.recv_timeout(Duration::from_secs(10))
+                });
+                let reached = tokio::select! {
+                    result = &mut future => panic!("start returned before copy latch: {result:?}"),
+                    result = arrived => result.unwrap(),
+                };
+                let temporary = std::fs::read_dir(upper.join("BepInEx/plugins"))
+                    .ok()
+                    .and_then(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .map(|entry| entry.path())
+                            .find(|path| {
+                                path.file_name()
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .starts_with(".quma-preparation-")
+                            })
+                    });
+                let temporary_size =
+                    temporary.and_then(|path| std::fs::metadata(path).ok().map(|m| m.len()));
+                let before = std::fs::read_to_string(f.dirs.root.join("docker-requests.log"))
+                    .unwrap_or_default();
+                let final_before = final_file.exists();
+                let receipt_before = receipt.exists();
+                drop(future); // Drops caller-owned guard, not the blocking clone.
+                let contender = PolicyOperationGuard::acquire(&f.dirs, 1)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                release.send(()).unwrap();
+                let reacquired = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Ok(guard) = PolicyOperationGuard::acquire(&f.dirs, 1) {
+                            break guard;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                drop(reacquired);
+                assert!(reached.is_ok(), "copy did not reach I/O latch: {reached:?}");
+                assert_eq!(temporary_size, Some(64 * 1024));
+                assert!(!final_before && !receipt_before);
+                assert_eq!(contender.as_deref(), Some("headless policy operation is busy: lock acquisition failed because the operation would block"));
+                assert!(
+                    !before.contains("/start")
+                        && !before.contains("/stop")
+                        && !before.contains("/create?")
+                        && !before.contains("DELETE ")
+                );
+                assert_eq!(std::fs::metadata(&final_file).unwrap().len(), 192 * 1024);
+                assert!(receipt.is_file());
+                let after =
+                    std::fs::read_to_string(f.dirs.root.join("docker-requests.log")).unwrap();
+                assert_eq!(after, before, "cancelled caller continued into lifecycle");
+                assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+                assert_eq!(std::fs::read(&profile).unwrap(), b"profile");
+                assert_eq!(std::fs::read(&wine).unwrap(), b"wine");
+                assert_eq!(server.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                crate::headless::exclusions::lifecycle::start_locked(
+                    &f.manager, &f.dirs, &spt, &f.db, 1, guard,
+                )
+                .await
+                .unwrap();
+                crate::headless::exclusions::test_support::assert_guard_start_oracle_sensitivity(
+                    &f.dirs,
+                );
+                let started =
+                    std::fs::read_to_string(f.dirs.root.join("docker-requests.log")).unwrap();
+                assert_eq!(
+                    started.matches("/start").count(),
+                    1,
+                    "control did not start exactly once"
+                );
+                assert!(
+                    !started.contains("/stop")
+                        && !started.contains("/create?")
+                        && !started.contains("DELETE ")
+                );
+                println!("guard-copy original=owned-id temp_bytes={} contender={:?} manifest_requests={} receipt={} requests_before={:?} requests_after={:?}",
+                    temporary_size.unwrap(), contender, server.requests.load(std::sync::atomic::Ordering::SeqCst), receipt.display(), before, after);
+            },
+        );
+    }
+
+    #[test]
+    fn mid_copy_and_completion_failure_reopen_into_guarded_start() {
+        crate::headless::exclusions::test_support::run(
+            "client::converge::tests::mid_copy_and_completion_failure_reopen_into_guarded_start",
+            "guard-resume",
+            |f| async move {
+                use crate::headless::{exclusions::lifecycle, provisioning::copy_probe};
+                use sha2::Digest;
+                use std::time::Duration;
+                if std::env::var_os("QUMA_TASK3_REOPEN").is_some() {
+                    let config =
+                        crate::config::Config::load_read_only_with_env(&f.dirs.config_path())
+                            .unwrap();
+                    let (host, port) = crate::server_detect::resolve_server_addr(&config, &f.dirs);
+                    let spt = crate::spt::server::SptClient::new(&host, port).unwrap();
+                    let state = f.dirs.root.join("headless-policy/client-1");
+                    let baseline: GuardPreservation = serde_json::from_slice(
+                        &std::fs::read(f.dirs.root.join("guard-preservation.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_guard_preserved(&f.dirs, &baseline, true, false, false, false);
+                    let prior: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(state.join("preparation.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let plugin = f.dirs.headless_upper(1).join("BepInEx/plugins/Example.dll");
+                    std::fs::write(&plugin, b"edited").unwrap();
+                    let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                    let conflict =
+                        lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+                            .await
+                            .unwrap_err();
+                    assert!(format!("{conflict:#}").contains("conflicting published files"));
+                    assert_eq!(std::fs::read(&plugin).unwrap(), b"edited");
+                    assert_guard_preserved(&f.dirs, &baseline, true, false, true, false);
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(
+                            &std::fs::read(state.join("preparation.json")).unwrap()
+                        )
+                        .unwrap(),
+                        prior
+                    );
+                    // Explicit fixture-owner resolution, never preparation overwriting the edit.
+                    std::fs::write(&plugin, b"plugin").unwrap();
+                    assert_guard_preserved(&f.dirs, &baseline, true, false, false, false);
+                    let placed = f.dirs.headless_upper(1).join("BepInEx/plugins/A-large.dll");
+                    let inode =
+                        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&placed).unwrap());
+                    let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                    lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+                        .await
+                        .unwrap();
+                    let started =
+                        std::fs::read_to_string(f.dirs.root.join("docker-requests.log")).unwrap();
+                    assert_eq!(
+                        started.matches("/start").count(),
+                        1,
+                        "retry did not start exactly once"
+                    );
+                    assert!(
+                        !started.contains("/stop")
+                            && !started.contains("/create?")
+                            && !started.contains("DELETE ")
+                    );
+                    let reads = crate::headless::provisioning::take_bulk_reads();
+                    assert_eq!(reads[2], 0, "fresh process recopied an already valid file");
+                    assert_eq!(
+                        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&placed).unwrap()),
+                        inode
+                    );
+                    let current: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(state.join("preparation.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let current_bytes = std::fs::read(state.join("preparation.json")).unwrap();
+                    assert_ne!(current["inventory"], prior["inventory"]);
+                    assert_eq!(current["files"].as_object().unwrap().len(), 5);
+                    assert_guard_preserved(&f.dirs, &baseline, true, false, false, true);
+                    println!("reopened conflict={conflict:#} reused_inode={inode} current_inventory={} current_receipt_sha256={:x} complete_files=5 inventory_calls={} hashed_bytes={} copied_bytes={}", current["inventory"], sha2::Sha256::digest(&current_bytes), reads[0], reads[1], reads[2]);
+                    return;
+                }
+                let server = crate::headless::exclusions::test_support::ManifestServer::start();
+                let mut config = crate::config::Config::default();
+                config.server_host = Some("127.0.0.1".into());
+                config.server_port = Some(server.port);
+                config.save(&f.dirs.config_path()).unwrap();
+                let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
+                let profile = f.dirs.profiles_dir().unwrap().join("profile.json");
+                std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+                std::fs::write(&profile, br#"{"_id":"profile","characters":{}}"#).unwrap();
+                let wine = f.dirs.headless_wine_prefix(1).join("user.reg");
+                std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+                std::fs::write(&wine, b"WINE REGISTRY Version 2\n").unwrap();
+                std::fs::write(
+                    f.dirs.headless_upper(1).join("unrelated-client.txt"),
+                    b"personal",
+                )
+                .unwrap();
+                let source = f.dirs.mod_overlay().join("BepInEx/plugins/A-large.dll");
+                let bytes = std::fs::read(&source).unwrap();
+                std::fs::remove_file(&source).unwrap();
+                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let policy = lifecycle::current_policy(&f.db).unwrap();
+                crate::headless::exclusions::runtime::prepare_stopped_client(
+                    &f.manager, &f.dirs, &spt, policy, 1, guard,
+                )
+                .await
+                .unwrap();
+                let state = f.dirs.root.join("headless-policy/client-1");
+                let prior = std::fs::read(state.join("preparation.json")).unwrap();
+                let old: serde_json::Value = serde_json::from_slice(&prior).unwrap();
+                assert_eq!(old["files"].as_object().unwrap().len(), 4);
+                let baseline = guard_preservation(&f.dirs, &bytes);
+                std::fs::write(
+                    f.dirs.root.join("guard-preservation.json"),
+                    serde_json::to_vec(&baseline).unwrap(),
+                )
+                .unwrap();
+                assert_guard_preserved(&f.dirs, &baseline, false, false, false, false);
+                std::fs::write(&source, &bytes).unwrap();
+                let (entered, release) = copy_probe::arm(true);
+                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let mut future = Box::pin(lifecycle::start_locked(
+                    &f.manager, &f.dirs, &spt, &f.db, 1, guard,
+                ));
+                let arrival = tokio::task::spawn_blocking(move || {
+                    entered.recv_timeout(Duration::from_secs(10))
+                });
+                let reached = tokio::select! {
+                    result = &mut future => panic!("start returned before failure latch: {result:?}"),
+                    result = arrival => result.unwrap(),
+                };
+                let final_file = f.dirs.headless_upper(1).join("BepInEx/plugins/A-large.dll");
+                let temporary = std::fs::read_dir(final_file.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".quma-preparation-")
+                    });
+                let partial_size =
+                    temporary.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+                let final_before = final_file.exists();
+                release.send(()).unwrap();
+                let failure = future.await.unwrap_err();
+                assert!(
+                    reached.is_ok()
+                        && format!("{failure:#}").contains("injected mid-copy I/O failure")
+                );
+                let copy_failure = format!("{failure:#}");
+                assert_eq!(partial_size, Some(64 * 1024));
+                assert!(!final_before && !final_file.exists());
+                assert_eq!(
+                    std::fs::read(state.join("preparation.json")).unwrap(),
+                    prior
+                );
+                assert!(!std::fs::read_dir(final_file.parent().unwrap())
+                    .unwrap()
+                    .any(|e| e
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".quma-preparation-")));
+                assert_guard_preserved(&f.dirs, &baseline, false, false, false, false);
+                std::fs::create_dir(state.join("preparation.next")).unwrap();
+                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let failure = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    format!("{failure:#}"),
+                    "File exists (os error 17)",
+                    "unexpected completion-state failure"
+                );
+                assert_eq!(
+                    std::fs::metadata(&final_file).unwrap().len(),
+                    bytes.len() as u64
+                );
+                assert_eq!(
+                    std::fs::read(state.join("preparation.json")).unwrap(),
+                    prior
+                );
+                assert_guard_preserved(&f.dirs, &baseline, true, true, false, false);
+                std::fs::remove_dir(state.join("preparation.next")).unwrap();
+                assert_guard_preserved(&f.dirs, &baseline, true, false, false, false);
+                let before =
+                    std::fs::read_to_string(f.dirs.root.join("docker-requests.log")).unwrap();
+                assert!(
+                    !before.contains("/start")
+                        && !before.contains("/stop")
+                        && !before.contains("/create?")
+                        && !before.contains("DELETE ")
+                );
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "client::converge::tests::mid_copy_and_completion_failure_reopen_into_guarded_start", "--nocapture"])
+                    .env("QUMA_TASK3_REOPEN", "1").output().unwrap();
+                assert!(
+                    child.status.success(),
+                    "reopen: {} {}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+                print!("{}", String::from_utf8_lossy(&child.stdout));
+                assert!(server.requests.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+                println!("midcopy_error={copy_failure} completion_error={failure:#} partial_bytes={partial_size:?} old_inventory={} old_receipt_sha256={:x} payload_sha256={:x} manifest_requests={} lifecycle_before_reopen={before:?}",
+                    old["inventory"], sha2::Sha256::digest(&prior), sha2::Sha256::digest(&bytes), server.requests.load(std::sync::atomic::Ordering::SeqCst));
+            },
+        );
+    }
+
+    #[test]
+    fn replaced_backing_refuses_creation_preparation_without_start_or_journal_change() {
+        crate::headless::exclusions::test_support::run(
+            "client::converge::tests::replaced_backing_refuses_creation_preparation_without_start_or_journal_change",
+            "backing-replace",
+            |f| async move {
+                crate::headless::exclusions::test_support::seed_generation(&f, &[1]);
+                let journal = f.dirs.root.join("headless-policy/client-1/journal.json");
+                let before = std::fs::read(&journal).unwrap();
+                std::fs::write(f.dirs.headless_upper(1).join("original-sentinel"), b"original").unwrap();
+                let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
+                let config = crate::config::Config::default();
+                let hc = crate::config::HeadlessConfig::default();
+                let forge = crate::forge::client::ForgeClient::new().unwrap();
+                let flag = Default::default();
+                let ctx = super::ConvergeContext {
+                    container_mgr: &f.manager, headless_config: &hc, config: &config,
+                    dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                };
+                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                assert!(super::create_client_container(&ctx, 1, Some("profile".into()), false,
+                    &crate::numa::NumaTopology::empty(), None, guard).await.is_err());
+                assert_eq!(std::fs::read(journal).unwrap(), before);
+                assert_eq!(std::fs::read(f.dirs.root.join("original-upper/original-sentinel")).unwrap(), b"original");
+                assert_eq!(std::fs::read(f.dirs.headless_upper(1).join("replacement-sentinel")).unwrap(), b"replacement");
+            },
+        );
+    }
+    #[test]
+    fn running_incomplete_ticks_defer_bulk_work_and_stopped_creation_prepares() {
+        use crate::headless::exclusions::test_support;
+        for case in ["tick-running", "tick-create"] {
+            test_support::run(
+                "client::converge::tests::running_incomplete_ticks_defer_bulk_work_and_stopped_creation_prepares",
+                case,
+                |f| async move {
+                    use wiremock::matchers::{method, path};
+                    use wiremock::{Mock, MockServer, ResponseTemplate};
+                    let case = std::env::var("QUMA_TASK2_CASE").unwrap();
+                    let http = MockServer::start().await;
+                    for (url, body) in [
+                        ("/singleplayer/bundles", serde_json::json!([{
+                            "ModPath":"SPT_Runtime/user/mods/Example/bundles/example.bundle",
+                            "FileName":"example.bundle","Crc":2776314621u64,"Size":6
+                        }])),
+                        ("/launcher/v2/ping", serde_json::json!({"Response":"Pong!"})),
+                        ("/fika/headless/get", serde_json::json!({"headlesses":{}})),
+                    ] {
+                        Mock::given(method("GET")).and(path(url))
+                            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                            .mount(&http).await;
+                    }
+                    let spt = crate::spt::server::SptClient::for_test_url(&http.uri()).unwrap();
+                    let mut config = crate::config::Config::default();
+                    let diagnostic_server = (case == "tick-running")
+                        .then(test_support::ManifestServer::start);
+                    if let Some(server) = &diagnostic_server {
+                        config.server_host = Some("127.0.0.1".into());
+                        config.server_port = Some(server.port);
+                    }
+                    let mut hc = crate::config::HeadlessConfig::default();
+                    hc.clients.push(crate::config::HeadlessClientDef::default());
+                    hc.memory_restart_threshold = 0;
+                    config.headless = Some(hc.clone());
+                    config.save(&f.dirs.config_path()).unwrap();
+                    let forge = crate::forge::client::ForgeClient::new().unwrap();
+                    let flag = Default::default();
+                    if case == "tick-create" {
+                        let ctx = super::ConvergeContext {
+                            container_mgr: &f.manager, headless_config: &hc, config: &config,
+                            dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                        };
+                        let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                        super::create_client_container(&ctx, 1, Some("profile".into()), false,
+                            &crate::numa::NumaTopology::empty(), None, guard).await.unwrap();
+                        let requests = http.received_requests().await.unwrap();
+                        let manifest = requests.iter().filter(|r| r.url.path() == "/singleplayer/bundles").count();
+                        let reads = crate::headless::provisioning::take_bulk_reads();
+                        assert!(manifest > 0 && reads[0] > 0 && reads[1] > 0 && reads[2] > 0,
+                            "stopped/create positive control did not prepare: manifest={manifest} reads={reads:?}");
+                        println!("positive manifest={manifest} inventory_calls={} hashed_bytes={} copied_bytes={}", reads[0], reads[1], reads[2]);
+                        return;
+                    }
+
+                    // Existing running client has no preparation receipt or published payload.
+                    test_support::seed_generation(&f, &[1]);
+                    let upper = f.dirs.headless_upper(1);
+                    let cfg = upper.join("BepInEx/config/com.fika.core.cfg");
+                    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+                    std::fs::write(&cfg, b"[Network]\nUDP Port = 25565\n").unwrap();
+                    let profile = f.dirs.root.join("headless-profile-sentinel");
+                    std::fs::write(&profile, b"profile unchanged").unwrap();
+                    let wine = f.dirs.headless_overlay(1).join("wine-prefix/user.reg");
+                    std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+                    std::fs::write(&wine, b"wine unchanged").unwrap();
+                    let receipt = f.dirs.root.join("headless-policy/client-1/preparation.json");
+                    assert!(!receipt.exists());
+                    assert!(!upper.join("BepInEx/plugins/Example.dll").exists());
+                    let observed = f.manager.inspect("fika-headless-1").await.unwrap();
+                    assert_eq!(observed.id.as_deref(), Some("owned-id"));
+                    assert_eq!(observed.state.as_ref().and_then(|s| s.running), Some(true));
+                    assert_eq!(observed.state.as_ref().and_then(|s| s.pid), Some(123));
+                    assert_eq!(observed.config.as_ref().and_then(|c| c.env.as_ref()).unwrap(), &["PROFILE_ID=profile"]);
+                    assert!(observed.host_config.as_ref().and_then(|h| h.binds.as_ref()).unwrap()
+                        .iter().any(|bind| bind.contains(":/opt/tarkov:O,upperdir=")));
+                    let policy = crate::headless::exclusions::lifecycle::current_policy(&f.db).unwrap();
+                    let inventory = crate::headless::provisioning::load_inventory_from_client(&f.dirs, &spt, &policy).await.unwrap();
+                    let pending = crate::headless::provisioning::check_private_client(
+                        &f.dirs, &policy, 1, &inventory,
+                        crate::headless::provisioning::VerificationMode::Cached).unwrap();
+                    assert!(pending.pending >= 4 && pending.conflicting.is_empty(), "expected real incomplete payload: {pending:?}");
+                    let snapshot = |root: &std::path::Path| {
+                        fn walk(root: &std::path::Path, path: &std::path::Path,
+                            out: &mut std::collections::BTreeMap<std::path::PathBuf, (u32, Vec<u8>)>) {
+                            use std::os::unix::fs::PermissionsExt;
+                            if !path.exists() { return; }
+                            for item in std::fs::read_dir(path).unwrap() {
+                                let item = item.unwrap(); let p = item.path();
+                                let meta = std::fs::symlink_metadata(&p).unwrap();
+                                let mode = meta.permissions().mode();
+                                let data = if meta.is_file() { std::fs::read(&p).unwrap() } else { Vec::new() };
+                                out.insert(p.strip_prefix(root).unwrap().to_owned(), (mode, data));
+                                if meta.is_dir() { walk(root, &p, out); }
+                            }
+                        }
+                        let mut out = std::collections::BTreeMap::new();
+                        walk(root, root, &mut out); out
+                    };
+                    let before = snapshot(&f.dirs.headless_overlay(1));
+                    let state_before = snapshot(&f.dirs.root.join("headless-policy"));
+                    let config_before = std::fs::read(f.dirs.config_path()).unwrap();
+                    let profile_before = std::fs::read(&profile).unwrap();
+                    let _ = crate::headless::provisioning::take_bulk_reads();
+                    let requests_before = http.received_requests().await.unwrap().len();
+                    let supervisor = crate::client::supervisor::ClientSupervisor::new(
+                        f.manager.clone(), std::sync::Arc::new(f.dirs.clone()), spt,
+                        std::sync::Arc::new(parking_lot::RwLock::new(config)), f.dirs.config_path(),
+                        f.db.clone(), flag, tokio_util::sync::CancellationToken::new());
+                    for _ in 0..3 {
+                        supervisor.tick().await.unwrap();
+                        assert_eq!(supervisor.state().read().await[0].container_status, crate::client::ContainerStatus::Running);
+                        assert_eq!(supervisor.state().read().await[0].profile_id.as_deref(), Some("profile"));
+                    }
+                    let requests = http.received_requests().await.unwrap();
+                    let new_requests = &requests[requests_before..];
+                    let count = |url| new_requests.iter().filter(|r| r.url.path() == url).count();
+                    let reads = crate::headless::provisioning::take_bulk_reads();
+                    assert_eq!((count("/launcher/v2/ping"), count("/fika/headless/get")), (3, 3));
+                    assert_eq!(count("/singleplayer/bundles"), 0, "unchanged tick loaded manifest");
+                    assert_eq!(reads, [0, 0, 0], "unchanged tick loaded/hashed/copied publication");
+                    assert_eq!(snapshot(&f.dirs.headless_overlay(1)), before, "running client overlay changed");
+                    assert_eq!(snapshot(&f.dirs.root.join("headless-policy")), state_before, "journal/receipt changed");
+                    assert_eq!(std::fs::read(f.dirs.config_path()).unwrap(), config_before);
+                    assert_eq!(std::fs::read(&profile).unwrap(), profile_before);
+                    assert!(!receipt.exists());
+                    let still_pending = crate::headless::provisioning::check_private_client(
+                        &f.dirs, &policy, 1, &inventory,
+                        crate::headless::provisioning::VerificationMode::Cached).unwrap();
+                    assert_eq!(still_pending.pending, pending.pending, "running deferral lost pending work");
+                    // The real offline CLI dispatch, not a direct PreparationReport,
+                    // must make this pending work reachable to an operator.
+                    crate::cli::headless::run(&crate::cli::headless::HeadlessAction::Prepare {
+                        client: 1, check: true, full: false,
+                    }, &f.dirs, None).await.unwrap();
+                    let diagnostic = crate::headless::provisioning::take_bulk_reads();
+                    assert_eq!(diagnostic_server.as_ref().unwrap().requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(diagnostic[0], 1, "on-demand check must load the actual inventory");
+                    assert_eq!(diagnostic[2], 0, "read-only check must not copy payload");
+                    println!("diagnostic manifest=1 inventory_calls={} hashed_bytes={} copied_bytes={}",
+                        diagnostic[0], diagnostic[1], diagnostic[2]);
+                    std::fs::write(f.dirs.root.join("check-replace"), b"after first diagnostic").unwrap();
+                    let replaced = crate::cli::headless::run(&crate::cli::headless::HeadlessAction::Prepare {
+                        client: 1, check: true, full: false,
+                    }, &f.dirs, None).await.unwrap_err();
+                    assert!(replaced.to_string().contains("context changed"),
+                        "read-only check accepted replacement: {replaced:#}");
+                    let refused = crate::cli::headless::run(&crate::cli::headless::HeadlessAction::Prepare {
+                        client: 1, check: false, full: false,
+                    }, &f.dirs, None).await.unwrap_err();
+                    assert!(refused.to_string().contains("fully stopped"), "mutating prepare admitted running: {refused:#}");
+                    assert_eq!(snapshot(&f.dirs.headless_overlay(1)), before);
+                    assert_eq!(snapshot(&f.dirs.root.join("headless-policy")), state_before);
+                    assert_eq!(std::fs::read(f.dirs.config_path()).unwrap(), config_before);
+                    assert_eq!(std::fs::read(&profile).unwrap(), profile_before);
+                    assert!(!receipt.exists());
+                    println!("running pending={} ticks=3 status=3 config=3 manifest={} inventory_calls={} hashed_bytes={} copied_bytes={}",
+                        pending.pending, count("/singleplayer/bundles"), reads[0], reads[1], reads[2]);
                 },
             );
         }
