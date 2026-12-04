@@ -10,6 +10,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Added
 
+- Log startup verification of SQLite MAIN/SHM locks and the parked validation descriptor count; report missing locks without aborting the service.
 - Add `quma headless prepare <client> [--check] [--full]` to inspect or prepare a stopped client's private mod payload and bundle cache.
 
 ### Changed
@@ -23,6 +24,7 @@ All notable changes to Quartermaster will be documented in this file.
 - Prepare published client plugins, patchers, tracked direct Managed dependencies with recorded canonical XXH3-128/size matches, missing configuration defaults, and verified bundle-cache files before headless configuration or game startup. Additive preparation and fresh-create preserve client configuration, profiles, Wine state, and exclusion ownership; explicit full overlay/Wine-prefix rebuilds remain destructive. Stale, pending, malformed, or mismatched Managed evidence now blocks start instead of seeding unverified DLLs or booting a partial client.
 - Accept Podman's omitted pre-boot game-overlay binding only for the exact owned creation request, without relaxing ordinary stopped-client inspection.
 - Preserve headless client definitions and non-form settings when saving settings with a blank or absent deprecated install-directory field.
+- Prevent read-only database validation from silently releasing SQLite locks and allowing another process to remove a live WAL, which can cause database corruption. Preserve locks on refused opens as well as successful ones.
 - Submit exact SPT edition identifiers during invite registration: `Prepare To Escape`, `Edge Of Darkness`, and `Unheard` (#391).
 - Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.
