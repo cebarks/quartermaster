@@ -13,6 +13,212 @@ use crate::forge::client::ForgeClient;
 use crate::logging;
 use crate::spt::detect::read_spt_version;
 
+async fn prepare_server_for_startup(
+    db: Arc<Mutex<Database>>,
+    dirs: &QumaDirs,
+    config: &Config,
+    mgr: Option<&crate::container::ContainerManager>,
+) -> Result<()> {
+    let prepared = crate::web::prepare_mod_files_for_startup(db.clone(), dirs, config, mgr).await?;
+    if !config.auto_start_server {
+        return Ok(());
+    }
+    let (Some(container), Some(mgr)) = (&config.server_container, mgr) else {
+        return Ok(());
+    };
+    let result: Result<()> = async {
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                if mgr.is_running(container).await? {
+                    tracing::info!(container, "server container already running");
+                    return Ok(());
+                }
+                let guard = crate::server_transition::acquire(dirs).await?;
+                // Reinspect after acquisition: another owner may have started it.
+                crate::server_transition::prepare_update(guard, config, dirs, Some(mgr), None)
+                    .await?
+            }
+        };
+        // Recheck/repair under retained ownership, including work that arrived
+        // between the initial no-work probe and auto-start acquisition.
+        crate::web::repair_mod_files_under_transition(db.clone(), dirs, prepared.clone()).await?;
+        crate::server_transition::start_prepared(prepared, dirs, mgr, container).await
+    }
+    .await;
+    if let Err(e) = result {
+        // Best-effort auto-start may fail without taking the dashboard down,
+        // but never swallow a pending repair blocker (including newly arrived work).
+        crate::web::prepare_mod_files_for_startup(db, dirs, config, Some(mgr)).await?;
+        tracing::warn!(container, err = %e, "failed to auto-start server container — web UI will start anyway");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn startup_recovers_before_auto_start() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        db.lock()
+            .insert_pending_update(999, 2, "2", "[]", "[]")
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path_regex(".*/containers/server/json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"State":{"Status":"exited","Running":false}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let observed = db.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(".*/containers/server/start"))
+            .respond_with(move |_: &wiremock::Request| {
+                // A Start request must see committed recovery, not merely a scheduled repair.
+                assert!(observed.lock().list_pending_updates().unwrap().is_empty());
+                ResponseTemplate::new(204)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = Config {
+            auto_start_server: true,
+            server_container: Some("server".into()),
+            ..Config::default()
+        };
+        let mgr = crate::container::tests::manager(&server.uri());
+        prepare_server_for_startup(db.clone(), &dirs, &config, Some(&mgr))
+            .await
+            .unwrap();
+        assert!(db.lock().list_pending_updates().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_without_pending_work_preserves_running_and_late_running_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for late in [false, true] {
+            let server = MockServer::start().await;
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+            let inspections = Arc::new(AtomicUsize::new(0));
+            let requests = inspections.clone();
+            Mock::given(method("GET"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let n = requests.fetch_add(1, Ordering::SeqCst);
+                    let running = !late || n > 0;
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"State": {
+                        "Status": if running { "running" } else { "exited" }, "Running": running,
+                    }}))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let config = Config {
+                auto_start_server: true,
+                server_container: Some("server".into()),
+                ..Config::default()
+            };
+            let mgr = crate::container::tests::manager(&server.uri());
+            prepare_server_for_startup(db, &dirs, &config, Some(&mgr))
+                .await
+                .unwrap();
+            assert_eq!(inspections.load(Ordering::SeqCst), if late { 2 } else { 1 });
+            assert!(
+                !dirs.spt_runtime().exists(),
+                "no-work startup must not build/mount a runtime for a live server"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_failed_required_mount_never_starts_container() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let runtime = dirs.spt_runtime();
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"not a mount directory").unwrap();
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"State":{"Status":"exited","Running":false}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let config = Config {
+            auto_start_server: true,
+            server_container: Some("server".into()),
+            ..Config::default()
+        };
+        let mgr = crate::container::tests::manager(&server.uri());
+        // Dashboard compatibility is best effort, but Start must never follow
+        // failed preparation/prerequisites/mount (no actual FUSE mount here).
+        prepare_server_for_startup(db, &dirs, &config, Some(&mgr))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(runtime).unwrap(), b"not a mount directory");
+    }
+
+    #[tokio::test]
+    async fn startup_blocked_recovery_never_auto_starts() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        db.lock()
+            .insert_pending_update(999, 2, "2", "[]", "[]")
+            .unwrap();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"State":{"Status":"running","Running":true}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let config = Config {
+            auto_start_server: true,
+            server_container: Some("server".into()),
+            ..Config::default()
+        };
+        let mgr = crate::container::tests::manager(&server.uri());
+        assert!(
+            prepare_server_for_startup(db.clone(), &dirs, &config, Some(&mgr))
+                .await
+                .is_err()
+        );
+        assert_eq!(db.lock().list_pending_updates().unwrap().len(), 1);
+    }
+}
+
 pub async fn run(bind: Option<&str>, port: Option<u16>, cli: &Cli) -> Result<()> {
     let dirs = QumaDirs::detect(cli.effective_quma_dir(), None)?;
     let spt_info = read_spt_version(&dirs.spt_server)?;
@@ -82,43 +288,14 @@ pub async fn run(bind: Option<&str>, port: Option<u16>, cli: &Cli) -> Result<()>
     // Create ContainerManager if available
     let container_mgr = match crate::container::ContainerManager::new(config.container_stop_timeout)
     {
-        Ok(mgr) => {
-            let mgr = Arc::new(mgr);
-
-            // Auto-start server container if configured
-            if config.auto_start_server {
-                if let Some(ref container) = config.server_container {
-                    match mgr.is_running(container).await {
-                        Ok(true) => {
-                            tracing::info!(container, "server container already running");
-                        }
-                        Ok(false) => {
-                            tracing::info!(container, "auto-starting server container");
-                            if !dirs.is_legacy() {
-                                if let Err(e) = crate::overlay::check_prerequisites() {
-                                    tracing::warn!(err = %e, "overlay prerequisites check failed — web UI will start anyway");
-                                } else if let Err(e) = dirs.spt_overlay().mount() {
-                                    tracing::warn!(err = %e, "failed to mount SPT overlay — web UI will start anyway");
-                                }
-                            }
-                            if let Err(e) = mgr.start(container).await {
-                                tracing::warn!(container, err = %e, "failed to auto-start server container — web UI will start anyway");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(container, err = %e, "failed to check container status — skipping auto-start");
-                        }
-                    }
-                }
-            }
-
-            Some(mgr)
-        }
+        Ok(mgr) => Some(Arc::new(mgr)),
         Err(e) => {
             tracing::warn!(err = %e, "failed to connect to Podman — container features disabled");
             None
         }
     };
+
+    prepare_server_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
 
     let forge = ForgeClient::new()?;
 

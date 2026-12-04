@@ -22,6 +22,7 @@ pub mod ops;
 pub mod overlay;
 pub mod queue;
 pub mod server_detect;
+pub mod server_transition;
 pub mod spt;
 pub mod svm;
 pub mod tls;

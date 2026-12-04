@@ -22,6 +22,7 @@ mod ops;
 mod overlay;
 mod queue;
 mod server_detect;
+mod server_transition;
 mod spt;
 mod svm;
 mod tls;

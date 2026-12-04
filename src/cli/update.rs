@@ -360,7 +360,17 @@ pub async fn apply_update_by_version(
         .download_file(&download_url, &archive_path)
         .await?;
 
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
     crate::ops::update_mod_from_archive(
+        &prepared,
         &ctx.db,
         &ctx.dirs,
         &ctx.config,
@@ -519,7 +529,17 @@ async fn run_addon_update(addon_ref: &str, force: bool, ctx: &CliContext) -> Res
     let archive_path = tmp_dir.path().join("addon.zip");
     ctx.forge.download_file(download_url, &archive_path).await?;
 
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
     crate::ops::update_addon_from_archive(
+        &prepared,
         &ctx.db,
         &ctx.dirs,
         &ctx.config,
