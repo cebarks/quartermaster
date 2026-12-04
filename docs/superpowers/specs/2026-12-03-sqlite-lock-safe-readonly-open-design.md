@@ -10,7 +10,7 @@ Retain the existing Rust/Rusqlite implementation. Immediately wrap every success
 
 Preserve the public `Database::open_read_only` signature and all existing refusal semantics: parent symlink walk and ownership/mode checks; MAIN and sidecar regular-file, no-symlink, single-link, owner and mode checks; SQLite header and rollback-journal checks; namespace identity checks; native read-only SQLite flags, timeout and schema query. A missing, unsafe or changed namespace must refuse. As before, callers must keep the database namespace stable while the reader is in use; pre/post validation is not a claim of protection against arbitrary concurrent namespace replacement.
 
-A startup diagnostic must verify both the MAIN shared-lock range and the SHM DMS byte on their respective inodes for the daemon PID. Missing locks or unavailable `/proc` must produce an actionable error log, never abort startup. Report the parked-descriptor total. The current daemon startup normally parks two descriptors; the registry is not a bounded general-purpose per-request resource. New callers require lifetime/resource review.
+A startup diagnostic must verify both the MAIN shared-lock range and the SHM DMS byte on their respective inodes for the daemon PID. Use inode-local `/proc/self/fdinfo` lock records after matching existing descriptors by device/inode via metadata; never open a database inode to audit it. A controlled kernel probe showed global `/proc/locks` scans omit still-held locks under unrelated lock churn. The user selected inode-local evidence rather than a global fast path plus fallback. Missing locks or unavailable `/proc` must produce an actionable error log, never abort startup. Report the parked-descriptor total. The current daemon startup normally parks two descriptors; the registry is not a bounded general-purpose per-request resource. New callers require lifetime/resource review.
 
 ## Alternatives considered
 
@@ -24,7 +24,7 @@ Descriptor parking was selected in the prior plan. The resumption review's corre
 
 The primary writer and production opener must run in the same process; an independent SQLite peer performs normal commit/close. Prove locks and named sidecar identity survive, committed rows remain coherent across processes, checkpoints succeed and a fresh final full integrity check is `ok`. Observe the actual regressions fail against the original opener before fixing them. Cover refusal paths both during metadata validation and after header/sidecar checks. Keep all existing opener tests unchanged.
 
-The startup tests must capture actual tracing events and exercise `Publisher::start`, not only a helper. Pure parser tests cover active POSIX records, PID/device/inode matching, blocked records and `EOF`. A MAIN-only or SHM-only state is unhealthy.
+The startup tests must capture actual tracing events and exercise `Publisher::start`, not only a helper. Pure parser tests cover active POSIX records, fdinfo's `lock:` prefix and unrelated fdinfo metadata, PID/device/inode matching, blocked records and `EOF`. The full parallel suite must pass with inode-local evidence; do not conceal the global-scan false negative with sleeps, retries or test serialization. A MAIN-only or SHM-only state is unhealthy.
 
 ## Scope and operations
 

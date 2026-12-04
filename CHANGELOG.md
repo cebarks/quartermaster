@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Log startup verification of SQLite MAIN/SHM locks and the parked validation descriptor count; report missing locks without aborting the service.
+
 ### Breaking
 
 - Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
@@ -16,6 +20,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Prevent read-only database validation from silently releasing SQLite locks and allowing another process to remove a live WAL, which can cause database corruption. Preserve locks on refused opens as well as successful ones.
 - Restore Give Items search with current Fika by fetching the item catalogue from `/fika/api/data` instead of the retired `/fika/api/items` endpoint.
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.
 

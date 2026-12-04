@@ -2,7 +2,6 @@ pub mod addons;
 pub mod backups;
 pub mod convoy;
 pub mod headless_stats;
-#[cfg(test)]
 pub(crate) mod lock_audit;
 pub mod logs;
 pub mod mods;
@@ -23,6 +22,10 @@ pub struct Database {
 
 static PARKED: std::sync::OnceLock<parking_lot::Mutex<Vec<std::fs::File>>> =
     std::sync::OnceLock::new();
+
+pub(crate) fn parked_descriptor_count() -> usize {
+    PARKED.get().map(|parked| parked.lock().len()).unwrap_or(0)
+}
 
 /// Raw validation descriptors bypass SQLite's deferred-close bookkeeping.
 /// Park on every exit: closing any descriptor for an inode cancels all of

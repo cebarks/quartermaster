@@ -18,10 +18,30 @@ pub(crate) fn locks_held_on(path: &Path) -> Vec<ProcessLock> {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Vec::new();
     };
-    let Ok(records) = std::fs::read_to_string("/proc/locks") else {
+    let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
         return Vec::new();
     };
-    parse_locks(&records, std::process::id(), metadata.dev(), metadata.ino())
+    let mut locks = Vec::new();
+    for descriptor in descriptors.flatten() {
+        let Ok(current) = std::fs::metadata(descriptor.path()) else {
+            continue;
+        };
+        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            continue;
+        }
+        // The global /proc/locks iteration can omit held locks under unrelated
+        // churn. Read inode-local records without opening the database inode.
+        let info = Path::new("/proc/self/fdinfo").join(descriptor.file_name());
+        if let Ok(records) = std::fs::read_to_string(info) {
+            locks.extend(parse_locks(
+                &records,
+                std::process::id(),
+                metadata.dev(),
+                metadata.ino(),
+            ));
+        }
+    }
+    locks
 }
 
 pub(crate) fn holds_sqlite_locks(path: &Path) -> bool {
@@ -45,6 +65,7 @@ fn parse_locks(records: &str, pid: u32, dev: u64, ino: u64) -> Vec<ProcessLock> 
     records
         .lines()
         .filter_map(|line| {
+            let line = line.strip_prefix("lock:").unwrap_or(line);
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() != 8
                 || fields[1] != "POSIX"
@@ -101,6 +122,20 @@ mod tests {
         assert!(locks_held_on(&path).is_empty());
         assert!(!holds_sqlite_locks(&path));
         assert!(locks_held_on(&dir.path().join("absent.db")).is_empty());
+    }
+
+    #[test]
+    fn parses_fdinfo_lock_records_without_metadata_noise() {
+        let records = "pos:\t0\nflags:\t02100002\nmnt_id:\t32\nino:\t123\n\
+            lock:\t1: POSIX ADVISORY READ 345 103:05:123 1073741826 1073742335\n";
+        assert_eq!(
+            parse_locks(records, 345, libc::makedev(0x103, 0x05), 123),
+            vec![ProcessLock {
+                kind: LockKind::Read,
+                start: 1_073_741_826,
+                end: 1_073_742_335,
+            }]
+        );
     }
 
     #[test]

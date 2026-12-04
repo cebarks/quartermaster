@@ -24,11 +24,17 @@ Native SQLite reader-lock and existing-SHM bookkeeping is allowed. Quma migratio
 
 Parking deliberately retains one descriptor per successfully raw-opened MAIN, including calls that later refuse. The two current publisher startup readers normally retain two descriptors per daemon startup; the offline reconciliation command is the other production caller. The registry is **not intrinsically bounded**. Do not move this API into a request loop or repeatedly retry it without a lifetime/resource design review. There is no safe generic “clear registry” operation while SQLite connections remain open.
 
+## Startup diagnostics
+
+Publisher startup checks the current process's MAIN and SHM locks after opening its database connections. It matches existing process descriptors by device/inode and reads their `/proc/self/fdinfo` lock records; metadata inspection does not open or close a database inode. The global `/proc/locks` scan is not an absence oracle: concurrent unrelated lock churn can make it omit a still-held lock. The inode-local view avoids that false alarm without sleeps or retries. A healthy audit logs `locks_present=true`, the database path and `parked_descriptors`. A failed audit logs an error with the path and observed MAIN/SHM lock lists. Missing or unreadable `/proc` data is unverified health, not a reason to panic or abort the service; the diagnostic's result is intentionally non-fatal.
+
+This is an observation, not lock repair or an integrity check. Investigate a missing-lock error before using external SQLite clients against the live database. A healthy event does not establish that previously damaged data is sound. The descriptor total is an operational resource signal, not a parallel-test delta or a hard cap.
+
 ## Regression and review checklist
 
 - The primary writer and the production opener must share a process; a normal commit/close peer must be in a different process. Moving the primary writer to the child prevents the opener from canceling its locks and masks this defect.
 - Check both the MAIN shared range (`1073741826–1073742335`) and SHM DMS byte (`128`) on their respective inodes for the current PID. An idle WAL holder retains both.
-- In `/proc/locks`, device major/minor fields are hex; PID and inode are decimal. Blocked-lock records are not held locks.
+- In kernel POSIX lock records, device major/minor fields are hex; PID and inode are decimal. fdinfo prefixes records with `lock:`. Blocked-lock records are not held locks.
 - Prove successful and refused opens retain locks, including an early hard-link metadata refusal. Preserve all existing security and no-sidecar-creation tests.
 - Verify live sidecar identities and committed rows across processes, then checkpoint and run a fresh full integrity check. A successful commit alone is not sufficient.
 - Never use a process-global parked-descriptor counter delta as a parallel-test oracle. Use per-PID locks and independent temporary databases.
