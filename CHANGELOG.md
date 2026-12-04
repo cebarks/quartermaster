@@ -10,6 +10,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.
 - Coordinate mod/addon updates and their dependencies with server lifecycle and queue application. Safely unmount stopped managed runtimes before updates, leave them unmounted until Start, and refuse mounted unmanaged updates or unsafe/contending operations instead of exposing stale runtime bytes.
 - Reload the mod groups tab after a successful save instead of leaving the Save Groups button stuck on "Saving..." when already on `/quma/mods#groups`.

@@ -1019,7 +1019,7 @@ pub(crate) async fn repair_mod_files_under_transition(
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
         let db = db.lock();
-        crate::ops::migrate_disabled_to_stash(&db, &dirs)
+        crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
             .context("startup disabled-file migration failed")?;
         crate::ops::recover_pending_updates(&prepared, &db, &dirs)
             .context("startup pending-update recovery failed")?;
@@ -1334,7 +1334,12 @@ mod startup_tests {
 
     #[tokio::test]
     async fn startup_disabled_migration_requires_preparation_even_without_pending_updates() {
-        for addon_only in [false, true] {
+        for (addon_only, layout) in [
+            (false, "SPT"),
+            (true, "SPT"),
+            (false, "SPT_Runtime"),
+            (true, "SPT_Runtime"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
             let db = crate::db::Database::open_in_memory().unwrap();
@@ -1350,23 +1355,23 @@ mod startup_tests {
                     None,
                 )
                 .unwrap();
-            let old = "SPT/user/mods/Legacy.disabled/config.json";
-            let canonical = "SPT/user/mods/Legacy/config.json";
+            let old = format!("{layout}/user/mods/Legacy.disabled/config.json");
+            let canonical = format!("{layout}/user/mods/Legacy/config.json");
             let baseline = "a".repeat(32);
             let addon_id = if addon_only {
                 let addon = db
                     .insert_addon(8003, id, 1, "LegacyAddon", None, "1", None)
                     .unwrap();
                 db.set_addon_disabled(addon, true).unwrap();
-                db.insert_addon_file(addon, old, Some(&baseline), Some(3))
+                db.insert_addon_file(addon, &old, Some(&baseline), Some(3))
                     .unwrap();
                 Some(addon)
             } else {
                 db.set_mod_disabled(id, true).unwrap();
-                db.insert_file(id, old, Some(&baseline), Some(3)).unwrap();
+                db.insert_file(id, &old, Some(&baseline), Some(3)).unwrap();
                 None
             };
-            let target = dirs.spt_server.join(old);
+            let target = dirs.spt_server.join(&old);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(&target, b"old").unwrap();
             let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
@@ -1382,7 +1387,7 @@ mod startup_tests {
                     .is_err()
             );
             assert_eq!(std::fs::read(&target).unwrap(), b"old");
-            assert!(!dirs.disabled_dir().join(canonical).exists());
+            assert!(!dirs.disabled_dir().join(&canonical).exists());
             drop(busy);
             let prepared = super::prepare_mod_files_for_startup(db.clone(), &dirs, &config, None)
                 .await
@@ -1390,7 +1395,7 @@ mod startup_tests {
             assert!(prepared.is_some());
             assert!(!target.exists());
             assert_eq!(
-                std::fs::read(dirs.disabled_dir().join(canonical)).unwrap(),
+                std::fs::read(dirs.disabled_dir().join(&canonical)).unwrap(),
                 b"old"
             );
             let files = match addon_id {

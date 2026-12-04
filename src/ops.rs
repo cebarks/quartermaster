@@ -1138,12 +1138,33 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
     }
 }
 
-/// One-time migration: convert mods disabled under the old `.disabled` suffix
-/// scheme to the new stash-directory scheme. Idempotent — safe to call on
-/// every startup.
+/// Legacy standalone migration, retaining its disabled-mod prerequisite.
+/// Addon-only migration is available only to prepared web/serve startup.
 pub fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
+    migrate_disabled_to_stash_inner(db, dirs, false)
+}
+
+/// Migrate legacy disabled files, including addon-only installations, while
+/// startup owns a prepared stopped runtime. The caller retains SVM/DB ordering.
+pub(crate) fn migrate_disabled_to_stash_prepared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    migrate_disabled_to_stash_inner(db, dirs, true)
+}
+
+fn migrate_disabled_to_stash_inner(
+    db: &Database,
+    dirs: &QumaDirs,
+    include_addon_only: bool,
+) -> Result<()> {
     let all_mods = db.list_mods()?;
     let disabled_mods: Vec<_> = all_mods.into_iter().filter(|m| m.disabled).collect();
+    if disabled_mods.is_empty() && !include_addon_only {
+        return Ok(());
+    }
     let stash = dirs.disabled_dir();
 
     for m in &disabled_mods {
@@ -3065,6 +3086,51 @@ mod tests {
             .exists());
         // DB record gone
         assert!(db.get_mod(db_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn standalone_migration_leaves_addon_only_install_untouched() {
+        // Removing the standalone disabled-mod prerequisite would rename these
+        // bytes and rewrite the tracked path without lifecycle preparation.
+        for layout in ["SPT", "SPT_Runtime"] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(root.path().into());
+            let db = Database::open_in_memory().unwrap();
+            let parent = db
+                .insert_mod(
+                    Some(9002),
+                    Some(1),
+                    "Parent",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let addon = db
+                .insert_addon(9003, parent, 1, "Addon", None, "1", None)
+                .unwrap();
+            db.set_addon_disabled(addon, true).unwrap();
+            let old = format!("{layout}/user/mods/Addon.disabled/config.json");
+            let target = dirs.spt_server.join(&old);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"old").unwrap();
+            db.insert_addon_file(addon, &old, Some(&"a".repeat(32)), Some(3))
+                .unwrap();
+            migrate_disabled_to_stash(&db, &dirs).unwrap();
+            assert_eq!(std::fs::read(target).unwrap(), b"old");
+            assert!(!dirs
+                .disabled_dir()
+                .join(format!("{layout}/user/mods/Addon/config.json"))
+                .exists());
+            let files = db.get_files_for_addon(addon).unwrap();
+            assert_eq!(files[0].file_path, old);
+            assert_eq!(
+                files[0].file_hash.as_deref(),
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+        }
     }
 
     #[test]
