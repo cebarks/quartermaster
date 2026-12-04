@@ -115,7 +115,13 @@ jobs:
               else:
                   print(f"package {name}: version={fields.get('Version', 'unavailable')[:512]} status={fields.get('Status', 'unavailable')[:512]}")
           PY
-      - run: cargo test
+      # TODO(debt): Restore these three hosted namespace cases after #407 qualifies
+      # an isolated runner. Keep them active locally; do not weaken their assertions.
+      - run: |
+          cargo test -- --exact \
+            --skip headless::exclusions::native_tests::native_created_preparation_refusal_rolls_back_original_before_cleanup \
+            --skip headless::exclusions::native_tests::native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspection \
+            --skip headless::exclusions::native_tests::native_owned::namespace_kernel_proof_controls
 
   audit:
     name: Security Audit
