@@ -233,29 +233,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_posts_uncompressed_json_once() {
+    async fn registration_posts_uncompressed_json_once_per_edition() {
         use wiremock::matchers::{body_json, header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/launcher/v2/register"))
-            .and(header("requestcompressed", "0"))
-            .and(header("responsecompressed", "0"))
-            .and(body_json(
-                serde_json::json!({"username":"alice", "edition":"Standard"}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "Response":true,"Profiles":[{"username":"alice","profileId":"alice-id"}]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
         let mut client = SptClient::new("127.0.0.1", 6969).unwrap();
         client.base_url = server.uri();
-        assert_eq!(
-            client.register_profile("alice", "Standard").await.unwrap(),
-            "alice-id"
-        );
+        for edition in [
+            "Standard",
+            "Left Behind",
+            "Prepare To Escape",
+            "Edge Of Darkness",
+            "Unheard",
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/launcher/v2/register"))
+                .and(header("requestcompressed", "0"))
+                .and(header("responsecompressed", "0"))
+                .and(body_json(
+                    serde_json::json!({"username":"alice", "edition":edition}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Response":true,"Profiles":[{"username":"alice","profileId":"alice-id"}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client.register_profile("alice", edition).await.unwrap(),
+                "alice-id"
+            );
+        }
     }
 
     #[test]
