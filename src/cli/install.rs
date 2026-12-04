@@ -81,11 +81,11 @@ pub async fn run(
             forge_version_id: Option<i64>,
             mod_name: String,
             metadata: String,
-            archive_path: std::path::PathBuf,
+            archive_path: crate::queue::QueueArchive,
             source_url: String,
         }
         let mut staged: Vec<StagedCliOp> = Vec::new();
-        let mut downloaded: Vec<std::path::PathBuf> = Vec::new();
+        let mut downloaded: Vec<crate::queue::QueueArchive> = Vec::new();
         let mut reused = Vec::new();
 
         let stage_result: anyhow::Result<()> = async {
@@ -176,13 +176,17 @@ pub async fn run(
         // All downloads succeeded — batch-insert in a single transaction
         let dep_count = staged.len().saturating_sub(1);
         let admitted: anyhow::Result<()> = (|| {
+            let artifacts = staged
+                .iter()
+                .map(|op| op.archive_path.capture_artifact())
+                .collect::<std::io::Result<Vec<_>>>()?;
             let tx = rusqlite::Transaction::new_unchecked(
                 ctx.db.conn(),
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            for op in &staged {
-                ctx.db
-                    .insert_pending_op(&crate::db::users::InsertPendingOp {
+            for (op, artifact) in staged.iter().zip(&artifacts) {
+                ctx.db.insert_pending_op_captured(
+                    &crate::db::users::InsertPendingOp {
                         origin: "cli",
                         review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                         action: crate::db::users::QueueAction::Install,
@@ -196,7 +200,9 @@ pub async fn run(
                         archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
                         source: "forge",
                         source_url: Some(&op.source_url),
-                    })?;
+                    },
+                    Some(artifact),
+                )?;
             }
             for (dep, version) in reused {
                 ctx.db.link_pending_dependency(

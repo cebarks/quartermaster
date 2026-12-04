@@ -62,6 +62,18 @@ impl Database {
         Ok(outcomes)
     }
 
+    /// Reopened reservations cannot prove that no deletion occurred. Retain their
+    /// ownership and journal rather than acquiring a new execution claim.
+    pub(crate) fn unresolved_removal_reason(&self, row_id: i64) -> Result<Option<String>> {
+        self.conn().execute(
+            "UPDATE queue_removals SET status='uncertain',
+             reason=CASE WHEN reason='' THEN 'Unresolved removal reservation; manual reconciliation required' ELSE reason END
+             WHERE row_id=?1 AND status='reserved'", [row_id])?;
+        Ok(self.conn().query_row(
+            "SELECT reason FROM queue_removals WHERE row_id=?1 AND status='uncertain' ORDER BY id DESC LIMIT 1",
+            [row_id], |r| r.get(0)).optional()?)
+    }
+
     pub(crate) fn record_blocked_removal(&self, row_id: i64, reason: &str) -> Result<()> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let Some(op) = self

@@ -17,6 +17,9 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Require both request-resolution and mod-install authorization before approving a mod request; rejection and reopening retain their existing resolution permission.
+- Preserve uncertain automatic removals in their reservation journal without replay, while retaining earlier successes and continuing independent removals. Migration 027 permits non-owning outcome history without weakening active ownership checks.
+- Lease fresh producer archives before exposing them to orphan sweeping, retain ownership through admission, and reject unreadable supplied archives instead of silently admitting uncaptured bytes.
 - Repair existing Forge-key dependency records when their installed local endpoint becomes known or changes, keeping reverse-dependency lookups accurate and preserving the edge's identity.
 - Drain queued operations during server recreation only after the replacement exists and is verified stopped; preserve queued archives on creation or runtime-preparation failure. Keep addon-only legacy disabled-file migration confined to guarded web/serve startup without expanding standalone CLI migration.
 - Recover interrupted mod/addon updates under runtime transition ownership before auto-start or serving requests. Block unsafe recovery visibly while preserving pending markers and staging; guard necessary disabled-file migration, and leave live runtimes alone when no repair is needed. Defer unowned staging cleanup so concurrent downloads are not deleted.

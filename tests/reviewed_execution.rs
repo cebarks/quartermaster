@@ -628,6 +628,69 @@ fn reviewed_queue_recovers_parent_edges() {
 }
 
 #[test]
+fn reviewed_queue_recovers_interrupted_dependency_changing_update() {
+    inspected(
+        "reviewed_queue_recovers_interrupted_dependency_changing_update",
+        || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use std::os::unix::fs::MetadataExt;
+            use spt_quartermaster::{queue::review::{ApplyContext, reconcile_claims}, server_transition};
+            let f = Fixture::new();
+            let mgr = spt_quartermaster::container::ContainerManager::new(1).unwrap();
+            f.stage(1, QueueAction::Install, 1, serde_json::json!([]));
+            f.stage(2, QueueAction::Install, 1, serde_json::json!([{"forge_mod_id":1,"version_id":1}]));
+            assert_eq!(f.apply(Some(&mgr), f.digest()).await.unwrap().applied.len(), 2);
+            let old = f.db.lock().get_mod_by_forge_id(1).unwrap().unwrap();
+            assert_eq!(f.db.lock().get_reverse_dependencies(old.id).unwrap().len(), 1);
+            f.stage(3, QueueAction::Install, 7, serde_json::json!([]));
+            let row = f.stage(2, QueueAction::Update, 2, serde_json::json!([{"forge_mod_id":3,"version_id":7}]));
+            f.db.lock().conn().execute_batch(&format!("CREATE TRIGGER interrupt_update_completion BEFORE UPDATE OF status ON queue_claims WHEN NEW.status='applied' AND NEW.row_id={row} BEGIN SELECT RAISE(ABORT,'fixture interrupted update completion'); END;")).unwrap();
+            let report = f.apply(Some(&mgr), f.digest()).await.unwrap();
+            assert_eq!(report.applied.len(), 1, "Dnew must finish first");
+            assert_eq!(report.uncertain.len(), 1);
+            assert_eq!(report.uncertain[0].row_id, row);
+            assert!(report.uncertain[0].reason.contains("fixture interrupted update completion"));
+            assert_eq!(f.bytes(2), b"version 2");
+            let payload = f.dirs.mod_overlay().join("SPT/user/mods/mod-2/payload");
+            let identity = |path: &std::path::Path| {
+                let m = std::fs::metadata(path).unwrap();
+                (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+            };
+            let before = identity(&payload);
+            let reopened = Database::open(&f.dirs.db_path()).unwrap();
+            let parent = reopened.get_mod_by_forge_id(2).unwrap().unwrap();
+            let new = reopened.get_mod_by_forge_id(3).unwrap().unwrap();
+            assert_eq!((parent.forge_version_id, parent.version.as_str()), (Some(2), "2"));
+            assert_eq!(new.forge_version_id, Some(7));
+            assert_eq!(reopened.get_reverse_dependencies(old.id).unwrap().len(), 1, "old graph must survive failed completion transaction");
+            assert!(reopened.get_reverse_dependencies(new.id).unwrap().is_empty());
+            assert_eq!(reopened.list_pending_ops().unwrap().len(), 1);
+            reopened.conn().execute_batch("DROP TRIGGER interrupt_update_completion").unwrap();
+            // Recovery must use frozen installed evidence, not replay the installer.
+            std::fs::remove_file(f.dirs.root.join("mod-2.zip")).unwrap();
+            let db = Arc::new(Mutex::new(reopened));
+            let ctx = ApplyContext { config:&f.config, dirs:&f.dirs, forge:&f.forge, container_mgr:Some(&mgr), svm:None, db:db.clone() };
+            let guard = server_transition::acquire(&f.dirs).await.unwrap();
+            let recovered = reconcile_claims(&ctx, guard.clone()).await.unwrap();
+            assert_eq!(recovered.applied.len(), 1);
+            assert_eq!(recovered.applied[0].row_id, row);
+            assert!(reconcile_claims(&ctx, guard).await.unwrap().applied.is_empty());
+            assert_eq!(identity(&payload), before, "reconciliation must not reinstall or rewrite the payload");
+            assert_eq!(f.bytes(2), b"version 2");
+            let db = db.lock();
+            assert!(db.list_pending_ops().unwrap().is_empty());
+            assert!(db.get_reverse_dependencies(old.id).unwrap().is_empty());
+            let edges = db.get_all_dependencies().unwrap().into_iter().filter(|e|e.mod_id==parent.id).collect::<Vec<_>>();
+            assert_eq!(edges.len(), 1);
+            assert_eq!((edges[0].depends_on_mod_id, edges[0].depends_on_forge_id), (Some(new.id), Some(3)));
+            assert_eq!(db.conn().query_row::<i64,_,_>("SELECT count(*) FROM queue_claims WHERE row_id=?1 AND status='applied'", [row], |r|r.get(0)).unwrap(), 1);
+            assert_eq!(db.get_mod_by_forge_id(2).unwrap().unwrap().forge_version_id, Some(2));
+        });
+        },
+    );
+}
+
+#[test]
 fn reviewed_queue_interrupted_unproven_stays_claimed() {
     inspected("reviewed_queue_interrupted_unproven_stays_claimed", || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

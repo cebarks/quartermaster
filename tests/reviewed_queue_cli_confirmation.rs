@@ -121,7 +121,10 @@ try:
                     db.commit(); db.close(); answer = 'yes'
                 os.write(master, b'\x04' if answer == 'EOF' else (answer+'\n').encode()); answered = True
         if p.poll() is not None: break
-    if p.poll() is None: p.kill(); raise RuntimeError('confirmation timed out')
+    # PTY EOF can precede process reaping; wait within the original deadline.
+    try: p.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait(); raise RuntimeError('confirmation timed out: ' + text.decode(errors='replace'))
     assert answered, text.decode(errors='replace')
     print(text.decode(errors='replace'))
     sys.exit(p.wait())

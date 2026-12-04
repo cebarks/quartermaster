@@ -469,11 +469,21 @@ impl Database {
     // ── Pending Operations CRUD ───────────────────────────────────────
 
     pub fn insert_pending_op(&self, op: &InsertPendingOp<'_>) -> rusqlite::Result<i64> {
-        // Missing/unprovable legacy inputs may still be queued for inspection and
-        // unstage, but cannot acquire a reviewable artifact identity.
         let artifact = op
             .archive_path
-            .and_then(|path| super::queue_review::capture_artifact(path).ok());
+            .map(super::queue_review::capture_artifact)
+            .transpose()
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        self.insert_pending_op_captured(op, artifact.as_ref())
+    }
+
+    /// Internal producer path: bytes captured before the short batch transaction,
+    /// while the producer's archive lease remains held through commit.
+    pub(crate) fn insert_pending_op_captured(
+        &self,
+        op: &InsertPendingOp<'_>,
+        artifact: Option<&(String, i64)>,
+    ) -> rusqlite::Result<i64> {
         match self.conn.execute(
             "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id, mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, artifact_sha256, artifact_size)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -491,8 +501,8 @@ impl Database {
                 op.source_url,
                 op.origin,
                 op.review_policy.as_str(),
-                artifact.as_ref().map(|(sha, _)| sha),
-                artifact.as_ref().map(|(_, size)| size),
+                artifact.map(|(sha, _)| sha),
+                artifact.map(|(_, size)| size),
             ],
         ) {
             Ok(_) => Ok(self.conn.last_insert_rowid()),

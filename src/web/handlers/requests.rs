@@ -735,6 +735,9 @@ pub async fn resolve_request(
     let comment = form.comment.as_deref().filter(|s| !s.trim().is_empty());
 
     // Determine allowed source statuses and target
+    if action == "approve" {
+        require_permission(&user, Permission::ModsInstall)?;
+    }
     let (expected_from, new_status) = if action == "approve" {
         (vec![RequestStatus::Pending], RequestStatus::Approved)
     } else {

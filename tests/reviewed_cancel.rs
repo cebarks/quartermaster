@@ -7,6 +7,35 @@ use spt_quartermaster::db::{
 };
 
 #[test]
+fn fresh_admission_rejects_uncapturable_supplied_archive() {
+    let root = tempfile::tempdir().unwrap();
+    let db = spt_quartermaster::db::Database::open(&root.path().join("fixture.db")).unwrap();
+    let missing = root.path().join("missing.zip");
+    for archive in [&missing, root.path()] {
+        let result = db.insert_pending_op(&InsertPendingOp {
+            action: QueueAction::Install,
+            forge_mod_id: Some(1),
+            forge_version_id: Some(1),
+            mod_name: "fresh",
+            metadata: Some(r#"{"version":"1","dependencies":[]}"#),
+            queued_by: None,
+            item_type: "mod",
+            forge_addon_id: None,
+            archive_path: archive.to_str(),
+            source: "forge",
+            source_url: None,
+            origin: "web",
+            review_policy: ReviewPolicy::ReviewRequired,
+        });
+        assert!(
+            result.is_err(),
+            "fresh supplied bytes must be captured, not silently treated as legacy"
+        );
+        assert!(db.list_pending_ops().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn reviewed_queue_automatic_alias_of_claimed_artifact_is_excluded() {
     let root = tempfile::tempdir().unwrap();
     let archive = root.path().join("shared.zip");

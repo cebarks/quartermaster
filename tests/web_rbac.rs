@@ -6,6 +6,105 @@ use spt_quartermaster::config::ConvoyConfig;
 use spt_quartermaster::db::rbac::Permission;
 use std::collections::HashSet;
 
+#[actix_web::test]
+async fn request_approval_requires_install_before_any_side_effect() {
+    for (install_permission, action, install_flag, expected) in [
+        (false, "approve", "", StatusCode::FORBIDDEN),
+        (false, "approve", "&install=true", StatusCode::FORBIDDEN),
+        (false, "reject", "", StatusCode::OK),
+        (true, "approve", "", StatusCode::OK),
+    ] {
+        let forge = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&forge)
+            .await;
+        let mut app = TestAppBuilder::new()
+            .with_user("resolver", "pass", "player")
+            .with_mod(42, "existing fixture", "1")
+            .with_mock_server(forge)
+            .build()
+            .await;
+        let request = {
+            let db = app.db.lock();
+            let mut permissions = vec![Permission::RequestsResolve];
+            if install_permission {
+                permissions.push(Permission::ModsInstall);
+            }
+            db.create_role("resolver", "Resolver", &permissions)
+                .unwrap();
+            let user = db.get_user_by_username("resolver").unwrap().unwrap();
+            db.update_user_role(user.id, "resolver").unwrap();
+            db.create_mod_request(user.id, 42, "existing fixture", None, None, "unknown", None)
+                .unwrap()
+        };
+        let sentinel = app
+            .dirs()
+            .mod_overlay()
+            .join("SPT/user/mods/authorization-fixture/payload");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, b"unchanged").unwrap();
+        app.login_as("resolver", "pass").await;
+        let csrf = app.csrf_token_from("/quma/").await;
+        let controls = app.get("/quma/api/requests/tab?status=pending").await;
+        assert_eq!(controls.status(), StatusCode::OK);
+        let controls =
+            String::from_utf8(actix_web::test::read_body(controls).await.to_vec()).unwrap();
+        assert_eq!(controls.contains("value=\"approve\""), install_permission);
+        assert!(controls.contains("value=\"reject\""));
+        let response = app
+            .post_form(
+                &format!("/quma/api/requests/{request}/resolve"),
+                &format!("csrf_token={csrf}&action={action}&comment=test{install_flag}"),
+            )
+            .await;
+        assert_eq!(response.status(), expected);
+        let db = app.db.lock();
+        let row = db.get_mod_request(request).unwrap().unwrap();
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(row.status, "pending");
+            assert!(
+                row.resolved_by.is_none()
+                    && row.resolved_at.is_none()
+                    && row.resolve_comment.is_none()
+            );
+            assert!(db.get_request_status_log(request).unwrap().is_empty());
+        } else {
+            assert_eq!(
+                row.status,
+                if action == "reject" {
+                    "rejected"
+                } else {
+                    "approved"
+                }
+            );
+        }
+        assert!(db.list_pending_ops().unwrap().is_empty());
+        assert_eq!(db.get_mod_by_forge_id(42).unwrap().unwrap().version, "1");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+        drop(db);
+        if action == "reject" {
+            let reopened = app
+                .post_form(
+                    &format!("/quma/api/requests/{request}/reopen"),
+                    &format!("csrf_token={csrf}"),
+                )
+                .await;
+            assert_eq!(reopened.status(), StatusCode::OK);
+            assert_eq!(
+                app.db
+                    .lock()
+                    .get_mod_request(request)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+        }
+    }
+}
+
 /// Validates that all permission strings used in templates via `user.can("...")`
 /// correspond to valid Permission enum variants. Catches typos at test time.
 #[actix_web::test]

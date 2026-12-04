@@ -51,6 +51,123 @@ async fn reviewed_queue_removal_publication_waits_for_finalization() {
     );
 }
 
+#[tokio::test]
+async fn automatic_removal_uncertainty_preserves_outcomes_and_continues() {
+    use parking_lot::Mutex;
+    use spt_quartermaster::{
+        queue::{
+            removal::{reserve, RemovalRequest},
+            review::{apply_selection, ApplyContext, ApplySelection},
+        },
+        server_transition,
+    };
+    use std::sync::Arc;
+    let f = Fixture::new(false);
+    let rows = [10, 20, 30, 40].map(|forge| {
+        f.stage(
+            forge,
+            false,
+            QueueAction::Remove,
+            ReviewPolicy::CliAutomatic,
+        )
+        .unwrap()
+    });
+    let guard = server_transition::acquire(&f.ctx.dirs).await.unwrap();
+    let _other_owner = reserve(
+        &f.ctx.db,
+        &f.ctx.dirs,
+        guard.clone(),
+        RemovalRequest::TargetMod(f.ids[3]),
+        None,
+    )
+    .unwrap();
+    f.ctx.db.conn().execute_batch(&format!("CREATE TRIGGER interrupt_second_removal BEFORE UPDATE OF status ON queue_removals WHEN NEW.status='applied' AND NEW.row_id={} BEGIN SELECT RAISE(ABORT,'fixture interrupted finalization'); END;", rows[1])).unwrap();
+    let db = Arc::new(Mutex::new(Database::open(&f.ctx.dirs.db_path()).unwrap()));
+    let ctx = ApplyContext {
+        config: &f.ctx.config,
+        dirs: &f.ctx.dirs,
+        forge: &f.ctx.forge,
+        container_mgr: None,
+        svm: None,
+        db: db.clone(),
+    };
+    let first = apply_selection(&ctx, guard.clone(), ApplySelection::AutomaticOnly)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.applied.iter().map(|x| x.row_id).collect::<Vec<_>>(),
+        vec![rows[0], rows[2]]
+    );
+    assert_eq!(first.uncertain.len(), 1);
+    assert_eq!(first.uncertain[0].row_id, rows[1]);
+    assert!(first.uncertain[0]
+        .reason
+        .contains("fixture interrupted finalization"));
+    assert_eq!(first.blocked.len(), 1);
+    assert_eq!(first.blocked[0].row_id, rows[3]);
+    let removed = f.temp.path().join("SPT/user/mods/Mod20/payload");
+    assert!(
+        !removed.exists(),
+        "failure must occur after actual filesystem mutation"
+    );
+    let original_reason: String = db
+        .lock()
+        .conn()
+        .query_row(
+            "SELECT reason FROM queue_removals WHERE row_id=?1 AND status='uncertain'",
+            [rows[1]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    std::fs::create_dir_all(removed.parent().unwrap()).unwrap();
+    std::fs::write(&removed, b"must not replay").unwrap();
+    let again = apply_selection(&ctx, guard, ApplySelection::AutomaticOnly)
+        .await
+        .unwrap();
+    assert!(again.applied.is_empty());
+    assert_eq!(again.uncertain.len(), 1);
+    assert_eq!(again.uncertain[0].row_id, rows[1]);
+    assert_eq!(again.blocked.len(), 1);
+    assert_eq!(std::fs::read(removed).unwrap(), b"must not replay");
+    let db = db.lock();
+    assert_eq!(db.list_pending_ops().unwrap().len(), 2);
+    assert_eq!(
+        db.conn()
+            .query_row::<String, _, _>(
+                "SELECT reason FROM queue_removals WHERE row_id=?1",
+                [rows[1]],
+                |r| r.get(0)
+            )
+            .unwrap(),
+        original_reason
+    );
+    assert_eq!(
+        db.conn()
+            .query_row::<i64, _, _>(
+                "SELECT count(*) FROM queue_removals WHERE status='applied'",
+                [],
+                |r| r.get(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.conn()
+            .query_row::<i64, _, _>(
+                "SELECT count(*) FROM queue_claims WHERE row_id=?1",
+                [rows[1]],
+                |r| r.get(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert!(db
+        .recent_queue_outcomes()
+        .unwrap()
+        .iter()
+        .any(|o| o.row_id == rows[1] && o.status == "uncertain"));
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
     ctx: CliContext,

@@ -33,8 +33,29 @@ pub async fn should_queue(
     crate::server_detect::is_server_running(config, dirs, container_mgr).await
 }
 
-/// Reserve a producer destination without overwriting an existing queue artifact.
-pub(crate) fn reserve_queue_archive(destination: &std::path::Path) -> Result<std::path::PathBuf> {
+/// Keep the inode leased through download and admission, including cloned staged ops.
+#[derive(Clone, Debug)]
+pub(crate) struct QueueArchive {
+    path: std::path::PathBuf,
+    _lease: Arc<std::fs::File>,
+}
+
+impl std::ops::Deref for QueueArchive {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for QueueArchive {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// Acquire ownership before publishing a unique producer path into the swept namespace.
+/// Downloaders must write this inode in place, never replace it with a rename.
+pub(crate) fn reserve_queue_archive(destination: &std::path::Path) -> Result<QueueArchive> {
     use anyhow::Context;
     let directory = destination
         .parent()
@@ -43,19 +64,52 @@ pub(crate) fn reserve_queue_archive(destination: &std::path::Path) -> Result<std
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("archive");
-    // create_new inside tempfile reserves a fresh path even for simultaneous producers.
-    // No existing row (claimed or not) can own this path.
-    let (file, path) = tempfile::Builder::new()
+    // Same-filesystem private creation closes the create-before-lock race. The
+    // sweep is nonrecursive; a crashed unpublished preparation is never admitted.
+    let private = directory.join(".preparing");
+    std::fs::create_dir_all(&private)?;
+    let file = tempfile::Builder::new()
         .prefix("queued-")
         .suffix(&format!(".{extension}"))
-        .tempfile_in(directory)?
-        .keep()?;
-    drop(file);
-    Ok(path)
+        .tempfile_in(&private)?;
+    file.as_file()
+        .try_lock()
+        .context("lease producer archive")?;
+    let path = directory.join(file.path().file_name().context("missing archive name")?);
+    let file = file.persist_noclobber(&path)?;
+    Ok(QueueArchive {
+        path,
+        _lease: Arc::new(file),
+    })
 }
 
 #[cfg(test)]
 mod claimed_artifact_tests {
+    #[test]
+    fn producer_lease_protects_open_writer_until_last_owner_drops() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_legacy(root.path().into());
+        std::fs::create_dir_all(dirs.queue_dir()).unwrap();
+        let db = crate::db::Database::open(&dirs.db_path()).unwrap();
+        let owner = super::reserve_queue_archive(&dirs.queue_dir().join("archive.zip")).unwrap();
+        let clone = owner.clone();
+        let path = owner.to_path_buf();
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(b"partial ").unwrap();
+        drop(owner);
+        super::sweep_orphaned_archives(&dirs, &db);
+        writer.write_all(b"finished").unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial finished");
+        drop(clone);
+        super::sweep_orphaned_archives(&dirs, &db);
+        assert!(
+            !path.exists(),
+            "abandoned preparation becomes an ordinary orphan"
+        );
+    }
+
     #[test]
     fn reviewed_queue_producer_supports_extensionless_archive() {
         let root = tempfile::tempdir().unwrap();
@@ -69,7 +123,7 @@ mod claimed_artifact_tests {
         std::fs::write(&original, b"claimed immutable bytes").unwrap();
         let next = super::reserve_queue_archive(&original).unwrap();
         assert_ne!(
-            next, original,
+            next.path, original,
             "producer must not open an already-owned path"
         );
         std::fs::write(next, b"new admission").unwrap();
@@ -112,6 +166,17 @@ pub fn sweep_orphaned_archives(dirs: &QumaDirs, db: &crate::db::Database) {
                     continue;
                 };
                 if !known_paths.contains(path_str) && !known_targets.contains(&target) {
+                    if path.is_dir() {
+                        continue;
+                    }
+                    let Ok(lease) = std::fs::File::open(&path) else {
+                        continue;
+                    };
+                    // Producers acquire the file lease before SQLite admission. Never
+                    // wait here while holding SQLite: skip live producers instead.
+                    if lease.try_lock().is_err() {
+                        continue;
+                    }
                     tracing::debug!(path = path_str, "removing orphaned queued archive");
                     let _ = std::fs::remove_file(&path);
                 }
@@ -208,7 +273,7 @@ pub async fn stage_and_queue_mod(
     std::fs::create_dir_all(&queue_dir)?;
 
     // Track archives we download so we can clean up on failure
-    let mut downloaded_archives: Vec<std::path::PathBuf> = Vec::new();
+    let mut downloaded_archives: Vec<QueueArchive> = Vec::new();
 
     let result = stage_mod_inner(forge, db, dirs, req, &mut downloaded_archives).await;
 
@@ -229,8 +294,18 @@ struct StagedOp {
     mod_name: String,
     metadata: String,
     item_type: &'static str,
-    archive_path: std::path::PathBuf,
+    archive_path: QueueArchive,
     source_url: String,
+}
+
+impl QueueArchive {
+    pub(crate) fn capture_artifact(&self) -> std::io::Result<(String, i64)> {
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("queue path is not UTF-8"))?;
+        crate::db::queue_review::capture_artifact(path)
+    }
 }
 
 async fn stage_mod_inner(
@@ -238,7 +313,7 @@ async fn stage_mod_inner(
     db: &Arc<Mutex<Database>>,
     dirs: &QumaDirs,
     req: &StageRequest<'_>,
-    downloaded: &mut Vec<std::path::PathBuf>,
+    downloaded: &mut Vec<QueueArchive>,
 ) -> Result<StageResult> {
     let queue_dir = dirs.queue_dir();
 
@@ -386,6 +461,10 @@ async fn stage_mod_inner(
 
     // === INSERT PHASE ===
     // All downloads succeeded. Batch-insert all ops in a single SQLite transaction.
+    let artifacts = staged_ops
+        .iter()
+        .map(|op| op.archive_path.capture_artifact())
+        .collect::<std::io::Result<Vec<_>>>()?;
     let dep_count = staged_ops.len() - 1; // last op is the main mod
     {
         let db_guard = db.lock();
@@ -393,22 +472,25 @@ async fn stage_mod_inner(
             db_guard.conn(),
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        for op in &staged_ops {
-            db_guard.insert_pending_op(&InsertPendingOp {
-                origin: "web",
-                review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                action: op.action,
-                forge_mod_id: op.forge_mod_id,
-                forge_version_id: op.forge_version_id,
-                mod_name: &op.mod_name,
-                metadata: Some(&op.metadata),
-                queued_by: req.queued_by,
-                item_type: op.item_type,
-                forge_addon_id: None,
-                archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                source: "forge",
-                source_url: Some(&op.source_url),
-            })?;
+        for (op, artifact) in staged_ops.iter().zip(&artifacts) {
+            db_guard.insert_pending_op_captured(
+                &InsertPendingOp {
+                    origin: "web",
+                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
+                    action: op.action,
+                    forge_mod_id: op.forge_mod_id,
+                    forge_version_id: op.forge_version_id,
+                    mod_name: &op.mod_name,
+                    metadata: Some(&op.metadata),
+                    queued_by: req.queued_by,
+                    item_type: op.item_type,
+                    forge_addon_id: None,
+                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
+                    source: "forge",
+                    source_url: Some(&op.source_url),
+                },
+                Some(artifact),
+            )?;
         }
         for (dep, version) in reused {
             db_guard.link_pending_dependency(
@@ -441,7 +523,7 @@ pub async fn stage_and_queue_update(
     let queue_dir = dirs.queue_dir();
     std::fs::create_dir_all(&queue_dir)?;
 
-    let mut downloaded_archives: Vec<std::path::PathBuf> = Vec::new();
+    let mut downloaded_archives: Vec<QueueArchive> = Vec::new();
 
     let result = stage_update_inner(
         forge,
@@ -473,7 +555,7 @@ async fn stage_update_inner(
     version_id: i64,
     mod_name: &str,
     queued_by: Option<&str>,
-    downloaded: &mut Vec<std::path::PathBuf>,
+    downloaded: &mut Vec<QueueArchive>,
 ) -> Result<StageResult> {
     let queue_dir = dirs.queue_dir();
 
@@ -600,6 +682,10 @@ async fn stage_update_inner(
 
     // === INSERT PHASE ===
     // All downloads succeeded. Batch-insert in a single SQLite transaction.
+    let artifacts = staged_ops
+        .iter()
+        .map(|op| op.archive_path.capture_artifact())
+        .collect::<std::io::Result<Vec<_>>>()?;
     let dep_count = staged_ops.len() - 1;
     {
         let db_guard = db.lock();
@@ -607,22 +693,25 @@ async fn stage_update_inner(
             db_guard.conn(),
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        for op in &staged_ops {
-            db_guard.insert_pending_op(&InsertPendingOp {
-                origin: "web",
-                review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                action: op.action,
-                forge_mod_id: op.forge_mod_id,
-                forge_version_id: op.forge_version_id,
-                mod_name: &op.mod_name,
-                metadata: Some(&op.metadata),
-                queued_by,
-                item_type: op.item_type,
-                forge_addon_id: None,
-                archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                source: "forge",
-                source_url: Some(&op.source_url),
-            })?;
+        for (op, artifact) in staged_ops.iter().zip(&artifacts) {
+            db_guard.insert_pending_op_captured(
+                &InsertPendingOp {
+                    origin: "web",
+                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
+                    action: op.action,
+                    forge_mod_id: op.forge_mod_id,
+                    forge_version_id: op.forge_version_id,
+                    mod_name: &op.mod_name,
+                    metadata: Some(&op.metadata),
+                    queued_by,
+                    item_type: op.item_type,
+                    forge_addon_id: None,
+                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
+                    source: "forge",
+                    source_url: Some(&op.source_url),
+                },
+                Some(artifact),
+            )?;
         }
         for (dep, version) in reused {
             db_guard.link_pending_dependency(

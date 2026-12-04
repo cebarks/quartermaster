@@ -86,6 +86,7 @@
         {# Admin actions #}
         {% if r.request.status == "pending" && user.can("requests.resolve") %}
         <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;margin-bottom:0.5rem">
+            {% if user.can("mods.install") %}
             <form hx-post="/quma/api/requests/{{ r.request.id }}/resolve" hx-target="#request-{{ r.request.id }}" hx-swap="outerHTML"
                   style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -96,6 +97,7 @@
                 </label>
                 <button type="submit" class="btn btn-sm btn-success" onclick="event.stopPropagation()">Approve</button>
             </form>
+            {% endif %}
             <form hx-post="/quma/api/requests/{{ r.request.id }}/resolve" hx-target="#request-{{ r.request.id }}" hx-swap="outerHTML"
                   style="display:flex;gap:0.5rem;align-items:center">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

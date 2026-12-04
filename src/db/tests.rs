@@ -1723,6 +1723,8 @@ fn set_request_resolver() {
 fn insert_pending_op_stores_all_fields() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let archive = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(archive.path(), b"fixture bytes").unwrap();
     let db = test_db();
     db.insert_pending_op(&InsertPendingOp {
         origin: "legacy",
@@ -1735,7 +1737,7 @@ fn insert_pending_op_stores_all_fields() {
         queued_by: Some("testuser"),
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/test.zip"),
+        archive_path: archive.path().to_str(),
         source: "forge",
         source_url: Some("https://forge.sp-tarkov.com/dl/123"),
     })
@@ -1745,7 +1747,9 @@ fn insert_pending_op_stores_all_fields() {
     assert_eq!(ops.len(), 1);
     let op = &ops[0];
     assert_eq!(op.forge_mod_id, Some(42));
-    assert_eq!(op.archive_path.as_deref(), Some("/tmp/test.zip"));
+    assert_eq!(op.archive_path.as_deref(), archive.path().to_str());
+    assert!(op.artifact_sha256.is_some());
+    assert_eq!(op.artifact_size, Some(13));
     assert_eq!(op.source, "forge");
     assert_eq!(
         op.source_url.as_deref(),
@@ -1757,6 +1761,8 @@ fn insert_pending_op_stores_all_fields() {
 fn list_dep_ops_for_parent_filters_correctly() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let dep_archive = tempfile::NamedTempFile::new().unwrap();
+    let other_archive = tempfile::NamedTempFile::new().unwrap();
     let db = test_db();
     // Insert a dep op queued for parent forge_mod_id 42 (SAIN)
     db.insert_pending_op(&InsertPendingOp {
@@ -1770,7 +1776,7 @@ fn list_dep_ops_for_parent_filters_correctly() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/bigbrain.zip"),
+        archive_path: dep_archive.path().to_str(),
         source: "forge",
         source_url: None,
     })
@@ -1787,7 +1793,7 @@ fn list_dep_ops_for_parent_filters_correctly() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/other.zip"),
+        archive_path: other_archive.path().to_str(),
         source: "forge",
         source_url: None,
     })
@@ -1806,6 +1812,7 @@ fn list_dep_ops_for_parent_filters_correctly() {
 fn cascade_cancel_removes_parent_from_queued_for() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let archive = tempfile::NamedTempFile::new().unwrap();
     let db = test_db();
     // Dep queued for two parents: 42 and 55
     db.insert_pending_op(&InsertPendingOp {
@@ -1819,7 +1826,7 @@ fn cascade_cancel_removes_parent_from_queued_for() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/shared.zip"),
+        archive_path: archive.path().to_str(),
         source: "forge",
         source_url: None,
     })

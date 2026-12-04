@@ -212,6 +212,13 @@ pub async fn apply_selection_with_prepared(
         let mut report = execute_claims(&db, &dirs, &config, &prepared, claims, snapshots, report)?;
         if automatic {
             for op in removals {
+                if let Some(reason) = db.lock().unresolved_removal_reason(op.id)? {
+                    report.uncertain.push(ItemOutcome {
+                        row_id: op.id,
+                        reason: format!("{}: {reason}", op.mod_name),
+                    });
+                    continue;
+                }
                 let result = {
                     let _svm = prepared.svm().map(|svm| svm.write());
                     let db = db.lock();
@@ -224,8 +231,18 @@ pub async fn apply_selection_with_prepared(
                         Err(error) => format!("{}: {error:#}", op.mod_name),
                     },
                 };
+                let unresolved = if result.is_err() {
+                    db.lock().unresolved_removal_reason(op.id)?
+                } else {
+                    None
+                };
                 if result.is_ok() {
                     report.applied.push(outcome);
+                } else if let Some(reason) = unresolved {
+                    report.uncertain.push(ItemOutcome {
+                        row_id: op.id,
+                        reason: format!("{}: {reason}", op.mod_name),
+                    });
                 } else {
                     db.lock().record_blocked_removal(op.id, &outcome.reason)?;
                     report.blocked.push(outcome);

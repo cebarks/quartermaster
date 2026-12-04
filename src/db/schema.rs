@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/024_convoy_publication.sql"),
     include_str!("../../migrations/025_xxh3_128_baselines.sql"),
     include_str!("../../migrations/026_reviewed_queue.sql"),
+    include_str!("../../migrations/027_nonowning_queue_outcomes.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
