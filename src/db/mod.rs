@@ -2,6 +2,8 @@ pub mod addons;
 pub mod backups;
 pub mod convoy;
 pub mod headless_stats;
+#[cfg(test)]
+pub(crate) mod lock_audit;
 pub mod logs;
 pub mod mods;
 pub mod notes;
@@ -17,6 +19,36 @@ use rusqlite::Connection;
 
 pub struct Database {
     conn: Connection,
+}
+
+static PARKED: std::sync::OnceLock<parking_lot::Mutex<Vec<std::fs::File>>> =
+    std::sync::OnceLock::new();
+
+/// Raw validation descriptors bypass SQLite's deferred-close bookkeeping.
+/// Park on every exit: closing any descriptor for an inode cancels all of
+/// this process's POSIX locks on it, including live SQLite connections' locks.
+struct ParkOnDrop(Option<std::fs::File>);
+
+impl ParkOnDrop {
+    fn file(&self) -> &std::fs::File {
+        self.0
+            .as_ref()
+            .expect("validation file is parked only on drop")
+    }
+
+    fn file_mut(&mut self) -> &mut std::fs::File {
+        self.0
+            .as_mut()
+            .expect("validation file is parked only on drop")
+    }
+}
+
+impl Drop for ParkOnDrop {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            PARKED.get_or_init(Default::default).lock().push(file);
+        }
+    }
 }
 
 impl Database {
@@ -37,6 +69,10 @@ impl Database {
     /// bookkeeping is allowed. The database namespace must remain stable while
     /// this connection is in use (ordinary SQLite concurrent writers are fine).
     /// Missing sidecars, rollback journals and aliased/unsafe namespaces refuse.
+    /// The raw MAIN descriptor is parked for process lifetime, even on errors:
+    /// closing it would cancel this process's live SQLite POSIX locks. Sidecars
+    /// are never raw-opened; validated lstat identities are checked before and
+    /// after SQLite opens. This is startup/offline-only, not a per-request API.
     pub fn open_read_only(path: &Path) -> rusqlite::Result<Self> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -63,13 +99,7 @@ impl Database {
         if directory.uid() != unsafe { libc::geteuid() } || directory.mode() & 0o022 != 0 {
             return Err(invalid());
         }
-        let open = |p: &Path| -> rusqlite::Result<std::fs::File> {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(p)
-                .map_err(io_error)?;
-            let m = f.metadata().map_err(io_error)?;
+        let validate = |m: &std::fs::Metadata| -> rusqlite::Result<()> {
             // SAFETY: geteuid has no memory preconditions.
             if !m.is_file()
                 || m.nlink() != 1
@@ -78,11 +108,19 @@ impl Database {
             {
                 return Err(invalid());
             }
-            Ok(f)
+            Ok(())
         };
-        let mut main = open(path)?;
+        let mut main = ParkOnDrop(Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(io_error)?,
+        ));
+        let metadata = main.file().metadata().map_err(io_error)?;
+        validate(&metadata)?;
         let mut header = [0u8; 20];
-        main.read_exact(&mut header).map_err(io_error)?;
+        main.file_mut().read_exact(&mut header).map_err(io_error)?;
         if &header[..16] != b"SQLite format 3\0" {
             return Err(invalid());
         }
@@ -101,10 +139,14 @@ impl Database {
         if exists(&sidecar("-journal"))? {
             return Err(invalid());
         }
-        let mut held = vec![(path.to_owned(), main)];
+        let mut inspected = vec![(path.to_owned(), metadata)];
         if header[18] == 2 || header[19] == 2 {
-            held.push((sidecar("-wal"), open(&sidecar("-wal"))?));
-            held.push((sidecar("-shm"), open(&sidecar("-shm"))?));
+            for suffix in ["-wal", "-shm"] {
+                let name = sidecar(suffix);
+                let metadata = std::fs::symlink_metadata(&name).map_err(io_error)?;
+                validate(&metadata)?;
+                inspected.push((name, metadata));
+            }
         } else if exists(&sidecar("-wal"))? || exists(&sidecar("-shm"))? {
             return Err(invalid());
         }
@@ -113,13 +155,12 @@ impl Database {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Force SQLite to join the actual WAL and establish native reader state
-        // while all inspected namespace inodes are still held.
+        // Join the real WAL before comparing the descriptor-pinned MAIN and
+        // both sidecar snapshots against their current namespace identities.
         conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))?;
-        for (name, file) in held {
-            let a = file.metadata().map_err(io_error)?;
-            let b = std::fs::symlink_metadata(name).map_err(io_error)?;
-            if a.dev() != b.dev() || a.ino() != b.ino() {
+        for (name, before) in inspected {
+            let current = std::fs::symlink_metadata(name).map_err(io_error)?;
+            if before.dev() != current.dev() || before.ino() != current.ino() {
                 return Err(invalid());
             }
         }
@@ -162,6 +203,10 @@ impl Database {
         Ok(Self { conn })
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lock_regressions;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
