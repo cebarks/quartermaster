@@ -114,6 +114,12 @@ pub struct ReviewItem {
     pub automatic_selected: bool,
     /// Durable attempt/status changes invalidate a prior confirmation.
     pub last_claim: Option<String>,
+    /// Recipients are part of the reviewed meaning, not just mutable UI metadata.
+    #[serde(default)]
+    pub request_ids: Vec<i64>,
+    /// Present only for an exact, currently eligible single-request decision.
+    #[serde(default)]
+    pub reject_request_id: Option<i64>,
 }
 
 impl ReviewBatch {
@@ -289,9 +295,23 @@ pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Res
         blocked_reason: None,
         automatic_selected: false,
         last_claim: db.last_queue_claim(op.id)?,
+        request_ids: db.linked_request_ids(op.id)?,
+        reject_request_id: None,
     };
+    let recipients_match = item.request_ids.is_empty()
+        || db.linked_requests_match_target(
+            op.id,
+            item.forge_mod_id,
+            item.target_version_id,
+            item.target_version.as_deref(),
+        )?;
+    if recipients_match && item.request_ids.len() == 1 {
+        item.reject_request_id = item.request_ids.first().copied();
+    }
     item.blocked_reason = if db.queue_row_claimed(op.id)? {
         Some("Unresolved execution claim; reconcile before retrying or unstaging".into())
+    } else if !recipients_match {
+        Some("Linked request target or decision no longer matches; unstage and review".into())
     } else if db.automatic_retry_needs_review(op.id)? {
         Some("Prior automatic dependency evidence is incomplete; retained child outcomes must not be discarded. Unstage and re-stage with complete dependency pins.".into())
     } else {

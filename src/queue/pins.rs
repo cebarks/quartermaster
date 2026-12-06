@@ -15,7 +15,7 @@ mod tests {
     }
 }
 
-pub(super) fn capture(root: i64, version: i64, nodes: &[DependencyNode]) -> Result<Pins> {
+pub(crate) fn capture(root: i64, version: i64, nodes: &[DependencyNode]) -> Result<Pins> {
     let roots: Vec<_> = nodes.iter().filter(|node| node.id == root).collect();
     let direct = if let [node] = roots.as_slice() {
         if node.conflict
@@ -78,7 +78,7 @@ fn visit(
     Ok(())
 }
 
-pub(super) fn metadata(raw: &str, parent: i64, pins: &Pins) -> Result<String> {
+pub(crate) fn metadata(raw: &str, parent: i64, pins: &Pins) -> Result<String> {
     let mut metadata: serde_json::Value = serde_json::from_str(raw)?;
     metadata
         .as_object_mut()

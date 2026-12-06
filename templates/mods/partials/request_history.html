@@ -5,7 +5,7 @@
 <div style="padding:0.15rem 0;border-bottom:1px solid var(--border)">
     <span class="badge badge-muted" style="font-size:0.75rem">{{ e.from_status }}</span>
     →
-    <span class="badge badge-muted" style="font-size:0.75rem">{{ e.to_status }}</span>
+    <span class="badge badge-muted" style="font-size:0.75rem">{% if e.to_status == "queued" %}Awaiting installation{% elif e.to_status == "installed" %}Fulfilled{% else %}{{ e.to_status }}{% endif %}</span>
     {% if let Some(username) = e.changed_by_username.as_deref() %}
     <span class="text-muted">by {{ username }}</span>
     {% else %}

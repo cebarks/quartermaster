@@ -50,11 +50,17 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="btn btn-sm btn-outline">{% call icons::x() %}{% endcall %} Unstage</button>
                 </form>
-                {% if item.action == "install" && item.metadata.contains("request_id") %}
-                <form method="post" action="/quma/queue/{{ item.row_id }}/cancel-reject" style="display:inline" onsubmit="return confirm('Cancel this operation and reject the request?')">
+                {% if user.can("requests.resolve") && item.action == "install" %}
+                {% if let Some(request_id) = item.reject_request_id %}
+                <form method="post" action="/quma/queue/{{ item.row_id }}/cancel-reject" style="display:inline" onsubmit="return confirm('Unstage this operation and reject request #{{ request_id }}?')">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="btn btn-sm btn-danger">Cancel &amp; Reject</button>
+                    <input type="hidden" name="request_id" value="{{ request_id }}">
+                    <button type="submit" class="btn btn-sm btn-danger">Unstage &amp; reject request #{{ request_id }}</button>
                 </form>
+                {% endif %}
+                {% endif %}
+                {% if item.request_ids.len() > 1 %}
+                <p class="text-sm">Shared by {{ item.request_ids.len() }} requests. Unstage returns all to review; decide each request separately.</p>
                 {% endif %}
             </td>
             {% endif %}

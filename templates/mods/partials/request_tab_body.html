@@ -12,5 +12,5 @@
 </tbody>
 {% endfor %}
 {% if requests.is_empty() %}
-<tbody><tr><td colspan="4" class="text-muted" style="text-align:center;padding:2rem">No {{ status }} requests.</td></tr></tbody>
+<tbody><tr><td colspan="4" class="text-muted" style="text-align:center;padding:2rem">{% if status == "queued" %}No requests awaiting installation.{% else %}No {{ status }} requests.{% endif %}</td></tr></tbody>
 {% endif %}

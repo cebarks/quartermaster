@@ -585,6 +585,157 @@ fn reviewed_queue_stale_or_replayed() {
     });
 }
 
+fn linked_recipient(f: &Fixture, row: i64, version: &str) -> i64 {
+    use spt_quartermaster::db::requests::RequestStatus;
+    let db = f.db.lock();
+    let user = db
+        .get_user_by_username("linked-player")
+        .unwrap()
+        .map(|u| u.id)
+        .unwrap_or_else(|| {
+            db.insert_user("linked-player", None, None, "player", false)
+                .unwrap()
+        });
+    let id = db
+        .create_mod_request(user, 2, "Target", None, None, "unknown", None)
+        .unwrap();
+    db.transition_request_status(
+        id,
+        &[RequestStatus::Pending],
+        RequestStatus::Queued,
+        None,
+        None,
+    )
+    .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE mod_requests SET target_version_id=1,target_version=?2 WHERE id=?1",
+            rusqlite::params![id, version],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO request_queue_links(request_id,operation_id) VALUES (?1,?2)",
+            rusqlite::params![id, row],
+        )
+        .unwrap();
+    id
+}
+
+#[test]
+fn fix1_f3_apply_validates_every_recipient_before_effects() {
+    inspected(
+        "fix1_f3_apply_validates_every_recipient_before_effects",
+        || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                for mode in [
+                    "changed_operation_label",
+                    "mismatching_recipient",
+                    "ineligible_recipient",
+                    "two_valid",
+                ] {
+                    let f = Fixture::new();
+                    let mgr = spt_quartermaster::container::ContainerManager::new(1).unwrap();
+                    let row = f.stage(2, QueueAction::Install, 1, serde_json::json!([]));
+                    let first = linked_recipient(&f, row, "1");
+                    let second = linked_recipient(
+                        &f,
+                        row,
+                        if mode == "mismatching_recipient" {
+                            "different"
+                        } else {
+                            "1"
+                        },
+                    );
+                    if mode == "changed_operation_label" {
+                        f.db.lock()
+                            .update_pending_op_metadata(
+                                row,
+                                r#"{"version":"changed","dependencies":[]}"#,
+                            )
+                            .unwrap();
+                    }
+                    if mode == "ineligible_recipient" {
+                        f.db.lock()
+                            .conn()
+                            .execute(
+                                "UPDATE mod_requests SET status='rejected' WHERE id=?1",
+                                [second],
+                            )
+                            .unwrap();
+                    }
+                    let _ = f.apply(Some(&mgr), f.digest()).await;
+                    let db = f.db.lock();
+                    if mode == "two_valid" {
+                        assert!(db.list_pending_ops().unwrap().is_empty());
+                        for id in [first, second] {
+                            assert_eq!(
+                                db.get_mod_request(id).unwrap().unwrap().status,
+                                "installed"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            db.get_mod_by_forge_id(2).unwrap().is_none(),
+                            "{mode}: invalid recipient must block live effects"
+                        );
+                        assert_eq!(db.list_pending_ops().unwrap().len(), 1);
+                        assert_eq!(db.get_mod_request(first).unwrap().unwrap().status, "queued");
+                        assert!(db
+                            .get_request_status_log(first)
+                            .unwrap()
+                            .iter()
+                            .all(|e| e.to_status != "installed"));
+                    }
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn fix1_f3_recovery_requires_all_recipient_transitions() {
+    inspected(
+        "fix1_f3_recovery_requires_all_recipient_transitions",
+        || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use spt_quartermaster::{queue::review::{ApplyContext, reconcile_claims}, server_transition};
+            let f = Fixture::new();
+            let mgr = spt_quartermaster::container::ContainerManager::new(1).unwrap();
+            let row = f.stage(2, QueueAction::Install, 1, serde_json::json!([]));
+            let first = linked_recipient(&f, row, "1"); let second = linked_recipient(&f, row, "1");
+            f.db.lock().conn().execute_batch("CREATE TRIGGER interrupt_recipients BEFORE UPDATE OF status ON queue_claims WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'fixture interrupt completion'); END;").unwrap();
+            assert_eq!(f.apply(Some(&mgr), f.digest()).await.unwrap().uncertain.len(), 1);
+            let reopened = Database::open(&f.dirs.db_path()).unwrap();
+            reopened.conn().execute_batch("DROP TRIGGER interrupt_recipients").unwrap();
+            let installed = reopened.get_mod_by_forge_id(2).unwrap().unwrap();
+            reopened.conn().execute("UPDATE mod_requests SET status='rejected' WHERE id=?1", [second]).unwrap();
+            let db = Arc::new(Mutex::new(reopened));
+            let ctx = ApplyContext { config: &f.config, dirs: &f.dirs, forge: &f.forge, container_mgr: Some(&mgr), svm: None, db: db.clone() };
+            let guard = server_transition::acquire(&f.dirs).await.unwrap();
+            let result = reconcile_claims(&ctx, guard.clone()).await.unwrap();
+            assert!(result.applied.is_empty(), "an ineligible recipient must not be silently skipped");
+            assert_eq!(db.lock().get_mod_request(first).unwrap().unwrap().status, "queued");
+            assert_eq!(db.lock().list_pending_ops().unwrap().len(), 1);
+            db.lock().conn().execute("UPDATE mod_requests SET status='queued' WHERE id=?1", [second]).unwrap();
+            // A known label mismatch on the proven installed target also blocks recovery.
+            db.lock().conn().execute("UPDATE installed_mods SET version='different' WHERE id=?1", [installed.id]).unwrap();
+            assert!(reconcile_claims(&ctx, guard.clone()).await.unwrap().applied.is_empty());
+            db.lock().conn().execute("UPDATE installed_mods SET version='1' WHERE id=?1", [installed.id]).unwrap();
+            let payload = f.dirs.mod_overlay().join("SPT/user/mods/mod-2/payload");
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(&payload).unwrap().ino();
+            std::fs::remove_file(f.dirs.root.join("mod-2.zip")).unwrap();
+            assert_eq!(reconcile_claims(&ctx, guard).await.unwrap().applied.len(), 1);
+            assert_eq!(std::fs::metadata(payload).unwrap().ino(), inode);
+            let db = db.lock();
+            assert_eq!(db.get_mod_by_forge_id(2).unwrap().unwrap().id, installed.id);
+            for id in [first, second] { assert_eq!(db.get_mod_request(id).unwrap().unwrap().status, "installed"); }
+        });
+        },
+    );
+}
+
 #[test]
 fn reviewed_queue_recovers_parent_edges() {
     inspected("reviewed_queue_recovers_parent_edges", || {
@@ -595,7 +746,18 @@ fn reviewed_queue_recovers_parent_edges() {
         assert_eq!(f.apply(Some(&mgr),f.digest()).await.unwrap().applied.len(),1);
         let row=f.stage(2,QueueAction::Install,1,serde_json::json!([{ "forge_mod_id":1,"version_id":1 }]));
         use spt_quartermaster::db::requests::RequestStatus;
-        let request={ let db=f.db.lock(); let user=db.insert_user("requester",None,None,"player",false).unwrap(); let request=db.create_mod_request(user,2,"Fixture",None,None,"compatible",None).unwrap(); db.transition_request_status(request,&[RequestStatus::Pending],RequestStatus::Queued,None,None).unwrap(); request };
+        let (request, unrelated)={
+            let db=f.db.lock();
+            let user=db.insert_user("requester",None,None,"player",false).unwrap();
+            let request=db.create_mod_request(user,2,"Fixture",None,None,"compatible",None).unwrap();
+            db.transition_request_status(request,&[RequestStatus::Pending],RequestStatus::Queued,None,None).unwrap();
+            db.conn().execute("UPDATE mod_requests SET target_version_id=1,target_version='1' WHERE id=?1", [request]).unwrap();
+            db.conn().execute("INSERT INTO request_queue_links(request_id,operation_id) VALUES (?1,?2)", rusqlite::params![request,row]).unwrap();
+            let unrelated=db.create_mod_request(user,2,"Other version",None,None,"compatible",None).unwrap();
+            db.transition_request_status(unrelated,&[RequestStatus::Pending],RequestStatus::Approved,None,None).unwrap();
+            db.conn().execute("UPDATE mod_requests SET target_version_id=99,target_version='99' WHERE id=?1", [unrelated]).unwrap();
+            (request, unrelated)
+        };
         // Persisted SQLite failure seam: the real ops write files/installed record,
         // but the atomic edge/outcome transaction cannot commit.
         f.db.lock().conn().execute_batch("CREATE TRIGGER interrupt_completion BEFORE UPDATE OF status ON queue_claims WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'fixture interrupt before completion'); END;").unwrap();
@@ -607,6 +769,9 @@ fn reviewed_queue_recovers_parent_edges() {
         assert!(second.update_pending_op_metadata(row,"{}").is_err());
         assert!(second.conn().execute("INSERT INTO queue_attempts(scope,digest) VALUES ('protected',?1)",[&digest]).is_err(),"submission is single-use across connections");
         assert!(second.conn().execute("UPDATE pending_operations SET forge_version_id=99 WHERE id=?1",[row]).is_err());
+        assert!(second.conn().execute("UPDATE mod_requests SET target_version_id=99 WHERE id=?1",[request]).is_err());
+        assert!(second.conn().execute("DELETE FROM request_queue_links WHERE request_id=?1",[request]).is_err());
+        assert!(second.conn().execute("INSERT INTO request_queue_links(request_id,operation_id) VALUES (?1,?2)",rusqlite::params![unrelated,row]).is_err());
         assert!(f.apply(Some(&mgr),digest).await.is_err());
         let archive_path=f.dirs.root.join("mod-2.zip");
         let replace=second.insert_pending_op(&InsertPendingOp{action:QueueAction::Update,forge_mod_id:Some(2),forge_version_id:Some(2),mod_name:"Replacement",metadata:Some(r#"{"version":"2","dependencies":[]}"#),queued_by:None,item_type:"mod",forge_addon_id:None,archive_path:archive_path.to_str(),source:"forge",source_url:None,origin:"web",review_policy:ReviewPolicy::ReviewRequired});
@@ -622,6 +787,7 @@ fn reviewed_queue_recovers_parent_edges() {
         assert!(reconcile_claims(&ctx,guard).await.unwrap().applied.is_empty());
         let db=reopened.lock(); assert_eq!(db.get_mod_by_forge_id(2).unwrap().unwrap().id,p.id);
         assert_eq!(db.get_mod_request(request).unwrap().unwrap().status,RequestStatus::Installed.as_str());
+        assert_eq!(db.get_mod_request(unrelated).unwrap().unwrap().status,RequestStatus::Approved.as_str());
         assert_eq!(db.get_reverse_dependencies(d.id).unwrap().len(),1); assert!(db.list_pending_ops().unwrap().is_empty());
     })
     });

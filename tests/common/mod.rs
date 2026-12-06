@@ -309,7 +309,7 @@ pub struct TestApp {
     cookies: Vec<String>,
     governor: Option<GovernorConfig<PeerIpKeyExtractor, NoOpMiddleware>>,
     pub(crate) _tmp_dir: TempDir,
-    _mock_server: wiremock::MockServer,
+    pub(crate) _mock_server: wiremock::MockServer,
 }
 
 impl TestApp {
@@ -427,6 +427,18 @@ impl TestApp {
         }
         self.send(req.set_payload(body.to_string()).to_request())
             .await
+    }
+
+    #[allow(dead_code)] // Explicit enhancement contract; post_form stays a genuine native POST.
+    pub async fn post_form_hx(&mut self, path: &str, body: &str) -> ServiceResponse {
+        self.send_authenticated(
+            TestRequest::post()
+                .uri(path)
+                .insert_header(("content-type", "application/x-www-form-urlencoded"))
+                .insert_header(("HX-Request", "true"))
+                .set_payload(body.to_owned()),
+        )
+        .await
     }
 
     pub async fn post_json(&mut self, path: &str, body: &serde_json::Value) -> ServiceResponse {

@@ -1,13 +1,14 @@
 pub(crate) mod execute;
-mod pins;
+pub(crate) mod pins;
 pub mod removal;
 pub mod review;
+pub mod stage;
 mod verified;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use crate::config::Config;
@@ -33,11 +34,35 @@ pub async fn should_queue(
     crate::server_detect::is_server_running(config, dirs, container_mgr).await
 }
 
+/// One application-owned flock, independent of temporarily inherited descriptors.
+#[derive(Debug)]
+pub(crate) struct ArchiveLease(std::fs::File);
+
+impl Drop for ArchiveLease {
+    fn drop(&mut self) {
+        // Closing alone can keep flock held by an unrelated fork/try_clone duplicate.
+        let _ = self.0.unlock();
+    }
+}
+
+impl std::ops::Deref for ArchiveLease {
+    type Target = std::fs::File;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ArchiveLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// Keep the inode leased through download and admission, including cloned staged ops.
 #[derive(Clone, Debug)]
 pub(crate) struct QueueArchive {
     path: std::path::PathBuf,
-    _lease: Arc<std::fs::File>,
+    _lease: Arc<ArchiveLease>,
 }
 
 impl std::ops::Deref for QueueArchive {
@@ -79,7 +104,7 @@ pub(crate) fn reserve_queue_archive(destination: &std::path::Path) -> Result<Que
     let file = file.persist_noclobber(&path)?;
     Ok(QueueArchive {
         path,
-        _lease: Arc::new(file),
+        _lease: Arc::new(ArchiveLease(file)),
     })
 }
 
@@ -108,6 +133,82 @@ mod claimed_artifact_tests {
             !path.exists(),
             "abandoned preparation becomes an ordinary orphan"
         );
+    }
+
+    #[test]
+    fn fix2_g1_last_application_owner_releases_inherited_description() {
+        use std::io::Write;
+        for inherited in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = crate::dirs::QumaDirs::from_legacy(root.path().into());
+            std::fs::create_dir_all(dirs.queue_dir()).unwrap();
+            let db = crate::db::Database::open(&dirs.db_path()).unwrap();
+            let owner =
+                super::reserve_queue_archive(&dirs.queue_dir().join("archive.zip")).unwrap();
+            let logical_clone = owner.clone();
+            let duplicate = inherited.then(|| owner._lease.try_clone().unwrap());
+            let path = owner.to_path_buf();
+            let mut writer = std::fs::File::create(&path).unwrap();
+            writer.write_all(b"partial ").unwrap();
+            drop(owner);
+            super::sweep_orphaned_archives(&dirs, &db);
+            assert!(
+                path.exists(),
+                "a real logical owner still protects its writer"
+            );
+            writer.write_all(b"finished").unwrap();
+            drop(writer);
+            assert_eq!(std::fs::read(&path).unwrap(), b"partial finished");
+            drop(logical_clone);
+            super::sweep_orphaned_archives(&dirs, &db);
+            let retained_after_last_owner = path.exists();
+            drop(duplicate);
+            super::sweep_orphaned_archives(&dirs, &db);
+            assert!(
+                !path.exists(),
+                "after all descriptors close cleanup must work"
+            );
+            assert!(
+                !retained_after_last_owner,
+                "last application owner must release the lease even with inherited={inherited}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_g1_independent_shared_owners_remain_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_legacy(root.path().into());
+        std::fs::create_dir_all(dirs.queue_dir()).unwrap();
+        let db = crate::db::Database::open(&dirs.db_path()).unwrap();
+        let producer = super::reserve_queue_archive(&dirs.queue_dir().join("archive.zip")).unwrap();
+        let path = producer.to_path_buf();
+        std::fs::write(&path, b"finished").unwrap();
+        drop(producer);
+        let first = std::fs::File::open(&path).unwrap();
+        first.try_lock_shared().unwrap();
+        let first = std::sync::Arc::new(super::ArchiveLease(first));
+        let logical_clone = first.clone();
+        let inherited = first.try_clone().unwrap();
+        let second = std::fs::File::open(&path).unwrap();
+        second.try_lock_shared().unwrap();
+        let second = super::ArchiveLease(second);
+        drop(first);
+        super::sweep_orphaned_archives(&dirs, &db);
+        assert!(path.exists());
+        drop(logical_clone);
+        super::sweep_orphaned_archives(&dirs, &db);
+        assert!(
+            path.exists(),
+            "unlocking one description must not release the separate reader"
+        );
+        drop(second);
+        super::sweep_orphaned_archives(&dirs, &db);
+        assert!(
+            !path.exists(),
+            "only an unrelated inherited description remains"
+        );
+        drop(inherited);
     }
 
     #[test]
@@ -203,11 +304,13 @@ pub(crate) fn build_metadata(version: &str, extra: Option<&str>) -> String {
 /// Build metadata for a dependency op. `queued_for` is an array of parent
 /// forge_mod_ids that caused this dep to be queued. When cancelling a parent,
 /// its ID is removed from the array; the dep is only cancelled when the array
-/// is empty.
+/// is empty and no other ownership remains. Missing ownership markers on legacy
+/// rows are deliberately ambiguous and must not authorize cascading deletion.
 pub(crate) fn build_dep_metadata(version: &str, parent_forge_mod_id: i64) -> String {
     serde_json::json!({
         "version": version,
         "queued_for": [parent_forge_mod_id],
+        "auto_dependency": true,
     })
     .to_string()
 }
@@ -275,15 +378,73 @@ pub async fn stage_and_queue_mod(
     // Track archives we download so we can clean up on failure
     let mut downloaded_archives: Vec<QueueArchive> = Vec::new();
 
-    let result = stage_mod_inner(forge, db, dirs, req, &mut downloaded_archives).await;
+    let result = async {
+        let draft = stage_mod_inner(forge, db, dirs, req, &mut downloaded_archives, None).await?;
+        let _guard = crate::server_transition::acquire(dirs).await?;
+        stage::commit_staged(&db.lock(), &draft, None)?;
+        Ok(StageResult {
+            dep_count: draft.dep_count(),
+        })
+    }
+    .await;
+    cleanup_prepared(db, &downloaded_archives);
+    result
+}
 
-    if result.is_err() {
-        for path in &downloaded_archives {
-            let _ = std::fs::remove_file(path);
+/// Request-origin admission shares the exact Forge preparation and archive leases.
+pub async fn stage_request_mod(
+    forge: &ForgeClient,
+    db: &Arc<Mutex<Database>>,
+    dirs: &QumaDirs,
+    req: &StageRequest<'_>,
+    request: stage::RequestLink,
+    target: &crate::forge::models::ForgeVersion,
+) -> Result<stage::StageReceipt> {
+    anyhow::ensure!(
+        target.id == req.version_id,
+        "prepared request target differs"
+    );
+    let mut downloaded = Vec::new();
+    let result = async {
+        {
+            let _guard = crate::server_transition::acquire(dirs).await?;
+            if let Some(receipt) =
+                stage::commit_if_installed(&db.lock(), req.forge_mod_id, target, &request)?
+            {
+                return Ok(receipt);
+            }
+        }
+        std::fs::create_dir_all(dirs.queue_dir()).context(stage::StageFailure::Preparation)?;
+        let draft = stage_mod_inner(forge, db, dirs, req, &mut downloaded, Some(target))
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<stage::StageFailure>().is_some() {
+                    error
+                } else {
+                    error.context(stage::StageFailure::Preparation)
+                }
+            })?;
+        let _guard = crate::server_transition::acquire(dirs).await?;
+        stage::commit_staged(&db.lock(), &draft, Some(request))
+    }
+    .await;
+    cleanup_prepared(db, &downloaded);
+    result
+}
+
+fn cleanup_prepared(db: &Arc<Mutex<Database>>, archives: &[QueueArchive]) {
+    // Unique paths from this preparation only, and keep leases until after commit.
+    let Ok(ops) = db.lock().list_pending_ops() else {
+        return;
+    };
+    for archive in archives {
+        if !ops
+            .iter()
+            .any(|op| op.archive_path.as_deref() == archive.to_str())
+        {
+            let _ = std::fs::remove_file(archive);
         }
     }
-
-    result
 }
 
 /// Collected fields for a single pending operation ready to insert.
@@ -314,18 +475,24 @@ async fn stage_mod_inner(
     dirs: &QumaDirs,
     req: &StageRequest<'_>,
     downloaded: &mut Vec<QueueArchive>,
-) -> Result<StageResult> {
+    known_target: Option<&crate::forge::models::ForgeVersion>,
+) -> Result<stage::StageDraft> {
     let queue_dir = dirs.queue_dir();
 
     // 1. Resolve version to get download URL
     let forge_mod = forge.get_mod(req.forge_mod_id, false).await?;
-    let versions = forge.get_versions(req.forge_mod_id, None).await?;
-    let version = versions
-        .iter()
-        .find(|v| v.id == req.version_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("version {} not found for {}", req.version_id, req.mod_name)
-        })?;
+    let version = if let Some(target) = known_target {
+        target.clone()
+    } else {
+        forge
+            .get_versions(req.forge_mod_id, None)
+            .await?
+            .into_iter()
+            .find(|v| v.id == req.version_id)
+            .ok_or_else(|| {
+                anyhow::anyhow!("version {} not found for {}", req.version_id, req.mod_name)
+            })?
+    };
     let download_url = version.link.as_deref().ok_or_else(|| {
         anyhow::anyhow!("no download link for {} v{}", req.mod_name, version.version)
     })?;
@@ -339,6 +506,29 @@ async fn stage_mod_inner(
         .await?;
 
     let pins = pins::capture(req.forge_mod_id, req.version_id, &dep_nodes)?;
+    let main_metadata = pins::metadata(
+        &build_metadata(&version.version, req.metadata),
+        req.forge_mod_id,
+        &pins,
+    )?;
+    let retained_root = {
+        let existing = {
+            let db = db.lock();
+            db.pending_for_policy(
+                &format!("mod:forge:{}", req.forge_mod_id),
+                QueueAction::Install,
+                crate::db::queue_review::ReviewPolicy::ReviewRequired,
+            )
+            .context(stage::StageFailure::Conflict)?;
+            db.get_pending_op_by_forge_id(req.forge_mod_id, QueueAction::Install)?
+        };
+        existing
+            .map(|op| {
+                stage::PreparedReuse::capture(op, req.version_id, &version.version, &main_metadata)
+            })
+            .transpose()
+            .context(stage::StageFailure::Conflict)?
+    };
     let mut deps_to_install = Vec::new();
     let mut skipped_conflicts = Vec::new();
     {
@@ -374,13 +564,33 @@ async fn stage_mod_inner(
             continue;
         }
 
-        // Read-only early check; link only in the final admission transaction.
-        if db.lock().pending_for_policy(
-            &format!("mod:forge:{}", dep.mod_id),
-            QueueAction::Install,
-            crate::db::queue_review::ReviewPolicy::ReviewRequired,
-        )? {
-            reused.push((dep.mod_id, dep.version_id));
+        // Snapshot under the DB mutex; lease/hash outside it. Admission must
+        // revalidate this exact row and evidence, not re-find a numeric pin.
+        let existing = {
+            let db = db.lock();
+            if db
+                .pending_for_policy(
+                    &format!("mod:forge:{}", dep.mod_id),
+                    QueueAction::Install,
+                    crate::db::queue_review::ReviewPolicy::ReviewRequired,
+                )
+                .context(stage::StageFailure::Conflict)?
+            {
+                db.get_pending_op_by_forge_id(dep.mod_id, QueueAction::Install)?
+            } else {
+                None
+            }
+        };
+        if let Some(op) = existing {
+            reused.push(
+                stage::PreparedReuse::capture(
+                    op,
+                    dep.version_id,
+                    &dep.version,
+                    &pins::metadata("{}", dep.mod_id, &pins)?,
+                )
+                .context(stage::StageFailure::Conflict)?,
+            );
             continue;
         }
 
@@ -409,8 +619,8 @@ async fn stage_mod_inner(
         let dest = crate::queue::reserve_queue_archive(
             &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
         )?;
-        forge.download_file(dep_url, &dest).await?;
         downloaded.push(dest.clone());
+        forge.download_file(dep_url, &dest).await?;
 
         let dep_metadata = pins::metadata(
             &build_dep_metadata(&dep.version, req.forge_mod_id),
@@ -439,14 +649,8 @@ async fn stage_mod_inner(
     let ext = archive_extension(download_url);
     let dest =
         crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
-    forge.download_file(download_url, &dest).await?;
     downloaded.push(dest.clone());
-
-    let main_metadata = pins::metadata(
-        &build_metadata(&version.version, req.metadata),
-        req.forge_mod_id,
-        &pins,
-    )?;
+    forge.download_file(download_url, &dest).await?;
 
     staged_ops.push(StagedOp {
         action: QueueAction::Install,
@@ -465,45 +669,13 @@ async fn stage_mod_inner(
         .iter()
         .map(|op| op.archive_path.capture_artifact())
         .collect::<std::io::Result<Vec<_>>>()?;
-    let dep_count = staged_ops.len() - 1; // last op is the main mod
-    {
-        let db_guard = db.lock();
-        let tx = rusqlite::Transaction::new_unchecked(
-            db_guard.conn(),
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        for (op, artifact) in staged_ops.iter().zip(&artifacts) {
-            db_guard.insert_pending_op_captured(
-                &InsertPendingOp {
-                    origin: "web",
-                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                    action: op.action,
-                    forge_mod_id: op.forge_mod_id,
-                    forge_version_id: op.forge_version_id,
-                    mod_name: &op.mod_name,
-                    metadata: Some(&op.metadata),
-                    queued_by: req.queued_by,
-                    item_type: op.item_type,
-                    forge_addon_id: None,
-                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                    source: "forge",
-                    source_url: Some(&op.source_url),
-                },
-                Some(artifact),
-            )?;
-        }
-        for (dep, version) in reused {
-            db_guard.link_pending_dependency(
-                dep,
-                version,
-                req.forge_mod_id,
-                crate::db::queue_review::ReviewPolicy::ReviewRequired,
-            )?;
-        }
-        tx.commit()?;
-    }
-
-    Ok(StageResult { dep_count })
+    Ok(stage::StageDraft {
+        ops: staged_ops,
+        artifacts,
+        reused,
+        retained_root,
+        queued_by: req.queued_by.map(str::to_owned),
+    })
 }
 
 // ── Stage + queue: updates ───────────────────────────────────────────

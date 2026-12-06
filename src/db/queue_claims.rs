@@ -198,6 +198,18 @@ impl Database {
                 None
             } else if self.queue_row_claimed(op.id)? {
                 Some("Unresolved execution/removal ownership; reconciliation required".into())
+            } else if !item.request_ids.is_empty()
+                && !self.linked_requests_match_target(
+                    op.id,
+                    item.forge_mod_id,
+                    item.target_version_id,
+                    item.target_version.as_deref(),
+                )?
+            {
+                Some(
+                    "Linked request target or decision no longer matches; unstage and review"
+                        .into(),
+                )
             } else if self.automatic_retry_needs_review(op.id)? {
                 item.blocked_reason.clone()
             } else {
@@ -404,16 +416,22 @@ impl Database {
                 None,
             )?;
         }
-        self.transition_request_by_forge_mod_id_in_transaction(
+        if self.linked_request_ids(claim.item.row_id)? != claim.item.request_ids {
+            bail!("linked recipients differ from the frozen claim");
+        }
+        self.fulfill_linked_requests(
+            claim.item.row_id,
             parent.forge_mod_id.context("missing Forge id")?,
-            &[
-                super::requests::RequestStatus::Approved,
-                super::requests::RequestStatus::Queued,
-            ],
-            super::requests::RequestStatus::Installed,
-            None,
-            Some("Reviewed mod installed"),
+            parent.forge_version_id.context("missing version id")?,
+            &parent.version,
         )?;
+        if claim.item.policy == super::queue_review::ReviewPolicy::CliAutomatic {
+            self.fulfill_unlinked_requests(
+                parent.forge_mod_id.context("missing Forge id")?,
+                parent.forge_version_id,
+                &parent.version,
+            )?;
+        }
         self.finish_claim_row(claim)?;
         tx.commit()?;
         Ok(())

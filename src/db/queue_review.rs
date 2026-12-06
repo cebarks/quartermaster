@@ -7,20 +7,36 @@ use super::{users::PendingOperation, Database};
 /// Capture a regular, non-symlink archive once at the admission boundary.
 /// Rechecking these bytes under the execution guard remains mandatory.
 pub(crate) fn capture_artifact(path: &str) -> std::io::Result<(String, i64)> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    let captured = capture_open_artifact(&mut file)?;
+    Ok((captured.sha256, captured.size))
+}
+
+/// Digest and identity belong to the same verified open-file hash interval.
+pub(crate) struct CapturedArtifact {
+    pub(crate) sha256: String,
+    pub(crate) size: i64,
+    pub(crate) identity: std::fs::Metadata,
+}
+
+/// Hash the very inode held by a preparation lease, not a separately opened path.
+pub(crate) fn capture_open_artifact(file: &mut std::fs::File) -> std::io::Result<CapturedArtifact> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(std::io::Error::other("artifact is not a regular file"));
     }
     let mut hash = Sha256::new();
-    let size = std::io::copy(&mut file, &mut hash)?;
+    let size = std::io::copy(file, &mut hash)?;
     let after = file.metadata()?;
     if size != before.len()
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
         || before.len() != after.len()
         || before.mtime() != after.mtime()
         || before.mtime_nsec() != after.mtime_nsec()
@@ -30,7 +46,11 @@ pub(crate) fn capture_artifact(path: &str) -> std::io::Result<(String, i64)> {
         return Err(std::io::Error::other("artifact changed during capture"));
     }
     let size = i64::try_from(size).map_err(std::io::Error::other)?;
-    Ok((format!("{:x}", hash.finalize()), size))
+    Ok(CapturedArtifact {
+        sha256: format!("{:x}", hash.finalize()),
+        size,
+        identity: after,
+    })
 }
 
 impl Database {

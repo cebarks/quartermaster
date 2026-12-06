@@ -1,14 +1,10 @@
-use std::sync::Arc;
-
 use actix_session::Session;
 use actix_web::web::{self, Data, Form, Html, Path, Query};
-use actix_web::HttpRequest;
+use actix_web::{HttpRequest, HttpResponse};
 use askama::Template;
 
-use crate::config::FIKA_CLIENT_FORGE_ID;
 use crate::db::rbac::Permission;
 use crate::db::requests::{ModRequest, ModRequestView, RequestStatus, VoteComment};
-use crate::forge::models::FikaCompat;
 use crate::web::auth::{require_auth, require_permission, SessionUser};
 use crate::web::csrf;
 use crate::web::error::WebError;
@@ -61,7 +57,6 @@ pub struct VoteForm {
 pub struct ResolveForm {
     pub action: String,
     pub comment: Option<String>,
-    pub install: Option<String>,
     pub csrf_token: String,
 }
 
@@ -70,12 +65,14 @@ pub struct ResolveForm {
 #[derive(Template)]
 #[template(path = "mods/partials/requests.html")]
 struct RequestsTabTemplate {
-    user: SessionUser,
-    pending_requests: Vec<ModRequestView>,
-    approved_requests: Vec<ModRequestView>,
-    queued_requests: Vec<ModRequestView>,
-    completed_requests: Vec<ModRequestView>,
+    workbench_html: String,
     csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "mods/request_result.html")]
+struct RequestResultTemplate {
+    requests_html: String,
 }
 
 #[derive(Template)]
@@ -85,13 +82,27 @@ struct SearchResultsTemplate {
     error: Option<String>,
 }
 
-#[derive(Template)]
-#[template(path = "mods/partials/request_card.html")]
-struct RequestCardTemplate {
-    user: SessionUser,
-    r: ModRequestView,
-    csrf_token: String,
-    message: Option<String>,
+struct RequestFeedback {
+    request_id: Option<i64>,
+    message: String,
+    failed: bool,
+}
+
+impl RequestFeedback {
+    fn outcome(request_id: i64, result: Result<String, StageProblem>) -> Self {
+        match result {
+            Ok(message) => Self {
+                request_id: Some(request_id),
+                message: format!("Request #{request_id}: {message}"),
+                failed: false,
+            },
+            Err(problem) => Self {
+                request_id: Some(request_id),
+                message: format!("Request #{request_id}: {}", problem.message),
+                failed: true,
+            },
+        }
+    }
 }
 
 #[derive(Template)]
@@ -112,37 +123,152 @@ pub struct TabQuery {
 }
 
 #[derive(Template)]
-#[template(path = "mods/partials/request_tab_body.html")]
-struct RequestTabBodyTemplate {
+#[template(path = "mods/partials/request_workbench.html")]
+struct RequestWorkbenchTemplate {
     user: SessionUser,
     requests: Vec<ModRequestView>,
     status: String,
     csrf_token: String,
+    pending_count: usize,
+    approved_count: usize,
+    queued_count: usize,
+    completed_count: usize,
+    refresh_create_token: bool,
+    messages: Vec<RequestFeedback>,
 }
 
 // -- Helpers --
 
-fn partition_requests(
-    requests: Vec<ModRequestView>,
-) -> (
-    Vec<ModRequestView>,
-    Vec<ModRequestView>,
-    Vec<ModRequestView>,
-    Vec<ModRequestView>,
-) {
-    let mut pending = Vec::new();
-    let mut approved = Vec::new();
-    let mut queued = Vec::new();
-    let mut completed = Vec::new();
-    for r in requests {
-        match r.request.status.as_str() {
-            "pending" => pending.push(r),
-            "approved" => approved.push(r),
-            "queued" => queued.push(r),
-            _ => completed.push(r),
+fn request_tab(status: &str) -> &str {
+    match status {
+        "pending" | "approved" | "queued" => status,
+        _ => "completed",
+    }
+}
+
+impl RequestWorkbenchTemplate {
+    fn new(
+        user: SessionUser,
+        csrf_token: String,
+        all: Vec<ModRequestView>,
+        status: &str,
+        messages: Vec<RequestFeedback>,
+    ) -> Self {
+        let mut counts = [0; 4];
+        for view in &all {
+            counts[match view.request.status.as_str() {
+                "pending" => 0,
+                "approved" => 1,
+                "queued" => 2,
+                _ => 3,
+            }] += 1;
+        }
+        Self {
+            user,
+            csrf_token,
+            status: status.into(),
+            messages,
+            requests: all
+                .into_iter()
+                .filter(|r| request_tab(&r.request.status) == status)
+                .collect(),
+            pending_count: counts[0],
+            approved_count: counts[1],
+            queued_count: counts[2],
+            completed_count: counts[3],
+            refresh_create_token: false,
         }
     }
-    (pending, approved, queued, completed)
+}
+
+async fn request_response(
+    state: &Data<AppState>,
+    req: &HttpRequest,
+    session: &Session,
+    user: SessionUser,
+    status: &str,
+    messages: Vec<RequestFeedback>,
+    include_form: bool,
+) -> actix_web::Result<HttpResponse> {
+    // HX selects a representation only; authorization and CSRF always ran first.
+    let enhanced = req
+        .headers()
+        .get("HX-Request")
+        .and_then(|v| v.to_str().ok())
+        == Some("true");
+    if !enhanced && messages.len() <= 1 && messages.iter().all(|m| m.message.len() <= 1024) {
+        use crate::web::flash::{set_flash, FlashType};
+        let failed = messages.iter().any(|m| m.failed);
+        let message = messages
+            .iter()
+            .map(|m| m.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        set_flash(
+            session,
+            &message,
+            if failed {
+                FlashType::Warning
+            } else {
+                FlashType::Success
+            },
+        );
+        return Ok(HttpResponse::SeeOther()
+            .insert_header(("Location", "/quma/mods#requests"))
+            .finish());
+    }
+    let db = state.db.clone();
+    let user_id = user.user_id;
+    let all = web::block(move || db.lock().list_mod_requests(None, user_id))
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
+    let csrf_token = csrf::get_or_create_token(session);
+    let mut workbench =
+        RequestWorkbenchTemplate::new(user, csrf_token.clone(), all, status, messages);
+    workbench.refresh_create_token = enhanced && !include_form;
+    let html = workbench.render().map_err(WebError::from)?;
+    let html = if include_form || !enhanced {
+        RequestsTabTemplate {
+            workbench_html: html,
+            csrf_token,
+        }
+        .render()
+        .map_err(WebError::from)?
+    } else {
+        html
+    };
+    // Large or multi-item native results belong in the page, not an unbounded cookie flash.
+    if !enhanced {
+        return Ok(HttpResponse::Ok()
+            .content_type("text/html; charset=utf-8")
+            .body(
+                RequestResultTemplate {
+                    requests_html: html,
+                }
+                .render()
+                .map_err(WebError::from)?,
+            ));
+    }
+    Ok(HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .insert_header((
+            "HX-Retarget",
+            if include_form {
+                "#mods-tab-content"
+            } else {
+                "#request-workbench"
+            },
+        ))
+        .insert_header((
+            "HX-Reswap",
+            if include_form {
+                "innerHTML"
+            } else {
+                "outerHTML"
+            },
+        ))
+        .body(html))
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -173,224 +299,125 @@ fn is_cache_stale(forge_cached_at: &str, ttl_secs: u64) -> bool {
     }
 }
 
+struct StageProblem {
+    kind: &'static str,
+    message: String,
+}
+
+impl StageProblem {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
 async fn trigger_install_for_request(
     state: &Data<AppState>,
     request: &ModRequest,
     user: &SessionUser,
-) -> Result<String, String> {
-    let forge_mod_id = request.forge_mod_id;
+    approve: bool,
+    comment: Option<String>,
+) -> Result<String, StageProblem> {
+    let result = prepare_request_install(state, request, user, approve, comment).await;
+    if let Err(failure) = &result {
+        let kind = failure.kind;
+        let db = state.db.clone();
+        let (id, status, pin) = (
+            request.id,
+            request.status.clone(),
+            request.target_version_id,
+        );
+        web::block(move || db.lock().conn().execute(
+            "UPDATE mod_requests SET stage_failed=1,stage_failure_kind=?4 WHERE id=?1 AND status=?2 AND target_version_id IS ?3",
+            rusqlite::params![id,status,pin,kind],
+        )).await.map_err(|_| StageProblem::new("prepare", "Staging failed; could not persist retry status."))?
+            .map_err(|_| StageProblem::new("prepare", "Staging failed; could not persist retry status."))?;
+    }
+    result
+}
 
+async fn prepare_request_install(
+    state: &Data<AppState>,
+    request: &ModRequest,
+    user: &SessionUser,
+    approve: bool,
+    comment: Option<String>,
+) -> Result<String, StageProblem> {
     let versions = state
         .forge
-        .get_versions(forge_mod_id, Some(&state.spt_info.spt_version))
+        .get_versions(request.forge_mod_id, Some(&state.spt_info.spt_version))
         .await
         .map_err(|e| {
-            tracing::warn!(err = %e, "failed to fetch versions for request install");
-            "Could not fetch versions for install.".to_string()
+            tracing::warn!(err = %e, "failed to fetch request target");
+            StageProblem::new(
+                "fetch",
+                "Could not fetch a compatible target. Retry staging later.",
+            )
         })?;
-
-    if versions.is_empty() {
-        return Err(format!(
-            "No compatible version found for SPT {}.",
-            state.spt_info.spt_version
-        ));
-    }
-
-    let version = versions
-        .iter()
-        .max_by_key(|v| v.id)
-        .expect("checked non-empty above");
-    let mut message = String::new();
-
-    {
-        let db = state.db.clone();
-        let fika_installed = web::block(move || {
-            let db = db.lock();
-            Ok::<_, anyhow::Error>(db.get_mod_by_forge_id(FIKA_CLIENT_FORGE_ID)?.is_some())
-        })
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(false);
-
-        if fika_installed {
-            match &version.fika_compatibility {
-                Some(FikaCompat::Incompatible) => {
-                    message = format!(
-                        "Warning: {} v{} is marked as Fika INCOMPATIBLE. ",
-                        request.mod_name, version.version
-                    );
-                }
-                Some(FikaCompat::Unknown) => {
-                    message = format!(
-                        "Note: Fika compatibility for {} v{} is unknown. ",
-                        request.mod_name, version.version
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let config = state.config_cloned();
-    let should_queue =
-        crate::queue::should_queue(&config, false, &state.dirs, state.container_mgr.as_deref())
-            .await
-            .unwrap_or(false);
-
-    if should_queue {
-        // Check if already queued to prevent duplicate downloads
-        {
-            let db = state.db.lock();
-            if db
-                .pending_for_policy(
-                    &format!("mod:forge:{forge_mod_id}"),
-                    crate::db::users::QueueAction::Install,
-                    crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                )
-                .map_err(|e| e.to_string())?
-            {
-                return Ok("Already queued for install.".to_string());
-            }
-        }
-
-        let version_id = version.id;
-        let request_id = request.id;
-        let metadata = serde_json::json!({"request_id": request_id}).to_string();
-
-        match crate::queue::stage_and_queue_mod(
-            &state.forge,
-            &state.db,
-            &state.dirs,
-            &crate::queue::StageRequest {
-                forge_mod_id,
-                version_id,
-                mod_name: &request.mod_name,
-                slug: None,
-                queued_by: Some(&user.username),
-                metadata: Some(&metadata),
-            },
-        )
-        .await
-        {
-            Ok(result) => {
-                // Transition request status
-                let db = state.db.clone();
-                let user_id = user.user_id;
-                let _ = web::block(move || {
-                    let db = db.lock();
-                    db.transition_request_status(
-                        request_id,
-                        &[RequestStatus::Approved],
-                        RequestStatus::Queued,
-                        Some(user_id),
-                        Some("Queued for install"),
-                    )
-                })
-                .await;
-
-                if result.dep_count > 0 {
-                    message += &format!("Queued for install (+ {} dep(s)).", result.dep_count);
-                } else {
-                    message += "Queued for install.";
-                }
-            }
-            Err(e) => {
-                message += &format!("Failed to queue: {e}");
-            }
-        }
+    let version = if let Some(pin) = request.target_version_id {
+        versions.iter().find(|v| v.id == pin)
     } else {
-        let Some(task_id) =
-            state
-                .tasks
-                .start_if_not_running("Installing", &request.mod_name, forge_mod_id)
-        else {
-            message += "Install already in progress.";
-            return Ok(message);
-        };
-        let request_id = request.id;
-        let tasks = state.tasks.clone();
-        let forge = state.forge.clone();
-        let dirs = Arc::clone(&state.dirs);
-        let db = state.db.clone();
-        let db_edges = db.clone();
-        let version = version.clone();
-        let mod_name = request.mod_name.clone();
-        let mod_slug = request.mod_slug.clone();
-        let update_cache = state.update_cache.clone();
-        let state_clone = state.clone().into_inner();
-        let config = config.clone();
-
-        tokio::spawn(async move {
-            let result = async {
-                // Install dependencies first
-                let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
-                    &forge,
-                    &db,
-                    &dirs,
-                    &config,
-                    forge_mod_id,
-                    &version,
-                )
-                .await?;
-
-                tasks.update_message(task_id, format!("Downloading {mod_name}…"));
-
-                let db_id = crate::web::install::web_download_extract_and_record(
-                    &forge,
-                    &db,
-                    &dirs,
-                    &config,
-                    forge_mod_id,
-                    &mod_name,
-                    mod_slug.as_deref(),
-                    &version,
-                )
-                .await?;
-
-                // Record dependency edges from full tree
-                crate::ops::record_dep_edges_from_tree(&db_edges, db_id, &dep_nodes);
-
-                state_clone.regenerate_convoy();
-
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-
-            match result {
-                Ok(()) => {
-                    tracing::info!(forge_mod_id, "mod installed from request");
-                    {
-                        let db_req = db.clone();
-                        let _ = web::block(move || {
-                            let db_req = db_req.lock();
-                            db_req.transition_request_status(
-                                request_id,
-                                &[RequestStatus::Approved],
-                                RequestStatus::Installed,
-                                None,
-                                Some("Installed from request"),
-                            )
-                        })
-                        .await;
-                    }
-                    update_cache.invalidate();
-                    if forge_mod_id == crate::svm::SVM_FORGE_ID {
-                        state_clone.refresh_svm();
-                        tracing::info!("SVM installed via request — config editor reinitialized");
-                    }
-                    state_clone.clear_fika_items();
-                    tasks.complete(task_id, "Mod installed successfully".to_string());
-                }
-                Err(e) => {
-                    tracing::error!(forge_mod_id, err = %e, "install from request failed");
-                    tasks.fail(task_id, format!("Install failed: {e}"));
-                }
-            }
-        });
-        message += "Installing now.";
+        versions.iter().max_by_key(|v| v.id)
     }
-    Ok(message)
+    .ok_or_else(|| StageProblem::new("fetch", "No compatible pinned target is available. Request unchanged; refresh the target before retrying."))?;
+    let result = crate::queue::stage_request_mod(
+        &state.forge,
+        &state.db,
+        &state.dirs,
+        &crate::queue::StageRequest {
+            forge_mod_id: request.forge_mod_id,
+            version_id: version.id,
+            mod_name: &request.mod_name,
+            slug: request.mod_slug.as_deref(),
+            queued_by: Some(&user.username),
+            metadata: None,
+        },
+        crate::queue::stage::RequestLink {
+            request_id: request.id,
+            resolver_id: user.user_id,
+            approve,
+            comment,
+        },
+        version,
+    )
+    .await;
+    let target = format!(
+        "{} · v{} (version {})",
+        request.mod_name, version.version, version.id
+    );
+    match result {
+        Ok(receipt) => {
+            tracing::info!(request_id = request.id, roots = ?receipt.roots, linked = receipt.linked, inserted = receipt.inserted, "request target admitted");
+            let outcome = match receipt.target_state {
+                crate::queue::stage::TargetState::AlreadyInstalled => {
+                    "Requested target already installed."
+                }
+                crate::queue::stage::TargetState::AwaitingInstallation => {
+                    "Approved · awaiting installation."
+                }
+            };
+            let warning = if version.fika_compatibility
+                == Some(crate::forge::models::FikaCompat::Incompatible)
+            {
+                " Warning: this target is marked incompatible with Fika."
+            } else {
+                ""
+            };
+            Ok(format!("{target}: {outcome}{warning}"))
+        }
+        Err(error) => {
+            tracing::warn!(request_id = request.id, err = %error, "request staging failed");
+            // Persist/render only bounded categories, never raw private evidence.
+            let (kind, message) = match error.downcast_ref::<crate::queue::stage::StageFailure>() {
+                Some(crate::queue::stage::StageFailure::InstalledMismatch) => ("installed_mismatch", "Another version is installed; an explicit update is required. Request unchanged."),
+                Some(crate::queue::stage::StageFailure::Preparation) => ("prepare", "Staging failed: could not fetch or verify the target. Retry staging; ask a queue manager if the problem persists."),
+                None | Some(crate::queue::stage::StageFailure::Conflict) => ("conflict", "Staging failed: conflicting work or a changed request prevents admission. Ask a queue manager to review before retrying."),
+            };
+            Err(StageProblem::new(kind, format!("{target}: {message}")))
+        }
+    }
 }
 
 // -- Handlers --
@@ -459,15 +486,12 @@ pub async fn requests_tab(
         }
     }
 
-    let (pending_requests, approved_requests, queued_requests, completed_requests) =
-        partition_requests(all_requests);
-
+    let workbench_html =
+        RequestWorkbenchTemplate::new(user, csrf_token.clone(), all_requests, "pending", vec![])
+            .render()
+            .map_err(WebError::from)?;
     let tmpl = RequestsTabTemplate {
-        user,
-        pending_requests,
-        approved_requests,
-        queued_requests,
-        completed_requests,
+        workbench_html,
         csrf_token,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
@@ -491,14 +515,13 @@ pub async fn create_request(
     req: HttpRequest,
     session: Session,
     form: Form<CreateRequestForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
 
     let forge_mod_id = form.forge_mod_id;
-    let csrf_token = csrf::get_or_create_token(&session);
     let user_id = user.user_id;
 
     // Fetch fresh mod info from Forge (before taking the DB lock)
@@ -521,7 +544,7 @@ pub async fn create_request(
     // Atomically check installed + pending + insert under a single DB lock
     // to prevent TOCTOU races on duplicate request creation.
     let db = state.db.clone();
-    web::block(move || {
+    let request_id = web::block(move || {
         let db = db.lock();
 
         if db.get_mod_by_forge_id(forge_mod_id)?.is_some() {
@@ -533,7 +556,7 @@ pub async fn create_request(
             );
         }
 
-        db.create_mod_request(
+        let id = db.create_mod_request(
             user_id,
             forge_mod_id,
             &mod_name,
@@ -542,7 +565,7 @@ pub async fn create_request(
             &fc,
             reason.as_deref(),
         )?;
-        Ok(())
+        Ok(id)
     })
     .await
     .map_err(WebError::from)?
@@ -554,28 +577,19 @@ pub async fn create_request(
         }
     })?;
 
-    // Return the updated requests tab
-    let db = state.db.clone();
-    let all_requests = web::block(move || {
-        let db = db.lock();
-        db.list_mod_requests(None, user_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let (pending_requests, approved_requests, queued_requests, completed_requests) =
-        partition_requests(all_requests);
-
-    let tmpl = RequestsTabTemplate {
+    request_response(
+        &state,
+        &req,
+        &session,
         user,
-        pending_requests,
-        approved_requests,
-        queued_requests,
-        completed_requests,
-        csrf_token,
-    };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+        "pending",
+        vec![RequestFeedback::outcome(
+            request_id,
+            Ok("Request submitted.".into()),
+        )],
+        true,
+    )
+    .await
 }
 
 pub async fn vote(
@@ -584,7 +598,7 @@ pub async fn vote(
     session: Session,
     path: Path<i64>,
     form: Form<VoteForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
@@ -667,29 +681,19 @@ pub async fn vote(
         .map_err(WebError::from)?;
     }
 
-    // Re-fetch the request view to render the updated card
-    let db = state.db.clone();
-    let views = web::block(move || {
-        let db = db.lock();
-        db.list_mod_requests(None, user_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let rv = views
-        .into_iter()
-        .find(|v| v.request.id == request_id)
-        .ok_or(WebError::NotFound)?;
-
-    let csrf_token = csrf::get_or_create_token(&session);
-    let tmpl = RequestCardTemplate {
+    request_response(
+        &state,
+        &req,
+        &session,
         user,
-        r: rv,
-        csrf_token,
-        message: None,
-    };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+        "pending",
+        vec![RequestFeedback::outcome(
+            request_id,
+            Ok("Vote updated.".into()),
+        )],
+        false,
+    )
+    .await
 }
 
 pub async fn vote_comments(
@@ -719,7 +723,7 @@ pub async fn resolve_request(
     session: Session,
     path: Path<i64>,
     form: Form<ResolveForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::RequestsResolve)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
@@ -732,101 +736,78 @@ pub async fn resolve_request(
         return Err(WebError::BadRequest("Invalid action.".to_string()).into());
     }
 
-    let comment = form.comment.as_deref().filter(|s| !s.trim().is_empty());
-
-    // Determine allowed source statuses and target
+    let comment = form
+        .comment
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
     if action == "approve" {
         require_permission(&user, Permission::ModsInstall)?;
     }
-    let (expected_from, new_status) = if action == "approve" {
-        (vec![RequestStatus::Pending], RequestStatus::Approved)
-    } else {
-        // reject allowed from pending or approved
-        (
-            vec![RequestStatus::Pending, RequestStatus::Approved],
-            RequestStatus::Rejected,
-        )
+    let request = {
+        let db = state.db.clone();
+        web::block(move || db.lock().get_mod_request(request_id))
+            .await
+            .map_err(WebError::from)?
+            .map_err(WebError::from)?
+            .ok_or(WebError::NotFound)?
     };
-
-    let resolved_by = user.user_id;
-    let comment_owned = comment.map(|s| s.to_string());
-
-    // Atomic: set resolver + transition in one web::block (one lock acquisition)
-    let db = state.db.clone();
-    let transitioned = web::block({
-        let comment_owned = comment_owned.clone();
-        move || {
-            let db = db.lock();
-            db.set_request_resolver(request_id, resolved_by, comment_owned.as_deref())?;
-            db.transition_request_status(
-                request_id,
-                &expected_from,
-                new_status,
-                Some(resolved_by),
-                comment_owned.as_deref(),
-            )
+    let origin_tab = request_tab(&request.status).to_owned();
+    let outcome = if action == "approve" {
+        if request.status != "pending" {
+            return Err(
+                WebError::BadRequest("Only pending requests can be approved.".into()).into(),
+            );
         }
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    if !transitioned {
-        return Err(WebError::BadRequest(
-            "This request has already been resolved or its status changed.".to_string(),
-        )
-        .into());
-    }
-
-    let mut message = if action == "approve" {
-        "Request approved.".to_string()
+        trigger_install_for_request(&state, &request, &user, true, comment).await
     } else {
-        "Request rejected.".to_string()
-    };
-
-    if action == "approve" && form.install.as_deref() == Some("true") {
-        let request = web::block({
-            let db = state.db.clone();
-            move || {
-                let db = db.lock();
-                db.get_mod_request(request_id)
+        let expected = match request.status.as_str() {
+            "pending" => RequestStatus::Pending,
+            "approved" => RequestStatus::Approved,
+            _ => {
+                return Err(
+                    WebError::BadRequest("Unstage queued work before deciding it.".into()).into(),
+                )
             }
+        };
+        let db = state.db.clone();
+        let resolved_by = user.user_id;
+        let transitioned = web::block(move || {
+            let db = db.lock();
+            let tx = db.conn().unchecked_transaction()?;
+            let changed = db.transition_request_status(
+                request_id,
+                &[expected],
+                RequestStatus::Rejected,
+                Some(resolved_by),
+                comment.as_deref(),
+            )?;
+            if changed {
+                db.set_request_resolver(request_id, resolved_by, comment.as_deref())?;
+            }
+            tx.commit()?;
+            Ok::<_, rusqlite::Error>(changed)
         })
         .await
         .map_err(WebError::from)?
-        .map_err(WebError::from)?
-        .ok_or(WebError::NotFound)?;
-
-        match trigger_install_for_request(&state, &request, &user).await {
-            Ok(msg) => message = format!("Approved. {msg}"),
-            Err(msg) => message = format!("Approved. {msg}"),
+        .map_err(WebError::from)?;
+        if !transitioned {
+            return Err(
+                WebError::BadRequest("Request status changed; refresh first.".into()).into(),
+            );
         }
-    }
-
-    // Re-fetch the request view
-    let db = state.db.clone();
-    let user_id = user.user_id;
-    let views = web::block(move || {
-        let db = db.lock();
-        db.list_mod_requests(None, user_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let rv = views
-        .into_iter()
-        .find(|v| v.request.id == request_id)
-        .ok_or(WebError::NotFound)?;
-
-    let csrf_token = csrf::get_or_create_token(&session);
-    let tmpl = RequestCardTemplate {
-        user,
-        r: rv,
-        csrf_token,
-        message: Some(message),
+        Ok(format!("{}: request rejected.", request.mod_name))
     };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    request_response(
+        &state,
+        &req,
+        &session,
+        user,
+        &origin_tab,
+        vec![RequestFeedback::outcome(request_id, outcome)],
+        false,
+    )
+    .await
 }
 
 pub async fn install_from_request(
@@ -835,7 +816,7 @@ pub async fn install_from_request(
     session: Session,
     path: Path<i64>,
     form: Form<csrf::CsrfForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsInstall)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
@@ -866,48 +847,17 @@ pub async fn install_from_request(
         );
     }
 
-    let already_installed = web::block({
-        let db = db.clone();
-        let forge_mod_id = request.forge_mod_id;
-        move || {
-            let db = db.lock();
-            Ok::<_, anyhow::Error>(db.get_mod_by_forge_id(forge_mod_id)?.is_some())
-        }
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    if already_installed {
-        return Err(WebError::BadRequest("This mod is already installed.".to_string()).into());
-    }
-
-    let message = match trigger_install_for_request(&state, &request, &user).await {
-        Ok(msg) | Err(msg) => msg,
-    };
-
-    let user_id = user.user_id;
-    let views = web::block(move || {
-        let db = db.lock();
-        db.list_mod_requests(None, user_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let rv = views
-        .into_iter()
-        .find(|v| v.request.id == request_id)
-        .ok_or(WebError::NotFound)?;
-
-    let csrf_token = csrf::get_or_create_token(&session);
-    let tmpl = RequestCardTemplate {
+    let outcome = trigger_install_for_request(&state, &request, &user, false, None).await;
+    request_response(
+        &state,
+        &req,
+        &session,
         user,
-        r: rv,
-        csrf_token,
-        message: Some(message),
-    };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+        "approved",
+        vec![RequestFeedback::outcome(request_id, outcome)],
+        false,
+    )
+    .await
 }
 
 pub async fn install_all_approved(
@@ -915,7 +865,7 @@ pub async fn install_all_approved(
     req: HttpRequest,
     session: Session,
     form: Form<csrf::CsrfForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsInstall)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
@@ -934,8 +884,7 @@ pub async fn install_all_approved(
     .map_err(WebError::from)?
     .map_err(WebError::from)?;
 
-    let mut installed = 0usize;
-    let mut failed = 0usize;
+    let mut messages = Vec::new();
     for rid in &request_ids {
         let request = web::block({
             let db = db.clone();
@@ -949,58 +898,24 @@ pub async fn install_all_approved(
         .map_err(WebError::from)?
         .map_err(WebError::from)?;
 
-        if let Some(request) = request {
-            if trigger_install_for_request(&state, &request, &user)
-                .await
-                .is_ok()
-            {
-                installed += 1;
-            } else {
-                failed += 1;
-            }
-        }
+        let outcome = if let Some(request) = request {
+            trigger_install_for_request(&state, &request, &user, false, None).await
+        } else {
+            Err(StageProblem::new(
+                "conflict",
+                "Request disappeared; refresh the list.",
+            ))
+        };
+        messages.push(RequestFeedback::outcome(*rid, outcome));
     }
-
-    let message = if request_ids.is_empty() {
-        "No approved mods to install.".to_string()
-    } else if failed == 0 {
-        format!("{installed} mod(s) queued/installing.")
-    } else {
-        format!("{installed} mod(s) queued/installing, {failed} failed.")
-    };
-
-    let csrf_token = csrf::get_or_create_token(&session);
-    let user_id = user.user_id;
-    let all_requests = web::block(move || {
-        let db = db.lock();
-        db.list_mod_requests(None, user_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let (pending_requests, approved_requests, queued_requests, completed_requests) =
-        partition_requests(all_requests);
-
-    let tmpl = RequestsTabTemplate {
-        user,
-        pending_requests,
-        approved_requests,
-        queued_requests,
-        completed_requests,
-        csrf_token,
-    };
-
-    let toast_class = if failed > 0 {
-        "toast-warning"
-    } else {
-        "toast-success"
-    };
-    let mut html = tmpl.render().map_err(WebError::from)?;
-    html = format!(
-        "<div class=\"toast {toast_class}\" style=\"margin-bottom:0.5rem\">{message}</div>{html}"
-    );
-    Ok(Html::new(html))
+    if request_ids.is_empty() {
+        messages.push(RequestFeedback {
+            request_id: None,
+            message: "No approved requests to stage.".into(),
+            failed: false,
+        });
+    }
+    request_response(&state, &req, &session, user, "approved", messages, false).await
 }
 
 pub async fn reopen_request(
@@ -1009,7 +924,7 @@ pub async fn reopen_request(
     session: Session,
     path: Path<i64>,
     form: Form<csrf::CsrfForm>,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::RequestsResolve)?;
     if !csrf::validate_token(&session, &form.csrf_token) {
@@ -1042,29 +957,19 @@ pub async fn reopen_request(
         );
     }
 
-    let views = web::block({
-        let db = state.db.clone();
-        move || {
-            let db = db.lock();
-            db.list_mod_requests(None, user_id)
-        }
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let rv = views
-        .into_iter()
-        .find(|v| v.request.id == request_id)
-        .ok_or(WebError::NotFound)?;
-    let csrf_token = csrf::get_or_create_token(&session);
-    let tmpl = RequestCardTemplate {
+    request_response(
+        &state,
+        &req,
+        &session,
         user,
-        r: rv,
-        csrf_token,
-        message: Some("Request reopened.".to_string()),
-    };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+        "completed",
+        vec![RequestFeedback::outcome(
+            request_id,
+            Ok("Request reopened; it is now in Pending.".into()),
+        )],
+        false,
+    )
+    .await
 }
 
 pub async fn request_history(
@@ -1097,39 +1002,18 @@ pub async fn request_tab_body(
     let user = require_auth(&req)?;
     let csrf_token = csrf::get_or_create_token(&session);
     let user_id = user.user_id;
-    let status_filter = query.status.clone();
-
-    let db_status = match status_filter.as_str() {
-        "completed" => None, // completed = installed + rejected, partition in Rust
-        other => Some(other.to_string()),
-    };
+    if !matches!(
+        query.status.as_str(),
+        "pending" | "approved" | "queued" | "completed"
+    ) {
+        return Err(WebError::BadRequest("Unknown request tab.".into()).into());
+    }
     let db = state.db.clone();
-    let requests = web::block(move || {
-        let db = db.lock();
-        if let Some(ref s) = db_status {
-            db.list_mod_requests(Some(s), user_id)
-        } else {
-            // "completed" = all terminal states; fetch all, keep non-active
-            let all = db.list_mod_requests(None, user_id)?;
-            Ok(all
-                .into_iter()
-                .filter(|r| {
-                    let s = r.request.status.as_str();
-                    s != "pending" && s != "approved" && s != "queued"
-                })
-                .collect())
-        }
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let tmpl = RequestTabBodyTemplate {
-        user,
-        requests,
-        status: status_filter,
-        csrf_token,
-    };
+    let requests = web::block(move || db.lock().list_mod_requests(None, user_id))
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
+    let tmpl = RequestWorkbenchTemplate::new(user, csrf_token, requests, &query.status, vec![]);
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 

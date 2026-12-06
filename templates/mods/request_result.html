@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Request results — Quartermaster{% endblock %}
+{% block flash %}{% endblock %}
+{% block content %}
+<h1>Request results</h1>
+<p><a href="/quma/mods#requests">Back to Mods → Requests</a></p>
+<div id="mods-tab-content">{{ requests_html|safe }}</div>
+{% endblock %}

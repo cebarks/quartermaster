@@ -1,0 +1,34 @@
+<section id="request-workbench" aria-label="Mod requests" data-request-status="{{ status }}">
+    <div id="request-feedback" role="status" aria-live="polite" aria-atomic="true">
+        {% for feedback in &messages %}
+        {% include "mods/partials/request_card.html" %}
+        {% endfor %}
+        {% if !messages.is_empty() && user.can("queue.manage") %}
+        <p><a href="/quma/mods#queue">View batch →</a></p>
+        {% endif %}
+    </div>
+    <nav class="request-tabs" id="request-tab-bar" aria-label="Request status">
+        <button id="request-tab-pending" class="tab {% if status == "pending" %}active{% endif %}" data-request-tab="pending" aria-current="{% if status == "pending" %}page{% else %}false{% endif %}"
+                hx-get="/quma/api/requests/tab?status=pending" hx-target="#request-workbench" hx-swap="outerHTML">Pending ({{ pending_count }})</button>
+        <button id="request-tab-approved" class="tab {% if status == "approved" %}active{% endif %}" data-request-tab="approved" aria-current="{% if status == "approved" %}page{% else %}false{% endif %}"
+                hx-get="/quma/api/requests/tab?status=approved" hx-target="#request-workbench" hx-swap="outerHTML">Approved ({{ approved_count }})</button>
+        <button id="request-tab-queued" class="tab {% if status == "queued" %}active{% endif %}" data-request-tab="queued" aria-current="{% if status == "queued" %}page{% else %}false{% endif %}"
+                hx-get="/quma/api/requests/tab?status=queued" hx-target="#request-workbench" hx-swap="outerHTML">Awaiting installation ({{ queued_count }})</button>
+        <button id="request-tab-completed" class="tab {% if status == "completed" %}active{% endif %}" data-request-tab="completed" aria-current="{% if status == "completed" %}page{% else %}false{% endif %}"
+                hx-get="/quma/api/requests/tab?status=completed" hx-target="#request-workbench" hx-swap="outerHTML">Completed ({{ completed_count }})</button>
+    </nav>
+    {% if user.can("mods.install") && approved_count > 0 && status == "approved" %}
+    <div id="request-install-all" style="margin:0.5rem 0">
+        <form method="post" action="/quma/api/requests/install-all" hx-post="/quma/api/requests/install-all" hx-target="#request-workbench" hx-swap="outerHTML" style="display:inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button id="request-stage-all" type="submit" class="btn btn-sm btn-primary">Stage all approved</button>
+        </form>
+    </div>
+    {% endif %}
+    <table class="request-table" id="request-table">
+        {% include "mods/partials/request_tab_body.html" %}
+    </table>
+</section>
+{% if refresh_create_token %}
+<input type="hidden" id="request-create-csrf" name="csrf_token" value="{{ csrf_token }}" hx-swap-oob="outerHTML">
+{% endif %}

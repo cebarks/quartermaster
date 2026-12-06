@@ -293,18 +293,9 @@ fn install_mod_archive(req: &InstallRequest<'_>, publish_requests: bool) -> Resu
         "mod installed, files recorded"
     );
 
-    // Direct callers retain legacy request publication semantics.
     if let Some(forge_mod_id) = req.forge_mod_id.filter(|_| publish_requests) {
-        let _ = req.db.transition_request_by_forge_mod_id(
-            forge_mod_id,
-            &[
-                crate::db::requests::RequestStatus::Approved,
-                crate::db::requests::RequestStatus::Queued,
-            ],
-            crate::db::requests::RequestStatus::Installed,
-            None,
-            Some("Mod installed"),
-        );
+        req.db
+            .fulfill_unlinked_requests(forge_mod_id, req.version_id, req.version)?;
     }
 
     Ok(db_id)

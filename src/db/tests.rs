@@ -1640,7 +1640,7 @@ fn transition_request_status_rejects_wrong_from() {
 }
 
 #[test]
-fn transition_request_by_forge_mod_id() {
+fn fulfill_unlinked_requests_matches_explicit_target() {
     let db = test_db();
     let user_id = db
         .insert_user("admin", Some("aid"), Some("hash"), "admin", false)
@@ -1667,17 +1667,13 @@ fn transition_request_by_forge_mod_id() {
     )
     .unwrap();
 
-    // Transition all mod 100 requests from approved to installed
-    let count = db
-        .transition_request_by_forge_mod_id(
-            100,
-            &[RequestStatus::Approved],
-            RequestStatus::Installed,
-            None,
-            None,
+    db.conn()
+        .execute(
+            "UPDATE mod_requests SET target_version_id=101 WHERE id=?1",
+            [req1],
         )
         .unwrap();
-    assert_eq!(count, 1);
+    db.fulfill_unlinked_requests(100, Some(101), "1.0").unwrap();
 
     let r1 = db.get_mod_request(req1).unwrap().unwrap();
     let r2 = db.get_mod_request(req2).unwrap().unwrap();
@@ -1689,7 +1685,7 @@ fn transition_request_by_forge_mod_id() {
 }
 
 #[test]
-fn set_request_resolver() {
+fn set_request_resolver_records_current_decision() {
     let db = test_db();
     let user1 = db
         .insert_user("user1", Some("p1"), Some("hash"), "admin", false)
@@ -1710,13 +1706,15 @@ fn set_request_resolver() {
     assert_eq!(req.resolved_by, Some(user2));
     assert_eq!(req.resolve_comment.as_deref(), Some("resolving"));
 
-    // Try to set resolver again — should have no effect (already set)
-    db.set_request_resolver(req_id, user1, Some("second attempt"))
+    // Decision callers use this in the status/history transaction. A later
+    // decision replaces current attribution; prior decisions remain in history.
+    db.set_request_resolver(req_id, user1, Some("new decision"))
         .unwrap();
 
     let req = db.get_mod_request(req_id).unwrap().unwrap();
-    assert_eq!(req.resolved_by, Some(user2)); // unchanged
-    assert_eq!(req.resolve_comment.as_deref(), Some("resolving")); // unchanged
+    assert_eq!(req.resolved_by, Some(user1));
+    assert_eq!(req.resolve_comment.as_deref(), Some("new decision"));
+    assert!(db.set_request_resolver(req_id + 1, user1, None).is_err());
 }
 
 #[test]

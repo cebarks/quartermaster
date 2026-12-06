@@ -31,6 +31,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/025_xxh3_128_baselines.sql"),
     include_str!("../../migrations/026_reviewed_queue.sql"),
     include_str!("../../migrations/027_nonowning_queue_outcomes.sql"),
+    include_str!("../../migrations/028_request_queue_links.sql"),
+    include_str!("../../migrations/029_request_stage_feedback.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
@@ -77,6 +79,91 @@ pub(crate) mod tests {
             tx.commit().unwrap();
         }
         Database { conn }
+    }
+
+    #[test]
+    fn fix1_request_feedback_migration_preserves_legacy_failure() {
+        let db = database_at_version(28);
+        let user = db
+            .insert_user("legacy-feedback", None, None, "player", false)
+            .unwrap();
+        let request = db
+            .create_mod_request(user, 42, "Legacy", None, None, "unknown", None)
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE mod_requests SET stage_failed=1 WHERE id=?1",
+                [request],
+            )
+            .unwrap();
+        run_migrations(&db.conn).unwrap();
+        run_migrations(&db.conn).unwrap();
+        let row = db.get_mod_request(request).unwrap().unwrap();
+        assert!(row.stage_failed && row.stage_failure_kind.is_none());
+        assert_eq!(row.status, "pending");
+        assert!(row.target_version_id.is_none());
+        assert!(db.get_request_status_log(request).unwrap().is_empty());
+        assert!(db
+            .conn
+            .execute(
+                "UPDATE mod_requests SET stage_failure_kind='unbounded private error' WHERE id=?1",
+                [request]
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn workbench_request_migration_only_links_proven_targets() {
+        let db = database_at_version(27);
+        let user = db
+            .insert_user("legacy", None, None, "player", false)
+            .unwrap();
+        let mut requests = Vec::new();
+        for forge in [42, 43, 44, 45] {
+            let id = db
+                .create_mod_request(user, forge, "Legacy", None, None, "unknown", None)
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE mod_requests SET status='approved' WHERE id=?1",
+                    [id],
+                )
+                .unwrap();
+            requests.push(id);
+        }
+        for (index, metadata) in [
+            serde_json::json!({"request_id":requests[0],"version":"1.0"}).to_string(),
+            serde_json::json!({"request_id":requests[1]}).to_string(),
+            serde_json::json!({"request_id":requests[0],"version":"wrong subject"}).to_string(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.conn.execute("INSERT INTO pending_operations(action,forge_mod_id,forge_version_id,mod_name,metadata) VALUES ('install',?1,420,'Legacy',?2)", rusqlite::params![42+index as i64,metadata]).unwrap();
+        }
+        run_migrations(&db.conn).unwrap();
+        let known = db.get_mod_request(requests[0]).unwrap().unwrap();
+        assert_eq!(
+            (
+                known.status.as_str(),
+                known.target_version_id,
+                known.target_version.as_deref()
+            ),
+            ("queued", Some(420), Some("1.0"))
+        );
+        let count: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM request_queue_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        for id in &requests[1..] {
+            let request = db.get_mod_request(*id).unwrap().unwrap();
+            assert_eq!(request.status, "approved");
+            assert!(request.target_version_id.is_none() && request.target_version.is_none());
+        }
+        assert_eq!(db.list_pending_ops().unwrap().len(), 3);
+        run_migrations(&db.conn).unwrap();
+        assert_eq!(db.get_request_status_log(requests[0]).unwrap().len(), 1);
     }
 
     #[test]

@@ -367,8 +367,9 @@ async fn try_queue_mod_op(
         return Ok(None);
     }
 
-    // Check if already queued
-    {
+    // Forge installs must compare their prepared target/evidence at admission,
+    // not short-circuit on the existence of any install for this subject.
+    if action != QueueAction::Install {
         let db = state.db.lock();
         if db.pending_for_policy(
             &format!("mod:forge:{forge_mod_id}"),

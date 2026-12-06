@@ -15,17 +15,52 @@ async fn request_approval_requires_install_before_any_side_effect() {
         (true, "approve", "", StatusCode::OK),
     ] {
         let forge = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(wiremock::ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&forge)
-            .await;
+        if install_permission {
+            for (route, body) in [
+                (
+                    "/mod/42",
+                    serde_json::json!({"data":{"id":42,"name":"existing fixture"}}),
+                ),
+                (
+                    "/mod/42/versions",
+                    serde_json::json!({"data":[{"id":1,"version":"1","link":format!("{}/archive",forge.uri())}]}),
+                ),
+                (
+                    "/mods/dependencies",
+                    serde_json::json!({"data":{"42:1":[]}}),
+                ),
+            ] {
+                wiremock::Mock::given(wiremock::matchers::method("GET"))
+                    .and(wiremock::matchers::path(route))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&forge)
+                    .await;
+            }
+            wiremock::Mock::given(wiremock::matchers::path("/archive"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_bytes(b"already installed; not extracted"),
+                )
+                .mount(&forge)
+                .await;
+        } else {
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&forge)
+                .await;
+        }
         let mut app = TestAppBuilder::new()
             .with_user("resolver", "pass", "player")
             .with_mod(42, "existing fixture", "1")
             .with_mock_server(forge)
             .build()
             .await;
+        std::fs::write(
+            app.dirs().spt_server.join("SPT/SPT.Server.deps.json"),
+            r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+        )
+        .unwrap();
         let request = {
             let db = app.db.lock();
             let mut permissions = vec![Permission::RequestsResolve];
@@ -54,7 +89,7 @@ async fn request_approval_requires_install_before_any_side_effect() {
         assert_eq!(controls.contains("value=\"approve\""), install_permission);
         assert!(controls.contains("value=\"reject\""));
         let response = app
-            .post_form(
+            .post_form_hx(
                 &format!("/quma/api/requests/{request}/resolve"),
                 &format!("csrf_token={csrf}&action={action}&comment=test{install_flag}"),
             )
@@ -76,7 +111,7 @@ async fn request_approval_requires_install_before_any_side_effect() {
                 if action == "reject" {
                     "rejected"
                 } else {
-                    "approved"
+                    "installed"
                 }
             );
         }
@@ -86,7 +121,7 @@ async fn request_approval_requires_install_before_any_side_effect() {
         drop(db);
         if action == "reject" {
             let reopened = app
-                .post_form(
+                .post_form_hx(
                     &format!("/quma/api/requests/{request}/reopen"),
                     &format!("csrf_token={csrf}"),
                 )

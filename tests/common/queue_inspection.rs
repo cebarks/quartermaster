@@ -7,6 +7,15 @@ use std::{
     },
 };
 pub fn inspected(test: &str, run: impl FnOnce()) {
+    inspected_input(test, None, run);
+}
+
+#[allow(dead_code)] // Used by queued CLI producer tests, not every inspection consumer.
+pub fn inspected_with_input(test: &str, input: &str, run: impl FnOnce()) {
+    inspected_input(test, Some(input), run);
+}
+
+fn inspected_input(test: &str, input: Option<&str>, run: impl FnOnce()) {
     if std::env::var_os("QUMA_OPERATOR_REAL_CONTAINER").is_some() {
         eprintln!("ACTUAL DISPOSABLE PODMAN CONTAINER (externally verified by smoke driver)");
         run();
@@ -71,13 +80,24 @@ pub fn inspected(test: &str, run: impl FnOnce()) {
         }
     });
     eprintln!("PRIVATE INSPECTION DOUBLE, not actual Podman");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", test, "--nocapture"])
         .env("QUMA_OPERATOR_INSPECTION_CHILD", "1")
         .env("QUMA_OPERATOR_REQUEST_LOG", log)
-        .env("DOCKER_HOST", format!("unix://{}", socket.display()))
-        .status()
-        .unwrap();
+        .env("DOCKER_HOST", format!("unix://{}", socket.display()));
+    let status = if let Some(input) = input {
+        let mut child = command.stdin(std::process::Stdio::piped()).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait().unwrap()
+    } else {
+        command.status().unwrap()
+    };
     done.store(true, Ordering::SeqCst);
     let _ = std::os::unix::net::UnixStream::connect(socket);
     server.join().unwrap();

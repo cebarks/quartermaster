@@ -87,16 +87,50 @@ pub async fn run(
         let mut staged: Vec<StagedCliOp> = Vec::new();
         let mut downloaded: Vec<crate::queue::QueueArchive> = Vec::new();
         let mut reused = Vec::new();
+        let pins = crate::queue::pins::capture(forge_mod.id, selected_version.id, &dep_nodes)?;
+        let main_metadata = crate::queue::pins::metadata(
+            &crate::queue::build_metadata(&selected_version.version, None),
+            forge_mod.id,
+            &pins,
+        )?;
+        let retained_root = ctx
+            .db
+            .get_pending_op_by_forge_id(forge_mod.id, crate::db::users::QueueAction::Install)?
+            .map(|op| {
+                crate::queue::stage::PreparedReuse::capture(
+                    op,
+                    selected_version.id,
+                    &selected_version.version,
+                    &main_metadata,
+                )
+            })
+            .transpose()?;
 
         let stage_result: anyhow::Result<()> = async {
-            // Download deps first
+            // The response may include the root node; it is staged once below.
+            let mut visited = std::collections::HashSet::from([forge_mod.id]);
             for dep in &to_install {
+                if !visited.insert(dep.mod_id) {
+                    continue;
+                }
                 if ctx.db.pending_for_policy(
                     &format!("mod:forge:{}", dep.mod_id),
                     crate::db::users::QueueAction::Install,
                     crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 )? {
-                    reused.push((dep.mod_id, dep.version_id));
+                    let op = ctx
+                        .db
+                        .get_pending_op_by_forge_id(
+                            dep.mod_id,
+                            crate::db::users::QueueAction::Install,
+                        )?
+                        .context("queued dependency disappeared")?;
+                    reused.push(crate::queue::stage::PreparedReuse::capture(
+                        op,
+                        dep.version_id,
+                        &dep.version,
+                        &crate::queue::pins::metadata("{}", dep.mod_id, &pins)?,
+                    )?);
                     continue;
                 }
                 let dep_versions = ctx.forge.get_versions(dep.mod_id, None).await?;
@@ -120,7 +154,11 @@ pub async fn run(
                 ctx.forge.download_file(dep_url, &dest).await?;
                 downloaded.push(dest.clone());
 
-                let dep_metadata = crate::queue::build_dep_metadata(&dep.version, forge_mod.id);
+                let dep_metadata = crate::queue::pins::metadata(
+                    &crate::queue::build_dep_metadata(&dep.version, forge_mod.id),
+                    dep.mod_id,
+                    &pins,
+                )?;
                 staged.push(StagedCliOp {
                     forge_mod_id: Some(dep.mod_id),
                     forge_version_id: Some(dep.version_id),
@@ -152,7 +190,6 @@ pub async fn run(
             ctx.forge.download_file(download_url, &dest).await?;
             downloaded.push(dest.clone());
 
-            let main_metadata = crate::queue::build_metadata(&selected_version.version, None);
             staged.push(StagedCliOp {
                 forge_mod_id: Some(forge_mod.id),
                 forge_version_id: Some(selected_version.id),
@@ -175,17 +212,18 @@ pub async fn run(
 
         // All downloads succeeded — batch-insert in a single transaction
         let dep_count = staged.len().saturating_sub(1);
-        let admitted: anyhow::Result<()> = (|| {
+        let admitted: anyhow::Result<()> = async {
             let artifacts = staged
                 .iter()
                 .map(|op| op.archive_path.capture_artifact())
                 .collect::<std::io::Result<Vec<_>>>()?;
+            let _guard = crate::server_transition::acquire(&ctx.dirs).await?;
             let tx = rusqlite::Transaction::new_unchecked(
                 ctx.db.conn(),
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             for (op, artifact) in staged.iter().zip(&artifacts) {
-                ctx.db.insert_pending_op_captured(
+                ctx.db.admit_forge_install_captured(
                     &crate::db::users::InsertPendingOp {
                         origin: "cli",
                         review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
@@ -201,25 +239,39 @@ pub async fn run(
                         source: "forge",
                         source_url: Some(&op.source_url),
                     },
-                    Some(artifact),
+                    artifact,
+                    retained_root
+                        .as_ref()
+                        .filter(|retained| retained.op.forge_mod_id == op.forge_mod_id),
                 )?;
             }
-            for (dep, version) in reused {
+            for reused in &reused {
+                reused.validate(&ctx.db)?;
                 ctx.db.link_pending_dependency(
-                    dep,
-                    version,
+                    reused.op.forge_mod_id.context("missing reused identity")?,
+                    reused.op.forge_version_id.context("missing reused pin")?,
                     forge_mod.id,
                     crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 )?;
             }
             tx.commit()?;
             Ok(())
-        })();
+        }
+        .await;
         if let Err(error) = admitted {
             for path in &downloaded {
                 let _ = std::fs::remove_file(path);
             }
             return Err(error);
+        }
+        let pending = ctx.db.list_pending_ops()?;
+        for path in &downloaded {
+            if !pending
+                .iter()
+                .any(|op| op.archive_path.as_deref() == path.to_str())
+            {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         if dep_count > 0 {

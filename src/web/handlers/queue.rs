@@ -15,12 +15,6 @@ use crate::web::error::WebError;
 use crate::web::flash::{set_flash, FlashType};
 use crate::web::state::AppState;
 
-fn extract_request_id(metadata: Option<&str>) -> Option<i64> {
-    metadata
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get("request_id")?.as_i64())
-}
-
 #[derive(Template)]
 #[template(path = "partials/queue_content.html")]
 struct QueueContentPartialTemplate {
@@ -77,47 +71,32 @@ async fn cancel_op_inner(
     session: &Session,
     user: &SessionUser,
     op_id: i64,
-    request_status: Option<crate::db::requests::RequestStatus>,
+    intended_request: Option<i64>,
     flash_msg: &str,
 ) -> actix_web::Result<HttpResponse> {
     let db = state.db.clone();
 
-    let (op, cancelled) = web::block(move || db.lock().cancel_pending_tree(op_id))
-        .await
-        .map_err(WebError::from)?
-        .map_err(|error| match &error {
-            rusqlite::Error::SqliteFailure(code, _)
-                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                actix_web::error::ErrorConflict(format!(
-                    "Unstage conflict: {error}. Refresh; owned work requires reconciliation."
-                ))
-            }
-            _ => WebError::from(error).into(),
-        })?;
-
-    // Save metadata before consuming op
-    let metadata = op.as_ref().and_then(|o| o.metadata.clone());
-
-    // Transition linked request if applicable
-    if let Some(new_status) = request_status {
-        if let Some(request_id) = extract_request_id(metadata.as_deref()) {
-            let db = state.db.clone();
-            let user_id = user.user_id;
-            let comment = flash_msg.to_string();
-            let _ = web::block(move || {
-                let db = db.lock();
-                db.transition_request_status(
-                    request_id,
-                    &[crate::db::requests::RequestStatus::Queued],
-                    new_status,
-                    Some(user_id),
-                    Some(&comment),
-                )
-            })
-            .await;
+    let reject_by = intended_request.map(|request| (user.user_id, request));
+    let (_op, cancelled) = web::block(move || {
+        let db = db.lock();
+        if reject_by.is_some() {
+            db.cancel_pending_tree_decision(op_id, reject_by)
+        } else {
+            db.cancel_pending_tree(op_id)
         }
-    }
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(|error| match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            actix_web::error::ErrorConflict(format!(
+                "Unstage conflict: {error}. Refresh; owned work requires reconciliation."
+            ))
+        }
+        _ => WebError::from(error).into(),
+    })?;
 
     let final_flash = if cancelled.is_empty() {
         flash_msg.to_string()
@@ -148,10 +127,16 @@ pub async fn cancel_op(
         &session,
         &user,
         path.into_inner(),
-        Some(crate::db::requests::RequestStatus::Approved),
-        "Operation cancelled",
+        None,
+        "Unstaged · linked requests need review",
     )
     .await
+}
+
+#[derive(serde::Deserialize)]
+pub struct CancelRejectForm {
+    csrf_token: String,
+    request_id: Option<i64>,
 }
 
 pub async fn cancel_and_reject_op(
@@ -159,10 +144,11 @@ pub async fn cancel_and_reject_op(
     path: Path<i64>,
     req: HttpRequest,
     session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
+    form: Form<CancelRejectForm>,
 ) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::QueueManage)?;
+    require_permission(&user, Permission::RequestsResolve)?;
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
@@ -171,7 +157,11 @@ pub async fn cancel_and_reject_op(
         &session,
         &user,
         path.into_inner(),
-        Some(crate::db::requests::RequestStatus::Rejected),
+        Some(form.request_id.ok_or_else(|| {
+            WebError::BadRequest(
+                "Confirm one explicit request; otherwise use ordinary Unstage.".into(),
+            )
+        })?),
         "Operation cancelled and request rejected",
     )
     .await

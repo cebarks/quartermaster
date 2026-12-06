@@ -226,15 +226,6 @@ impl RemovalReservation {
         if !owned {
             bail!("removal ownership is uncertain; manual reconciliation required");
         }
-        let forge_ids = self
-            .mods
-            .iter()
-            .map(|id| db.get_mod(*id))
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.forge_mod_id)
-            .collect::<Vec<_>>();
         for &addon in &self.addons {
             crate::ops::remove_addon_reserved(db, dirs, config, addon)?;
         }
@@ -242,15 +233,7 @@ impl RemovalReservation {
             crate::ops::remove_mod_reserved(db, dirs, config, id)?;
         }
         let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
-        for forge_id in forge_ids {
-            db.transition_request_by_forge_mod_id_in_transaction(
-                forge_id,
-                &[crate::db::requests::RequestStatus::Installed],
-                crate::db::requests::RequestStatus::Approved,
-                None,
-                Some("Reserved removal completed"),
-            )?;
-        }
+        // Removal changes current installation, not historical request fulfillment.
         db.conn().execute("UPDATE queue_removals SET status='applied',reason='exact removal completed' WHERE id=?1",[self.id])?;
         if let Some(row) = self.row_id {
             if db.delete_pending_op(row)? != 1 {
