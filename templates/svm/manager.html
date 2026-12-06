@@ -3,6 +3,8 @@
 {% block title %}SVM Presets — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("svm", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("svm", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Server Value Modifier</h1>
 
 {% if !writes_available %}
@@ -66,5 +68,6 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn btn-outline">Reload from Disk</button>
     </form>
+</div>
 </div>
 {% endblock %}

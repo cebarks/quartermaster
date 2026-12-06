@@ -3,12 +3,14 @@
 {% block title %}Give Items — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("give_items", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("give_items", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Give Items</h1>
 
 {% if !fika_available %}
 <div class="card">
     <div class="empty-state">
-        <p>Fika API not configured. Set the API key in <a href="/quma/settings/fika">Fika settings</a>.</p>
+        <p>Fika API not configured. {% if user.can("settings.manage") %}Set the API key in <a href="/quma/settings/fika">Fika settings</a>.{% else %}Ask a server host to configure the Fika API.{% endif %}</p>
     </div>
 </div>
 {% else %}
@@ -147,4 +149,5 @@
 })();
 </script>
 {% endif %}
+</div>
 {% endblock %}

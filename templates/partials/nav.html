@@ -69,3 +69,20 @@
 }());
 </script>
 {% endmacro %}
+
+{% macro section(active, user, nav) %}
+{% for section in nav.sections(user, active) %}
+    {% if section.label != "Workspace" && section.label != "Play" %}
+        {% for current in section.links %}
+            {% if current.current %}
+<nav class="section-navigation local-nav" aria-label="{{ section.label }} navigation">
+    <span class="text-muted">{{ section.label }}</span>
+    {% for link in section.links %}
+    <a href="{{ link.href }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a>
+    {% endfor %}
+</nav>
+            {% endif %}
+        {% endfor %}
+    {% endif %}
+{% endfor %}
+{% endmacro %}

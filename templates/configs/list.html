@@ -4,6 +4,8 @@
 {% block title %}Mod Configs — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("configs", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("configs", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Mod Configs</h1>
 
 {% if config_sets.is_empty() %}
@@ -29,4 +31,5 @@
 </div>
 {% endfor %}
 {% endif %}
+</div>
 {% endblock %}

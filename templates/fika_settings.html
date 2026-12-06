@@ -3,6 +3,8 @@
 {% block title %}Fika Settings — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("fika_settings", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("fika_settings", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Fika Settings</h1>
 
 <p class="text-muted mb-1">Configure Fika server and client behavior. Changes require an SPT server restart.</p>
@@ -286,4 +288,5 @@
 
     <button type="submit" class="btn">Save Fika Settings</button>
 </form>
+</div>
 {% endblock %}

@@ -81,6 +81,7 @@ async fn workbench_overview_host_actions() {
         )
         .unwrap();
     }
+    app.app_state.config.write().headless = Some(Default::default());
     seed_overview_queue(&app);
     app.login_as("host", "pass").await;
     let overview = html(&mut app, "/quma/").await;
@@ -616,7 +617,11 @@ async fn workbench_one_shell() {
     assert_eq!(admin_response.status(), StatusCode::OK);
     let admin_html =
         String::from_utf8(actix_web::test::read_body(admin_response).await.to_vec()).unwrap();
-    assert!(admin_html.contains("Manage server") && admin_html.contains("aria-current=\"page\""));
+    assert!(admin_html.contains(">Server</p>") && admin_html.contains("aria-current=\"page\""));
+    assert!(
+        admin_html.contains("href=\"/quma/admin\"")
+            && admin_html.contains("href=\"/quma/settings\"")
+    );
     assert!(admin_html.contains("signed-in-sidebar"));
 
     let mut public = TestAppBuilder::new()

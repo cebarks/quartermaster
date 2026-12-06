@@ -164,7 +164,7 @@ async fn workbench_only_child_is_reachable() {
     assert!(
         giver_html.contains("/quma/give-items") && !giver_html.contains("href=\"/quma/admin\"")
     );
-    assert!(giver_html.contains("href=\"/quma/give-items\">Manage server"));
+    assert!(giver_html.contains("href=\"/quma/give-items\">Users &#38; invites"));
 
     let mut convoy = TestAppBuilder::new()
         .with_user("convoy", "pass", "player")
@@ -186,7 +186,7 @@ async fn workbench_only_child_is_reachable() {
     assert_eq!(convoy_response.status(), StatusCode::OK);
     let convoy_html =
         String::from_utf8(actix_web::test::read_body(convoy_response).await.to_vec()).unwrap();
-    assert!(convoy_html.contains("href=\"/quma/convoy\">Manage server"));
+    assert!(convoy_html.contains("href=\"/quma/convoy\">Configuration"));
 
     let mut settings = TestAppBuilder::new()
         .with_user("settings", "pass", "player")
@@ -209,7 +209,8 @@ async fn workbench_only_child_is_reachable() {
     assert_eq!(settings_response.status(), StatusCode::OK);
     let settings_html =
         String::from_utf8(actix_web::test::read_body(settings_response).await.to_vec()).unwrap();
-    assert!(settings_html.contains("href=\"/quma/headless\">Headless</a>"));
+    assert!(!settings_html.contains("href=\"/quma/headless\">Headless</a>"));
+    assert!(settings_html.contains("href=\"/quma/admin/backups\""));
 }
 
 #[actix_web::test]

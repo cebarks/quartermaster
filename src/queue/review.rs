@@ -273,13 +273,69 @@ pub(crate) fn review_snapshot(db: &Database, scope: ReviewScope) -> anyhow::Resu
             item.row_id,
         )
     });
-    let canonical = serde_json::to_vec(&("quma-queue-review-v1", scope, &context, &items))?;
+    let files = watched_file_records(db, &context)?;
+    let canonical = serde_json::to_vec(&("quma-queue-review-v2", scope, &context, &items, files))?;
     let digest = format!("{:x}", Sha256::digest(canonical));
     Ok(ReviewBatch {
         scope,
         digest,
         items,
     })
+}
+
+/// Bind restores and explicit rehashes without reading payloads during preview.
+/// Only watched owners participate; unrelated installed-file changes are inert.
+fn watched_file_records(
+    db: &Database,
+    items: &[ReviewItem],
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut owners = BTreeSet::new();
+    let mut subjects = db
+        .conn()
+        .prepare("SELECT kind, id FROM installed_subjects WHERE subject_key = ?1")?;
+    for item in items {
+        for state in item
+            .installed
+            .iter()
+            .chain(item.related_installed.values().flatten())
+        {
+            let kind = if state.parent_mod_id.is_some() {
+                "addon"
+            } else {
+                "mod"
+            };
+            owners.insert((kind.to_string(), state.local_id));
+        }
+        for subject in item.affected_subjects.iter().flatten() {
+            let rows = subjects.query_map([subject], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            owners.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+    }
+    let mut files = db.conn().prepare(
+        "SELECT file_path, file_hash, file_size, source,
+                EXISTS(SELECT 1 FROM pending_file_rehashes p WHERE p.file_id = f.id)
+         FROM installed_files f
+         WHERE (?1 = 'mod' AND mod_id = ?2) OR (?1 = 'addon' AND addon_id = ?2)
+         ORDER BY file_path, id",
+    )?;
+    let mut evidence = Vec::new();
+    for (kind, id) in owners {
+        let records = files
+            .query_map(rusqlite::params![kind, id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        evidence.push(serde_json::json!([kind, id, records]));
+    }
+    Ok(evidence)
 }
 
 pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Result<ReviewItem> {

@@ -39,7 +39,8 @@
     </div>
 </div>
 
-<div hx-get="/quma/api/dashboard/server" hx-trigger="load, every 30s, sse:serverStateChanged" hx-swap="innerHTML">
+{% call nav::section("server", user, nav) %}{% endcall %}
+<div id="server-status" hx-get="/quma/api/dashboard/server" hx-trigger="load, every 30s, sse:serverStateChanged" hx-swap="innerHTML">
     <div class="hero-card"><div class="hero-status"><span class="text-muted loading-pulse">Loading server status...</span></div></div>
 </div>
 
@@ -92,7 +93,7 @@
         <div class="stat-detail">mod delivery enabled</div>
     </div>
     {% endif %}
-    {% if nav.fika_installed && user.can("settings.manage") %}
+    {% if nav.headless_configured && user.can("settings.manage") %}
     <a href="/quma/headless" class="stat-card" style="border-left-color: var(--border)">
         <div class="stat-label">Headless Clients</div>
         <div hx-get="/quma/api/dashboard/headless-status" hx-trigger="load, every 30s, sse:headlessChanged" hx-swap="innerHTML">

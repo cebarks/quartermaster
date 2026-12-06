@@ -7,7 +7,10 @@
 {% block nav %}{% call navigation::nav("backups", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 
 {% block content %}
-<h2>Backups</h2>
+{% call navigation::section("backups", user, nav) %}{% endcall %}
+<div class="management-content">
+<h1>Backups</h1>
+<p class="text-muted">Restore replaces installed files. Stop the server and review the named backup before confirming; changed targets need fresh staged-change review.</p>
 
 <div class="card" style="margin-bottom: 1rem;">
     <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -61,4 +64,5 @@
     </table>
 </div>
 {% endif %}
+</div>
 {% endblock %}

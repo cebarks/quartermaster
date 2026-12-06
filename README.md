@@ -152,7 +152,24 @@ The dashboard provides mod management, server controls, real-time log streaming,
 
 Request details open with a keyboard-operable **Details** button. Decisions update the selected list and tab counts immediately, show the exact resolved target, and retain logical keyboard focus without replacing newer drafts or disclosure choices in surviving rows. The request-create form keeps its selected mod and reason across row and bulk decisions while its CSRF token is refreshed. Preparation failures distinguish unavailable targets, conflicting work, and an installed version that needs an explicit update; every result names its request number, even before a target can be resolved. Reusing queued Forge work verifies the retained archive; a missing or changed archive requires fresh preparation rather than reporting success. Native form submissions remain POSTs if HTMX has not attached. A combined **Unstage & reject** action is offered only for one explicitly identified eligible request and requires both queue-management and request-resolution rights; shared work must be unstaged before deciding each request separately. Independent staged prerequisites and other parents' work survive cancellation. Historical fulfillments with an unknown original version are not presented as a verified match to a later installation.
 
-Built with HTMX and server-sent events — no JavaScript build step required.
+### Role-aware Workbench destinations
+
+The sidebar and section-local links use capabilities, not role names. A section with one authorized destination still opens that destination; missing integrations do not hide unrelated tools. Existing leaf URLs remain usable.
+
+| Section | Destinations and access |
+| --- | --- |
+| Workspace | Overview and Mods (Installed, Requests, manager-only Staged Changes). Overview links to permitted unfinished work; it is not another Apply entrypoint. |
+| Play | Own profile, raid stats, player setup and notes, retaining private/shared note scope. |
+| Server | Runtime status/controls (`server.control`) on Overview; Logs (`server.logs`), Metrics (`server.metrics`), configured Fika Headless and Backups (`settings.manage`). Headless actions retain `headless.manage`; full backup restore also requires `mods.update`. |
+| Configuration | Discoverable mod configs and history for signed-in readers; edits/restores require `mods.config.edit`. Installed SVM has a read-only view; editing requires `svm.edit`. Fika settings require Fika plus `settings.manage`; enabled Convoy requires `convoy.manage`. |
+| Users & invites | Accounts, roles and invite management (`users.manage`); Give Items is a separate Fika destination requiring `items.give`, not user-management access. |
+| Settings | Quartermaster configuration (`settings.manage`), including **logging configuration**, not permission to read the Logs stream. |
+
+For example, a logs-only operator can open `/quma/logs` without access to `/quma/settings`; a give-only operator can open `/quma/give-items` without access to `/quma/admin`. The server enforces permissions on direct requests as well as filtering links. Public join/sign-in, account and game/proxy routes retain their existing behavior.
+
+**Separate management actions:** Backup **Restore** remains explicitly named and confirmed, not a staged mod-library action. A restore that changes a watched target's installed identity or file records invalidates its reviewed queue snapshot; refresh and review again. Convoy **Rehash and republish** accepts current installed bytes into hash/size records and publication, without deploying bytes or changing installed versions. Review the files before using it. Neither action is a substitute for a complete upgrade rollback backup.
+
+Built with HTMX and server-sent events — no JavaScript build step required. The responsive sidebar retains native links at narrow widths. Logs keep hidden-tab disconnection and a bounded entry DOM; reduced-motion preferences remain supported.
 
 ## Queue policy migration compatibility
 
@@ -180,7 +197,28 @@ Outcome journals retain applied, failed, blocked and uncertain results across ma
 
 The mod library defaults to Installed. Native `/quma/mods?tab=installed|requests|staged` links retain filter, sort and group choices; old `#queue`, `#requests` and `#groups` links normalize in the browser. Queue managers see installed versions and staged targets separately, with source/actor, prerequisites, blocked reasons and durable outcomes in Staged Changes. Other users retain their own staging feedback without batch visibility. **Save membership** changes group organization and Convoy distribution only, not deployed payloads, enabled state or staged work. Queue settings describe CLI automatic eligibility; they never make protected web changes automatic.
 
-**Implementation status:** these are unreleased operator-flow and library slices, not the completed dashboard redesign. Aggregate acceptance and the controller's independent review remain release gates.
+### Upgrade, recovery and rollback checklist
+
+This branch is unreleased. Its current migration list ends at **033**; migrations 026–033 cover protected queue provenance, outcomes, request links and feedback, source identities, add-on prerequisites and lifecycle footprints. Migration numbers describe this source tree, not a promise that every older binary is compatible. Opening the database with the new binary can migrate it, including from CLI commands such as `status`.
+
+1. **Before any new-binary access**, stop the old daemon and scheduled/manual CLI writers. Stop the managed SPT/headless workloads and resolve mounted runtimes through their supported lifecycle/unmount procedures. Record the old binary version, configuration, container image versions, data layout and database `PRAGMA user_version`; do not change `user_version` manually.
+2. **Take and verify an offline matched backup:** database (including any SQLite WAL state), `quartermaster.toml`, installation/runtime and overlay layers, profiles, mod files, private staged/queued archives and their metadata. Include any configured external paths. Use a consistent database backup or copy the complete quiescent database set; copying only the main `.db` while writers exist is not sufficient. Quartermaster's mod/full backup UI is not a complete database-and-queue rollback snapshot. Verify readability, available restore space and SQLite `PRAGMA integrity_check` on the backup; retain the old binary and deployment configuration separately.
+3. **Upgrade every CLI and daemon sharing that installation together.** Keep automatic service/container start disabled during validation (for example, `auto_start_server = false` in the installation configuration). Do not run old writers against the migrated database: they do not understand protected queue policy. Check migration/startup output and database integrity, installed versions, role access, request status and retained staged archives before restoring normal service.
+4. **Review, do not drain protected work.** Legacy unsourced rows remain review-required. With the configured managed server verified stopped, inspect Staged Changes or run the explicit review command below. Unresolved legacy identities, missing archives or uncertain claims require investigation/reconciliation, not editing rows or deleting journals to force progress. Startup recovery requires verified managed stop when outstanding work needs reconciliation; fix inspection/unmount failures and retry startup without discarding evidence.
+5. **Rollback means a matched restore.** Stop all new-binary writers and workloads, preserve the failed-upgrade state separately, and restore the verified pre-upgrade database **and** corresponding filesystem/configuration/queued archives with the matching old binary and deployment versions. Validate integrity, versions, permissions and runtime state before allowing writes. This discards post-backup changes unless separately reconciled. An in-place binary downgrade does **not** reverse schema migrations or recover changed files; lowering `user_version` is not a rollback. Coordinate client-side Convoy compatibility using the [paired upgrade policy](docs/convoy-client-files.md#paired-upgrade-and-rollback).
+
+```sh
+# Explicit review, only after upgrade checks and verified managed stop:
+quma --quma-dir /path/to/installation apply
+# Native dashboard equivalent: Mods → Staged Changes → review and confirm Apply.
+# Lifecycle commands are NOT confirmation of protected work:
+quma --quma-dir /path/to/installation server restart --drain
+# --drain selects eligible automatic work only; protected work stays queued.
+```
+
+There is no unattended override for protected Apply. Start/Stop/Restart, startup recovery and ordinary CLI updates must not silently consume protected work. Review digests also bind watched installed-file records: a restore or explicit rehash can require a fresh review even if the displayed version is unchanged. Changes to unrelated installed targets leave that evidence intact.
+
+**Implementation status:** Workbench management and documentation are implemented as unreleased slices, not release certification. Whole-branch independent review and acceptance remain required, including both actual Apply entrypoints against a managed stopped runtime and protected-row survival through real lifecycle actions. Private inspection doubles and passing unit/browser fixtures are not evidence of live Podman/overlay compatibility.
 
 ## Database upgrades and legacy hashes
 

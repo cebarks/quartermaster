@@ -3,7 +3,9 @@
 {% block title %}Admin — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("admin", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>Admin Panel</h1>
+{% call nav::section("admin", user, nav) %}{% endcall %}
+<div class="management-content">
+<h1>Users &amp; invites</h1>
 
 <div class="tab-bar">
     <button class="tab active" data-tab="users"
@@ -26,9 +28,10 @@
             onclick="tabSwitch(this)">Roles</button>
 </div>
 
-<div id="admin-content">
+<div id="admin-content" class="management-table" tabindex="0" role="region" aria-label="Users, invites and roles table">
     {% include "admin/partials/users.html" %}
 </div>
 
 <script>document.addEventListener('DOMContentLoaded', function() { tabRestore('hash'); });</script>
+</div>
 {% endblock %}

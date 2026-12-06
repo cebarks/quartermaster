@@ -239,9 +239,9 @@ quma serve --bind 127.0.0.1    # bind to localhost only
 
 The web UI provides:
 
-- **Dashboard** — server status, mod list, update notifications
-- **Mod management** — install, update, remove, enable/disable mods via browser
-- **Mod requests** — players request mods, admins review with a voting system
+- **Overview** — role-aware runtime status, own progress and links to permitted work
+- **Mods** — Installed, Requests and queue-manager Staged Changes; web installs, updates, removals and enable/disable changes are staged, then explicitly reviewed and applied while the managed server is stopped
+- **Mod requests** — players request/vote; Approve & stage requires both `requests.resolve` and `mods.install`, without immediately installing
 - **Player profiles** — quest, trader, and hideout progress, stash viewer
 - **Raid statistics** — per-raid stats with leaderboard
 - **Server controls** — start/stop/restart the SPT container
@@ -249,7 +249,12 @@ The web UI provides:
 - **SVM configuration** — browse and edit Server Value Modifier settings
 - **Convoy** — built-in client mod syncing (replaces NarcoNet/modsync)
 - **Log viewer** — real-time log streaming via SSE
-- **Admin tools** — user management, invite codes, server settings, notes
+- **Users & invites** — accounts, roles and invites (`users.manage`); Fika Give Items separately requires `items.give`
+- **Settings** — Quartermaster configuration (`settings.manage`), separate from the `server.logs`-gated log stream
+
+Management links are grouped into Server, Configuration, Users & invites and Settings, with the same authorized destinations in section-local navigation. Single-capability operators retain useful direct URLs. Mod config readers and SVM readers do not need administrative edit permissions. Optional integrations are shown only when available; configured Headless pages require `settings.manage`, while headless actions retain `headless.manage`. Public join/setup/bootstrap and game/proxy routes are unchanged.
+
+Backup Restore is a separate confirmed action, not a library staging shortcut. Convoy Rehash updates hash/size and publication records, not deployed bytes or versions. Changing a watched installed target requires fresh queue review. See the [Workbench permission map](README.md#role-aware-workbench-destinations) and [coordinated upgrade/recovery/rollback checklist](README.md#upgrade-recovery-and-rollback-checklist) before running a new binary against an existing installation. A binary downgrade alone cannot restore a migrated database.
 
 ### Authentication
 
@@ -293,8 +298,8 @@ on_exit = "nothing"            # nothing | stop | remove — what to do with the
 container_stop_timeout = 10    # seconds to wait for container stop (default)
 
 # Mod operations
-queue_changes = true           # queue changes while server is running (default)
-auto_drain_on_lifecycle = false # auto-apply queue on server stop
+queue_changes = true           # CLI queue admission while running; web changes always stage
+auto_drain_on_lifecycle = false # eligible CLI automatic work only; never protected web/legacy rows
 update_check_interval = 300    # seconds between update checks (default: 5 min)
 update_disabled_mods = false   # include disabled mods in update checks (default: false)
 forge_cache_ttl = 86400        # Forge response cache TTL in seconds (default: 24h)

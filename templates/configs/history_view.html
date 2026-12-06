@@ -4,6 +4,8 @@
 {% block title %}{{ filename }} @ {{ rev[..7] }} — {{ mod_name }} — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("configs", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("configs", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>{{ mod_name }} / {{ filename }} @ {{ rev[..7] }}</h1>
 
 <div class="flex gap-1" style="margin-bottom: 1rem;">
@@ -22,5 +24,6 @@
     <textarea readonly
               style="width:100%; min-height:400px; font-family:monospace; font-size:0.85rem; tab-size:2; resize:vertical;"
               spellcheck="false">{{ content }}</textarea>
+</div>
 </div>
 {% endblock %}

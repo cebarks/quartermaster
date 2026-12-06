@@ -3,6 +3,8 @@
 {% block title %}Convoy — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("convoy", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("convoy", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Convoy</h1>
 
 {% if !convoy_enabled %}
@@ -44,4 +46,5 @@
     {{ tab_content|safe }}
 </div>
 
+</div>
 {% endblock %}

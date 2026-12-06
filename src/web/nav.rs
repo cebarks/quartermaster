@@ -21,8 +21,9 @@ pub struct NavContext {
     pub fika_installed: bool,
     pub convoy_enabled: bool,
     pub svm_installed: bool,
-    #[allow(dead_code)] // ponytail: used in later tasks
+    pub svm_readable: bool,
     pub has_configs: bool,
+    pub headless_configured: bool,
 }
 
 impl NavContext {
@@ -38,7 +39,13 @@ impl NavContext {
             fika_installed: state.fika_installed,
             convoy_enabled,
             svm_installed: state.is_svm_installed(),
+            svm_readable: state
+                .svm
+                .read()
+                .as_ref()
+                .is_some_and(|svm| !svm.active_preset_name().is_empty()),
             has_configs,
+            headless_configured: state.fika_installed && state.config().headless.is_some(),
         }
     }
 
@@ -73,52 +80,66 @@ impl NavContext {
             },
         ];
 
-        if self.has_configs {
+        if user.has_permission(Permission::QueueManage) {
             sections[0]
                 .links
-                .push(link("Configs", "/quma/configs", "configs"));
+                .push(link("Staged changes", "/quma/mods#queue", "queue"));
         }
 
-        let mut manage = Vec::new();
-        if user.has_permission(Permission::QueueManage) {
-            manage.push(link("Queue", "/quma/mods#queue", "queue"));
-        }
-        if user.has_permission(Permission::UsersManage) {
-            manage.push(link("Users & invites", "/quma/admin", "admin"));
+        let mut server = Vec::new();
+        if user.has_permission(Permission::ServerControl) {
+            server.push(link("Runtime controls", "/quma/#server-status", "server"));
         }
         if user.has_permission(Permission::ServerLogs) {
-            manage.push(link("Logs", "/quma/logs", "logs"));
+            server.push(link("Logs", "/quma/logs", "logs"));
         }
         if user.has_permission(Permission::ServerMetrics) {
-            manage.push(link("Metrics", "/quma/metrics", "metrics"));
+            server.push(link("Metrics", "/quma/metrics", "metrics"));
+        }
+        if self.headless_configured && user.has_permission(Permission::SettingsManage) {
+            server.push(link("Headless", "/quma/headless", "headless"));
         }
         if user.has_permission(Permission::SettingsManage) {
-            manage.push(link("Settings", "/quma/settings", "settings"));
-            manage.push(link("Backups", "/quma/admin/backups", "backups"));
+            server.push(link("Backups", "/quma/admin/backups", "backups"));
+        }
+
+        let mut configuration = Vec::new();
+        if self.has_configs {
+            configuration.push(link("Mod configs", "/quma/configs", "configs"));
+        }
+        if self.fika_installed && user.has_permission(Permission::SettingsManage) {
+            configuration.push(link("Fika config", "/quma/settings/fika", "fika_settings"));
+        }
+        if self.svm_installed && user.has_permission(Permission::SvmEdit) {
+            configuration.push(link("SVM config", "/quma/svm", "svm"));
+        } else if self.svm_readable {
+            configuration.push(link("SVM config", "/quma/svm/view", "svm"));
         }
         if self.convoy_enabled && user.has_permission(Permission::ConvoyManage) {
-            manage.push(link("Convoy", "/quma/convoy", "convoy"));
+            configuration.push(link("Convoy", "/quma/convoy", "convoy"));
         }
-        if self.svm_installed
-            && (user.has_permission(Permission::SettingsManage)
-                || user.has_permission(Permission::SvmEdit))
-        {
-            manage.push(link("SVM config", "/quma/svm", "svm"));
-        }
-        if self.fika_installed && user.has_permission(Permission::SettingsManage) {
-            manage.push(link("Headless", "/quma/headless", "headless"));
-        }
-        if self.fika_installed && user.has_permission(Permission::SettingsManage) {
-            manage.push(link("Fika config", "/quma/settings/fika", "fika_settings"));
+
+        let mut users = Vec::new();
+        if user.has_permission(Permission::UsersManage) {
+            users.push(link("Users & invites", "/quma/admin", "admin"));
         }
         if self.fika_installed && user.has_permission(Permission::ItemsGive) {
-            manage.push(link("Give items", "/quma/give-items", "give_items"));
+            users.push(link("Give items", "/quma/give-items", "give_items"));
         }
-        if !manage.is_empty() {
-            sections.push(NavSection {
-                label: "Manage server",
-                links: manage,
-            });
+        let settings = if user.has_permission(Permission::SettingsManage) {
+            vec![link("Settings", "/quma/settings", "settings")]
+        } else {
+            Vec::new()
+        };
+        for (label, links) in [
+            ("Server", server),
+            ("Configuration", configuration),
+            ("Users & invites", users),
+            ("Settings", settings),
+        ] {
+            if !links.is_empty() {
+                sections.push(NavSection { label, links });
+            }
         }
 
         sections
