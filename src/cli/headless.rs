@@ -307,7 +307,7 @@ async fn cmd_prepare(
     full: bool,
 ) -> Result<()> {
     use crate::headless::{
-        exclusions::{lifecycle, runtime, PolicySnapshot},
+        exclusions::{lifecycle, runtime, PolicySnapshot, PreparationGuard},
         provisioning::VerificationMode,
     };
     let mode = if full {
@@ -318,7 +318,11 @@ async fn cmd_prepare(
     let guard = if check {
         None
     } else {
-        Some(lifecycle::acquire(dirs, client)?)
+        let transition = crate::server_transition::acquire(dirs).await?;
+        let policy = lifecycle::acquire(dirs, client)?;
+        Some(PreparationGuard::from_held(
+            dirs, client, transition, policy,
+        )?)
     };
     let path = crate::config::Config::resolve_path(config_path, Some(&dirs.root));
     let config = crate::config::Config::load_read_only_with_env(&path)?;
@@ -346,17 +350,28 @@ async fn cmd_reconcile_exclusions(
     client: u32,
     check: bool,
 ) -> Result<()> {
-    use crate::headless::exclusions::{runtime, PolicyOperationGuard, PolicySnapshot};
+    use crate::headless::exclusions::{
+        runtime, PolicyOperationGuard, PolicySnapshot, PreparationGuard,
+    };
     use std::sync::Arc;
     if client == 0 {
         bail!("headless client indices start at 1");
     }
+    let transition = if check {
+        None
+    } else {
+        Some(crate::server_transition::acquire(dirs).await?)
+    };
     let owned = dirs.clone();
     let (policy, guard) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let guard = if check {
-            None
-        } else {
-            Some(Arc::new(PolicyOperationGuard::acquire(&owned, client)?))
+        let guard = match transition {
+            None => None,
+            Some(transition) => {
+                let policy = Arc::new(PolicyOperationGuard::acquire(&owned, client)?);
+                Some(PreparationGuard::from_held(
+                    &owned, client, transition, policy,
+                )?)
+            }
         };
         let db = crate::db::Database::open_read_only(&owned.db_path())?;
         let policy = PolicySnapshot::load(&db)?;

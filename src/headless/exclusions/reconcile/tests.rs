@@ -351,7 +351,7 @@ fn legacy_pending_and_invalid_journal_proof_never_authorize_writes() {
 fn legacy_unbound_and_retired_intent_can_initialize_without_adopting_masks() {
     for version in [1, 2] {
         let f = Fixture::new(false, false);
-        let guard = f.guard().unwrap();
+        let guard = f.preparation_guard().unwrap();
         create_private_state(&f.dirs.root.join(state_path(1)));
         let state = Scope::open(&f.dirs.root.join(state_path(1))).unwrap();
         let mut j = Journal {
@@ -446,13 +446,13 @@ fn failed_and_interrupted_generation_teardown_refuses_preparation_until_retry() 
     for partial in [false, true] {
         let f = Fixture::new(true, true);
         f.apply().unwrap();
-        let guard = f.guard().unwrap();
+        let guard = f.preparation_guard().unwrap();
         let root = Scope::open(&f.dirs.root).unwrap();
         let before = load(&root, 1).unwrap();
         let result = destroy_private_overlay_with(
             &f.dirs,
             1,
-            &guard,
+            guard.policy(),
             || bail!("unmount injected"),
             |_| panic!("must not remove after failed unmount"),
         );
@@ -464,7 +464,7 @@ fn failed_and_interrupted_generation_teardown_refuses_preparation_until_retry() 
         let result = destroy_private_overlay_with(
             &f.dirs,
             1,
-            &guard,
+            guard.policy(),
             || Ok(()),
             |path| {
                 if partial {
@@ -486,10 +486,10 @@ fn failed_and_interrupted_generation_teardown_refuses_preparation_until_retry() 
         assert!(reconcile_private_overlay(&f.dirs, &f.policy, 1, &guard).is_err());
         if partial {
             // An unrelated new generation is not a retry of authorized teardown.
-            assert!(destroy_private_overlay(&f.dirs, 1, &guard).is_err());
+            assert!(destroy_private_overlay(&f.dirs, 1, guard.policy()).is_err());
             std::fs::remove_dir_all(f.dirs.headless_overlay(1)).unwrap();
         }
-        resume_overlay_retirement(&f.dirs, 1, &guard).unwrap();
+        resume_overlay_retirement(&f.dirs, 1, guard.policy()).unwrap();
         recreate_upper(&f);
         reconcile_private_overlay(&f.dirs, &f.policy, 1, &guard).unwrap();
         assert_eq!(f.visible(), None);
@@ -535,8 +535,8 @@ fn partially_removed_upper_finishes_only_via_durable_generation_intent() {
     assert!(result.is_err());
     assert!(f.dirs.headless_overlay(1).exists());
     drop(guard);
-    let guard = f.guard().unwrap();
-    resume_overlay_retirement(&f.dirs, 1, &guard).unwrap();
+    let guard = f.preparation_guard().unwrap();
+    resume_overlay_retirement(&f.dirs, 1, guard.policy()).unwrap();
     assert!(!f.dirs.headless_overlay(1).exists());
     recreate_upper(&f);
     reconcile_private_overlay(&f.dirs, &f.policy, 1, &guard).unwrap();
@@ -546,8 +546,8 @@ fn partially_removed_upper_finishes_only_via_durable_generation_intent() {
 fn new_generation_never_inherits_unowned_native_mask_authority() {
     let mut f = Fixture::new(false, true);
     f.apply().unwrap();
-    let guard = f.guard().unwrap();
-    destroy_private_overlay(&f.dirs, 1, &guard).unwrap();
+    let guard = f.preparation_guard().unwrap();
+    destroy_private_overlay(&f.dirs, 1, guard.policy()).unwrap();
     recreate_upper(&f);
     let state = f.dirs.root.join(state_path(1));
     let mut mounted = Mounted::new(&f.dirs, 1, &state).unwrap();
@@ -665,8 +665,13 @@ impl Fixture {
         }
     }
     fn apply(&self) -> Result<ReconcileReport> {
-        let guard = self.guard()?;
+        let guard = self.preparation_guard()?;
         reconcile_private_overlay(&self.dirs, &self.policy, 1, &guard)
+    }
+    fn preparation_guard(&self) -> Result<PreparationGuard> {
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&self.dirs)?;
+        let policy = std::sync::Arc::new(self.guard()?);
+        PreparationGuard::from_held(&self.dirs, 1, transition, policy)
     }
     fn guard(&self) -> Result<PolicyOperationGuard> {
         // Parallel tests spawn native daemons: a fork can briefly retain a lock
@@ -965,7 +970,7 @@ fn unsafe_paths_guards_and_owned_custom_data_refuse() {
         f.policy.files[Path::new(REL)].clone(),
     );
     assert!(check_private_overlay(&f.dirs, &unsafe_policy, 1).is_err());
-    let other = PolicyOperationGuard::acquire(&f.dirs, 2).unwrap();
+    let other = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 2).unwrap();
     assert!(reconcile_private_overlay(&f.dirs, &f.policy, 1, &other).is_err());
     drop(other);
     f.apply().unwrap();

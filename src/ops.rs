@@ -1018,18 +1018,20 @@ fn recover_single_addon_update(
 }
 
 pub fn remove_mod_by_id(
+    transition: &crate::server_transition::TransitionGuard,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     mod_db_id: i64,
 ) -> Result<()> {
+    transition.validate(dirs)?;
     tracing::info!(mod_db_id, "removing mod");
 
     // Remove child addons first
     let child_addons = db.list_addons_for_mod(mod_db_id)?;
     for addon in &child_addons {
         tracing::info!(addon_name = %addon.name, "removing child addon before parent mod removal");
-        remove_addon_by_id(db, dirs, config, addon.id)?;
+        remove_addon_by_id(transition, db, dirs, config, addon.id)?;
     }
 
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_remove")?;
@@ -1067,11 +1069,13 @@ pub fn remove_mod_by_id(
 /// This function backs up the addon files, deletes them from disk, and removes
 /// the database record.
 pub fn remove_addon_by_id(
+    transition: &crate::server_transition::TransitionGuard,
     db: &Database,
     dirs: &QumaDirs,
     config: &crate::config::Config,
     addon_db_id: i64,
 ) -> Result<()> {
+    transition.validate(dirs)?;
     let addon = db
         .get_addon(addon_db_id)?
         .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
@@ -2442,7 +2446,8 @@ mod tests {
             .join("SPT/user/mods/TestMod/package.json")
             .exists());
 
-        remove_mod_by_id(&db, &dirs, &Config::default(), db_id).unwrap();
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        remove_mod_by_id(&transition, &db, &dirs, &Config::default(), db_id).unwrap();
 
         assert!(!spt_dir
             .path()
@@ -3077,7 +3082,8 @@ mod tests {
             .join("quartermaster/disabled/SPT/user/mods/TestMod/package.json")
             .exists());
 
-        remove_mod_by_id(&db, &dirs, &Config::default(), db_id).unwrap();
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        remove_mod_by_id(&transition, &db, &dirs, &Config::default(), db_id).unwrap();
 
         // Files should be gone from stash
         assert!(!spt_dir

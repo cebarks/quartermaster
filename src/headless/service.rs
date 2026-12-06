@@ -173,7 +173,27 @@ impl HeadlessService {
                 .ok_or(HeadlessError::ClientNotFound(index))?
         };
 
+        let transition = if matches!(action, LifecycleAction::Stop) {
+            None
+        } else {
+            Some(
+                crate::server_transition::acquire(&self.dirs)
+                    .await
+                    .map_err(HeadlessError::Internal)?,
+            )
+        };
         let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)
+            .map_err(HeadlessError::Internal)?;
+        let preparation = transition
+            .map(|transition| {
+                crate::headless::exclusions::PreparationGuard::from_held(
+                    &self.dirs,
+                    index,
+                    transition,
+                    guard.clone(),
+                )
+            })
+            .transpose()
             .map_err(HeadlessError::Internal)?;
 
         let result = match action {
@@ -184,7 +204,10 @@ impl HeadlessService {
                     &self.spt_client(),
                     &self.db,
                     index,
-                    guard.clone(),
+                    preparation
+                        .as_ref()
+                        .expect("Start acquired preparation authority")
+                        .clone(),
                 )
                 .await
             }
@@ -196,7 +219,10 @@ impl HeadlessService {
                     &self.spt_client(),
                     &self.db,
                     index,
-                    guard.clone(),
+                    preparation
+                        .as_ref()
+                        .expect("Restart acquired preparation authority")
+                        .clone(),
                 )
                 .await
             }
@@ -223,8 +249,15 @@ impl HeadlessService {
     }
 
     pub async fn graceful_restart(&self, index: u32) -> Result<GracefulResult, HeadlessError> {
-        let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)
+        let transition = crate::server_transition::acquire(&self.dirs)
+            .await
             .map_err(HeadlessError::Internal)?;
+        let policy = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)
+            .map_err(HeadlessError::Internal)?;
+        let guard = crate::headless::exclusions::PreparationGuard::from_held(
+            &self.dirs, index, transition, policy,
+        )
+        .map_err(HeadlessError::Internal)?;
         let (profile_id, fika_status) = {
             let states = self.client_states.read().await;
             let client = states
@@ -626,6 +659,14 @@ impl HeadlessService {
         updated_config.clients.remove((index - 1) as usize);
 
         tokio::spawn(async move {
+            let transition = match crate::server_transition::acquire(&dirs).await {
+                Ok(transition) => transition,
+                Err(e) => {
+                    ops.fail(&op_id, format!("Server transition is busy or unsafe: {e}"));
+                    let _ = events.send(ServerEvent::HeadlessChanged);
+                    return;
+                }
+            };
             let guards = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
                 Ok(guards) => guards,
                 Err(e) => {
@@ -688,7 +729,7 @@ impl HeadlessService {
                 converging: &converging,
                 db: &db,
             };
-            match crate::client::converge::converge(&ctx).await {
+            match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
                     ops.complete(&op_id);
                     let _ = events.send(ServerEvent::HeadlessChanged);
@@ -761,6 +802,15 @@ impl HeadlessService {
                 return;
             }
 
+            let transition = match crate::server_transition::acquire(&dirs).await {
+                Ok(transition) => transition,
+                Err(e) => {
+                    converging.store(false, std::sync::atomic::Ordering::Release);
+                    ops.fail(&op_id, format!("Server transition is busy or unsafe: {e}"));
+                    let _ = events.send(ServerEvent::HeadlessChanged);
+                    return;
+                }
+            };
             let guards = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
                 Ok(guards) => guards,
                 Err(e) => {
@@ -804,7 +854,7 @@ impl HeadlessService {
                 converging: &converging,
                 db: &db,
             };
-            match crate::client::converge::converge(&ctx).await {
+            match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
                     ops.complete(&op_id);
                     let _ = events.send(ServerEvent::HeadlessChanged);
@@ -897,7 +947,7 @@ mod lifecycle_tests {
                     }
                     std::fs::create_dir_all(f.dirs.headless_upper(1)).unwrap();
                     std::fs::create_dir_all(f.dirs.headless_work(1)).unwrap();
-                    let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                    let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                     crate::headless::exclusions::lifecycle::start_locked(&f.manager, &f.dirs, &svc.spt_client(), &f.db, 1, guard).await.unwrap();
                 },
             );

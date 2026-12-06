@@ -200,6 +200,7 @@ pub async fn drain_all_under_transition(
                 crate::db::users::QueueAction::Remove => {
                     if let Some(installed) = ctx.db.get_addon_by_forge_id(forge_addon_id)? {
                         if let Err(e) = crate::ops::remove_addon_by_id(
+                            prepared.transition_guard(),
                             &ctx.db,
                             &ctx.dirs,
                             &ctx.config,
@@ -333,7 +334,11 @@ pub async fn drain_all_under_transition(
                             reverse_deps.iter().map(|m| m.name.as_str()).collect();
                         println!("    Also removing dependents: {}", names.join(", "));
                         for dep in reverse_deps.iter().rev() {
-                            if let Err(e) = crate::cli::remove::remove_single_mod(dep, ctx) {
+                            if let Err(e) = crate::cli::remove::remove_single_mod(
+                                prepared.transition_guard(),
+                                dep,
+                                ctx,
+                            ) {
                                 let remaining = pending.len() - applied - 1;
                                 eprintln!("\n  Error: {e:#}");
                                 eprintln!(
@@ -343,7 +348,11 @@ pub async fn drain_all_under_transition(
                             }
                         }
                     }
-                    if let Err(e) = crate::cli::remove::remove_single_mod(&installed, ctx) {
+                    if let Err(e) = crate::cli::remove::remove_single_mod(
+                        prepared.transition_guard(),
+                        &installed,
+                        ctx,
+                    ) {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(

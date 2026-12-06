@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use crate::{container::ContainerManager, db::Database, dirs::QumaDirs};
+pub(crate) mod creation_intent;
 mod publication;
 pub(crate) use publication::cold::run_matrix as run_cold_creation_matrix;
 pub(crate) use publication::OwnedManifest;
@@ -17,6 +18,36 @@ use std::{
         Arc,
     },
 };
+
+pub(crate) fn preparation_temporary(upper: &std::path::Path) -> Option<PathBuf> {
+    preparation_temporary_with_size(upper, None)
+}
+
+pub(crate) fn preparation_temporary_with_size(
+    upper: &std::path::Path,
+    expected_size: Option<u64>,
+) -> Option<PathBuf> {
+    let mut matches = std::fs::read_dir(upper)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".quma-preparation-")
+        })
+        .filter(|path| {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            // Completed stages await batch publication alongside the paused copy.
+            metadata.is_file() && expected_size.is_none_or(|size| metadata.len() == size)
+        });
+    let temporary = matches.next();
+    assert!(
+        matches.next().is_none(),
+        "multiple matching preparation temporaries"
+    );
+    temporary
+}
 
 /// Real HTTPS manifest endpoint for the production CLI's configured SPT client.
 pub(crate) struct ManifestServer {
@@ -843,6 +874,16 @@ pub(crate) async fn empty_manifest_client() -> (wiremock::MockServer, crate::spt
     (server, client)
 }
 
+/// Explicit acquiring fixture root: installation authority always precedes P.
+pub(crate) fn preparation_guard(
+    dirs: &QumaDirs,
+    client: u32,
+) -> anyhow::Result<super::PreparationGuard> {
+    let transition = crate::server_transition::TransitionGuard::try_acquire(dirs)?;
+    let policy = super::lifecycle::acquire(dirs, client)?;
+    super::PreparationGuard::from_held(dirs, client, transition, policy)
+}
+
 /// Populate real native ownership/quarantine for lifecycle-generation tests.
 pub(crate) fn seed_generation(f: &Fixture, clients: &[u32]) {
     const REL: &str = "BepInEx/plugins/Excluded.dll";
@@ -871,7 +912,7 @@ pub(crate) fn seed_generation(f: &Fixture, clients: &[u32]) {
         std::fs::create_dir_all(upper.join("BepInEx/plugins")).unwrap();
         std::fs::create_dir_all(f.dirs.headless_work(client)).unwrap();
         std::fs::write(upper.join(REL), b"published").unwrap();
-        let guard = super::PolicyOperationGuard::acquire(&f.dirs, client).unwrap();
+        let guard = preparation_guard(&f.dirs, client).unwrap();
         super::reconcile_private_overlay(&f.dirs, &policy, client, &guard).unwrap();
         let journal: serde_json::Value = serde_json::from_slice(
             &std::fs::read(
@@ -1035,7 +1076,7 @@ where
                     &policy,
                 ))
                 .unwrap();
-            let guard = super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+            let guard = preparation_guard(&dirs, 1).unwrap();
             let prepared = crate::headless::provisioning::prepare_private_client(
                 &dirs,
                 &policy,
@@ -1130,6 +1171,8 @@ where
         let mut cold_expected = cold_expected;
         let mut cold_record: Option<publication::cold::ColdDockerRecord> = None;
         let mut cold_deleted = false;
+        let private_running_control =
+            scenario == "diagnostic-publication-owned-publisher-private-running";
         while !stop.load(Ordering::SeqCst) {
             let (mut stream, _) = match listener.accept() {
                 Ok(s) => s,
@@ -1292,6 +1335,7 @@ where
             } else if line.contains("/json") {
                 inspects += 1;
                 if scenario.starts_with("diagnostic-")
+                    && !private_running_control
                     && inspects == if diagnostic_running { 2 } else { 3 }
                 {
                     barrier_entered.send(()).unwrap();
@@ -1318,6 +1362,16 @@ where
                 } else if scenario.starts_with("cold-publication-") {
                     let current = cold_record.as_ref().expect("cold inspect without record");
                     vec![current.game_bind.clone(), current.wine_bind.clone()]
+                } else if private_running_control {
+                    vec![
+                        format!(
+                            "{}:/opt/tarkov:O,upperdir={},workdir={}",
+                            dirs.headless_base.display(),
+                            dirs.headless_upper(1).display(),
+                            dirs.headless_work(1).display()
+                        ),
+                        format!("{}:/.wine:rw,Z", dirs.headless_wine_prefix(1).display()),
+                    ]
                 } else {
                     vec![format!(
                         "{}:/opt/tarkov:O,upperdir={},workdir={}",
@@ -1338,6 +1392,17 @@ where
                     "owned-id"
                 };
                 serde_json::json!({"Id":id,"Name":"/fika-headless-1","Config":{"Labels":{"managed-by":"quma","quma.managed-by":"quartermaster-clients","quma.client.index":"1"},"Env":["PROFILE_ID=profile"]},"State":{"Status":status,"Running":running,"Paused":false,"Restarting":false,"Pid":if running{123}else{0}},"HostConfig":{"Binds":binds},"Mounts":[]}).to_string()
+            } else if private_running_control
+                && (line.contains("/restart") || (line.contains("/start") && starts != 1))
+            {
+                // Only this new control lets forbidden repeat lifecycle requests
+                // reach its exact trace oracle instead of panicking the SDK actor.
+                if line.contains("/start") {
+                    starts += 1;
+                }
+                running = true;
+                code = 204;
+                String::new()
             } else if line.contains("/start") {
                 if scenario.starts_with("cold-publication-") {
                     assert!(
@@ -1393,7 +1458,9 @@ where
                                     && starts == 2)),
                         "publication must start original exited bound client"
                     );
-                    if scenario.starts_with("diagnostic-publication-ownership-") {
+                    if scenario.starts_with("diagnostic-publication-owned-") {
+                        publication::assert_owned_request_time(&dirs, &scenario);
+                    } else if scenario.starts_with("diagnostic-publication-ownership-") {
                         publication::ownership::assert_request_time(&dirs, &scenario, starts == 2);
                     } else if scenario.starts_with("diagnostic-publication-namespace-") {
                         publication::namespace::assert_request_time(&dirs, &scenario);
@@ -2060,7 +2127,9 @@ where
                 .is_some_and(|o| o.status.success()),
             "inner publication failure"
         );
-        if cold {
+        if case.starts_with("diagnostic-publication-owned-") {
+            publication::assert_owned_trace(case, &trace);
+        } else if cold {
             publication::cold::assert_child(case, &output, &trace);
         } else if case.starts_with("diagnostic-publication-ownership-") {
             publication::ownership::assert_child(case, &output, &trace);

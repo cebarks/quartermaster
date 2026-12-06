@@ -274,7 +274,11 @@ impl ClientSupervisor {
     }
 
     async fn restart_ready_client(&self, index: u32) -> anyhow::Result<()> {
-        let guard = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)?;
+        let transition = crate::server_transition::acquire(&self.dirs).await?;
+        let policy = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)?;
+        let guard = crate::headless::exclusions::PreparationGuard::from_held(
+            &self.dirs, index, transition, policy,
+        )?;
         // Recheck after lock acquisition, before stopping. Do not hold a stale
         // tick snapshot across another lifecycle operation.
         let states = self.state.read().await;
@@ -702,7 +706,14 @@ async fn exit_watcher_loop(
         // Start the already-stopped container (don't use restart() —
         // calling stop() on an exited container errors with 304)
         let restart = async {
-            let guard = crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index)?;
+            let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+            let policy_guard = crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index)?;
+            let guard = crate::headless::exclusions::PreparationGuard::from_held(
+                &ctx.dirs,
+                index,
+                transition,
+                policy_guard,
+            )?;
             let policy = crate::headless::exclusions::lifecycle::current_policy(&ctx.db)?;
             let (host, port) = {
                 let config = ctx.config.read();

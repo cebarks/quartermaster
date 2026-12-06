@@ -2,7 +2,7 @@
 //! never grant deletion or overwrite authority over an unowned client file.
 use crate::{
     dirs::QumaDirs,
-    headless::exclusions::{PolicyOperationGuard, PolicySnapshot},
+    headless::exclusions::{PolicySnapshot, PreparationGuard},
     spt::{
         layered::LayeredFiles,
         scoped::{relative_path, ScopedDir},
@@ -42,13 +42,22 @@ pub(crate) mod copy_probe {
     struct Probe {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
+        resumed: mpsc::Sender<bool>,
         fail: bool,
     }
     static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 
     pub(crate) fn arm(fail: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, release, _) = arm_observed(fail);
+        (entered, release)
+    }
+
+    pub(crate) fn arm_observed(
+        fail: bool,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, mpsc::Receiver<bool>) {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
         assert!(
             PROBE
                 .lock()
@@ -56,12 +65,13 @@ pub(crate) mod copy_probe {
                 .replace(Probe {
                     entered: entered_tx,
                     release: release_rx,
+                    resumed: resumed_tx,
                     fail,
                 })
                 .is_none(),
             "copy probe already armed"
         );
-        (entered_rx, release_tx)
+        (entered_rx, release_tx, resumed_rx)
     }
 
     pub(super) fn after_write() -> anyhow::Result<()> {
@@ -71,7 +81,10 @@ pub(crate) mod copy_probe {
                 .entered
                 .send(())
                 .map_err(|_| anyhow::anyhow!("copy observer gone"))?;
-            probe.release.recv_timeout(Duration::from_secs(10))?;
+            let released = probe.release.recv_timeout(Duration::from_secs(10));
+            // The old arm() discards this observation; its failure semantics stay unchanged.
+            let _ = probe.resumed.send(released.is_ok());
+            released?;
             if probe.fail {
                 anyhow::bail!("injected mid-copy I/O failure");
             }
@@ -88,12 +101,19 @@ pub(crate) mod inventory_probe {
     struct Probe {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
+        resumed: mpsc::Sender<bool>,
     }
     static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 
     pub(crate) fn arm() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, release, _) = arm_observed();
+        (entered, release)
+    }
+
+    pub(crate) fn arm_observed() -> (mpsc::Receiver<()>, mpsc::Sender<()>, mpsc::Receiver<bool>) {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
         assert!(
             PROBE
                 .lock()
@@ -101,11 +121,12 @@ pub(crate) mod inventory_probe {
                 .replace(Probe {
                     entered: entered_tx,
                     release: release_rx,
+                    resumed: resumed_tx,
                 })
                 .is_none(),
             "inventory probe already armed"
         );
-        (entered_rx, release_tx)
+        (entered_rx, release_tx, resumed_rx)
     }
 
     pub(super) fn after_open() -> anyhow::Result<()> {
@@ -114,7 +135,116 @@ pub(crate) mod inventory_probe {
                 .entered
                 .send(())
                 .map_err(|_| anyhow::anyhow!("inventory observer gone"))?;
-            probe.release.recv_timeout(Duration::from_secs(10))?;
+            let released = probe.release.recv_timeout(Duration::from_secs(10));
+            let _ = probe.resumed.send(released.is_ok());
+            released?;
+        }
+        Ok(())
+    }
+}
+
+/// Completion observes the worker body, not lease release. The fixture reaps
+/// its runtime afterward to include destruction of the closure's captures.
+#[cfg(test)]
+pub(crate) mod worker_probe {
+    use std::sync::{mpsc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Phase {
+        Inventory,
+        Commit,
+    }
+    static SINK: Mutex<Option<(Phase, mpsc::Sender<()>)>> = Mutex::new(None);
+
+    pub(crate) fn arm(phase: Phase) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            SINK.lock().unwrap().replace((phase, tx)).is_none(),
+            "worker observer already armed"
+        );
+        rx
+    }
+
+    pub(crate) struct Completion(Option<mpsc::Sender<()>>);
+    pub(crate) fn track(phase: Phase) -> Completion {
+        let mut sink = SINK.lock().unwrap();
+        Completion(
+            if sink.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
+                sink.take().map(|(_, tx)| tx)
+            } else {
+                None
+            },
+        )
+    }
+    impl Drop for Completion {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+/// Observes the actual mutation worker after inventory capture, before any preparation write.
+#[cfg(test)]
+pub(crate) mod preparation_probe {
+    use super::PreparationInventory;
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{mpsc, Mutex},
+        time::Duration,
+    };
+
+    #[derive(Debug)]
+    pub(crate) struct Capture {
+        pub files: BTreeMap<PathBuf, (String, u64)>,
+    }
+    struct Probe {
+        entered: mpsc::Sender<Capture>,
+        release: mpsc::Receiver<()>,
+        resumed: mpsc::Sender<bool>,
+    }
+    static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+
+    pub(crate) fn arm() -> (
+        mpsc::Receiver<Capture>,
+        mpsc::Sender<()>,
+        mpsc::Receiver<bool>,
+    ) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
+        assert!(
+            PROBE
+                .lock()
+                .unwrap()
+                .replace(Probe {
+                    entered: entered_tx,
+                    release: release_rx,
+                    resumed: resumed_tx,
+                })
+                .is_none(),
+            "preparation probe already armed"
+        );
+        (entered_rx, release_tx, resumed_rx)
+    }
+
+    pub(crate) fn before_apply(inventory: &PreparationInventory) -> anyhow::Result<()> {
+        let probe = PROBE.lock().unwrap().take();
+        if let Some(probe) = probe {
+            let files = inventory
+                .files
+                .iter()
+                .map(|(path, file)| (path.clone(), (file.digest.clone(), file.size)))
+                .collect();
+            probe
+                .entered
+                .send(Capture { files })
+                .map_err(|_| anyhow::anyhow!("preparation observer gone"))?;
+            let released = probe.release.recv_timeout(Duration::from_secs(10));
+            let _ = probe.resumed.send(released.is_ok());
+            released?;
         }
         Ok(())
     }
@@ -128,11 +258,11 @@ pub enum VerificationMode {
 }
 
 #[derive(Debug, Clone)]
-struct PublishedFile {
-    source: PathBuf,
-    digest: String,
-    size: u64,
-    crc: Option<u32>,
+pub(crate) struct PublishedFile {
+    pub(crate) source: PathBuf,
+    pub(crate) digest: String,
+    pub(crate) size: u64,
+    pub(crate) crc: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,7 +288,7 @@ struct FileDigests {
 
 #[derive(Debug, Clone)]
 pub struct PreparationInventory {
-    files: BTreeMap<PathBuf, PublishedFile>,
+    pub(crate) files: BTreeMap<PathBuf, PublishedFile>,
     identity: String,
 }
 
@@ -170,6 +300,88 @@ pub struct PreparationReport {
     pub source_bytes_read: u64,
     pub destination_bytes_read: u64,
     pub cached: usize,
+}
+
+impl PreparationReport {
+    fn refuse_conflicts(&self) -> Result<()> {
+        if !self.conflicting.is_empty() {
+            bail!(
+                "private client has {} conflicting published files: {:?}",
+                self.conflicting.len(),
+                self.conflicting
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A failed owned-path prerequisite, carried without inspecting error wording.
+#[derive(Debug)]
+pub(crate) struct MaterializationConflict(pub(crate) PathBuf);
+
+impl std::fmt::Display for MaterializationConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "private materialization conflict: {}", self.0.display())
+    }
+}
+
+/// Creation evidence, distinct from the disposable verification receipt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OwnedMaterialization {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    sha256: String,
+    token: String,
+}
+
+pub(crate) fn materializable(path: &Path) -> bool {
+    path.starts_with("BepInEx/plugins") || path.starts_with("BepInEx/patchers")
+}
+
+impl OwnedMaterialization {
+    pub(crate) fn valid(&self) -> bool {
+        crate::headless::exclusions::valid_materialization_token(&self.token)
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    pub(crate) fn verify(&self, upper: &ScopedDir, path: &Path) -> Result<()> {
+        upper.require_unaliased_directories(path)?;
+        let file = upper
+            .read_overlay_file(path)?
+            .context("owned materialization became a mask")?;
+        let metadata = file.metadata()?;
+        if metadata.nlink() != 1
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o022 != 0
+            || metadata.dev() != self.dev
+            || metadata.ino() != self.ino
+            || crate::headless::exclusions::read_materialization_token(&file)?.as_ref()
+                != Some(&self.token)
+        {
+            return Err(anyhow::anyhow!(
+                "private materialization creation proof changed: {}",
+                path.display()
+            ))
+            .with_context(|| MaterializationConflict(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    /// Pending publication/cleanup requires the full payload, never sampled evidence.
+    pub(crate) fn verify_full(&self, upper: &ScopedDir, path: &Path) -> Result<()> {
+        self.verify(upper, path)?;
+        let digests = digest_file(upper.read_file(path)?)?;
+        if digests.sha256 != self.sha256 || digests.size != self.size {
+            return Err(anyhow::anyhow!("private materialization content changed"))
+                .with_context(|| MaterializationConflict(path.to_path_buf()));
+        }
+        self.verify(upper, path)
+    }
 }
 
 #[cfg(test)]
@@ -411,11 +623,24 @@ impl PreparationInventory {
         dirs: &QumaDirs,
         spt: &SptClient,
         policy: &PolicySnapshot,
+        guard: Option<PreparationGuard>,
     ) -> Result<Self> {
         let manifest = spt.bundle_manifest().await?;
         let dirs = dirs.clone();
         let policy = policy.clone();
-        tokio::task::spawn_blocking(move || Self::from_manifest(&dirs, manifest, &policy)).await?
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _completed = worker_probe::track(worker_probe::Phase::Inventory);
+            if let Some(held) = &guard {
+                held.validate(&dirs, held.client())?;
+            }
+            let inventory = Self::from_manifest(&dirs, manifest, &policy);
+            if let Some(held) = &guard {
+                held.validate(&dirs, held.client())?;
+            }
+            inventory
+        })
+        .await?
     }
 
     fn from_manifest(
@@ -548,6 +773,25 @@ pub async fn load_inventory(
     spt: &SptClient,
     policy: &PolicySnapshot,
 ) -> Result<PreparationInventory> {
+    load_inventory_inner(dirs, spt, policy, None).await
+}
+
+pub async fn load_inventory_for_preparation(
+    dirs: &QumaDirs,
+    spt: &SptClient,
+    policy: &PolicySnapshot,
+    guard: PreparationGuard,
+) -> Result<PreparationInventory> {
+    guard.validate(dirs, guard.client())?;
+    load_inventory_inner(dirs, spt, policy, Some(guard)).await
+}
+
+async fn load_inventory_inner(
+    dirs: &QumaDirs,
+    spt: &SptClient,
+    policy: &PolicySnapshot,
+    guard: Option<PreparationGuard>,
+) -> Result<PreparationInventory> {
     #[cfg(test)]
     if std::env::var_os("QUMA_TASK2_ROOT").is_some()
         && !["tick-running", "guard-copy", "guard-resume"].contains(
@@ -569,7 +813,10 @@ pub async fn load_inventory(
             identity: String::new(),
         });
     }
-    load_inventory_from_client(dirs, spt, policy).await
+    match guard {
+        Some(guard) => PreparationInventory::from_client(dirs, spt, policy, Some(guard)).await,
+        None => load_inventory_from_client(dirs, spt, policy).await,
+    }
 }
 
 pub(crate) async fn load_inventory_from_client(
@@ -577,7 +824,18 @@ pub(crate) async fn load_inventory_from_client(
     spt: &SptClient,
     policy: &PolicySnapshot,
 ) -> Result<PreparationInventory> {
-    PreparationInventory::from_client(dirs, spt, policy).await
+    PreparationInventory::from_client(dirs, spt, policy, None).await
+}
+
+/// Creation always queries the live manifest, including in legacy test fixtures.
+pub(crate) async fn load_inventory_from_client_for_preparation(
+    dirs: &QumaDirs,
+    spt: &SptClient,
+    policy: &PolicySnapshot,
+    guard: PreparationGuard,
+) -> Result<PreparationInventory> {
+    guard.validate(dirs, guard.client())?;
+    PreparationInventory::from_client(dirs, spt, policy, Some(guard)).await
 }
 
 fn receipt_path(client: u32) -> PathBuf {
@@ -637,19 +895,157 @@ pub fn check_private_client(
     inventory: &PreparationInventory,
     mode: VerificationMode,
 ) -> Result<PreparationReport> {
-    evaluate(dirs, policy, client, inventory, mode, None)
+    evaluate(dirs, policy, client, inventory, mode, None, false)
 }
 
+#[cfg(test)]
 pub fn prepare_private_client(
     dirs: &QumaDirs,
     policy: &PolicySnapshot,
     client: u32,
-    guard: &PolicyOperationGuard,
+    guard: &PreparationGuard,
     inventory: &PreparationInventory,
     mode: VerificationMode,
 ) -> Result<PreparationReport> {
     guard.validate(dirs, client)?;
-    evaluate(dirs, policy, client, inventory, mode, Some(guard))
+    evaluate(dirs, policy, client, inventory, mode, Some(guard), false)
+}
+
+/// Commit genuine creations through the bounded journal batch before publishing
+/// disposable verification receipts. Both stopped and created-client callers use
+/// this same ordering while retaining their existing preparation capability.
+pub(crate) fn prepare_for_reconciliation(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    guard: &PreparationGuard,
+    inventory: &PreparationInventory,
+    mode: VerificationMode,
+) -> Result<PreparationReport> {
+    guard.validate(dirs, client)?;
+    evaluate(dirs, policy, client, inventory, mode, Some(guard), true)
+}
+
+pub(crate) fn confirm_source(layers: &LayeredFiles, published: &PublishedFile) -> Result<()> {
+    let (_, file) = layers
+        .read_exact_source(&published.source, false)?
+        .context("published source disappeared during preparation")?;
+    let observed = digest_file(file)?;
+    if observed.sha256 != published.digest
+        || observed.size != published.size
+        || published.crc.is_some_and(|crc| observed.crc != crc)
+    {
+        bail!("published source mutated or failed verification");
+    }
+    layers.verify_identity()
+}
+
+/// One confined verified-copy implementation for owned stages and additive seeds.
+/// Every temporary name is outside the admitted plugin/config/cache paths.
+fn copy_verified_stage(
+    upper: &ScopedDir,
+    layers: &LayeredFiles,
+    published: &PublishedFile,
+    dirs: &QumaDirs,
+    client: u32,
+    guard: &PreparationGuard,
+) -> Result<(PathBuf, File)> {
+    guard.validate(dirs, client)?;
+    let (_, mut source) = layers
+        .read_exact_source(&published.source, false)?
+        .context("published source disappeared during preparation")?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temporary, mut target) = loop {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = PathBuf::from(format!(".quma-preparation-{}-{next}", std::process::id()));
+        match upper.create_new_file(&path) {
+            Ok(file) => break (path, file),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let copy = (|| -> Result<()> {
+        let mut hash = Sha256::new();
+        let mut crc = !0u32;
+        let mut size = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size = size.checked_add(n as u64).context("copy length overflow")?;
+            hash.update(&buf[..n]);
+            target.write_all(&buf[..n])?;
+            #[cfg(test)]
+            if size == 64 * 1024 {
+                copy_probe::after_write()?;
+            }
+            for &byte in &buf[..n] {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+        }
+        #[cfg(test)]
+        BULK_READS[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        if size != published.size
+            || format!("{:x}", hash.finalize()) != published.digest
+            || published.crc.is_some_and(|expected| !crc != expected)
+        {
+            bail!("published source mutated or failed verification");
+        }
+        target.sync_all()?;
+        guard.validate(dirs, client)?;
+        layers.verify_identity()
+    })();
+    if let Err(error) = copy {
+        // Partial-copy cleanup is justified by the still-open exclusive creation
+        // descriptor, never by its name or by a later matching digest.
+        if let Ok(named) = upper.read_file(&temporary) {
+            let created = target.metadata()?;
+            let metadata = named.metadata()?;
+            if created.dev() == metadata.dev()
+                && created.ino() == metadata.ino()
+                && metadata.nlink() == 1
+            {
+                let _ = upper.remove_file(&temporary);
+            }
+        }
+        return Err(error);
+    }
+    Ok((temporary, target))
+}
+
+pub(crate) fn stage_owned_materialization(
+    upper: &ScopedDir,
+    layers: &LayeredFiles,
+    published: &PublishedFile,
+    dirs: &QumaDirs,
+    client: u32,
+    guard: &PreparationGuard,
+) -> Result<(PathBuf, OwnedMaterialization)> {
+    let (stage, created) = copy_verified_stage(upper, layers, published, dirs, client, guard)?;
+    // This descriptor is the genuinely new staged object, not a reopened
+    // existing DLL whose equal bytes might merely be verification evidence.
+    let token = crate::headless::exclusions::create_materialization_token(&created)?;
+    let metadata = created.metadata()?;
+    let new = OwnedMaterialization {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: published.size,
+        sha256: published.digest.clone(),
+        token,
+    };
+    new.verify_full(upper, &stage)?;
+    Ok((stage, new))
 }
 
 fn evaluate(
@@ -658,9 +1054,33 @@ fn evaluate(
     client: u32,
     inventory: &PreparationInventory,
     mode: VerificationMode,
-    guard: Option<&PolicyOperationGuard>,
+    guard: Option<&PreparationGuard>,
+    capture_materializations: bool,
 ) -> Result<PreparationReport> {
-    let protected = crate::headless::exclusions::provisioning_preflight(dirs, policy, client)?;
+    let mut report = PreparationReport::default();
+    let (protected, recovery_paths) = if capture_materializations && guard.is_some() {
+        crate::headless::exclusions::provisioning_recovery_preflight(
+            dirs,
+            policy,
+            client,
+            inventory.files.keys(),
+        )
+    } else {
+        crate::headless::exclusions::provisioning_preflight(
+            dirs,
+            policy,
+            client,
+            inventory.files.keys(),
+        )
+        .map(|protected| (protected, BTreeSet::new()))
+    }
+    .or_else(|error| {
+        if let Some(conflict) = error.downcast_ref::<MaterializationConflict>() {
+            report.conflicting.push(conflict.0.clone());
+            report.refuse_conflicts()?;
+        }
+        Err(error)
+    })?;
     let upper_path = dirs.headless_upper(client);
     let upper = ScopedDir::open(&upper_path)?;
     let metadata = std::fs::metadata(&upper_path)?;
@@ -672,19 +1092,27 @@ fn evaluate(
             && r.inventory == inventory.identity
     });
     let layers = LayeredFiles::open(dirs)?;
-    let mut report = PreparationReport::default();
     let mut verified = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut recovery_sources = Vec::new();
     for (dest, published) in &inventory.files {
         if protected.contains(dest) {
             continue;
         }
         upper.require_unaliased_directories(dest)?;
-        let existing = match upper.read_file(dest) {
-            Ok(file) => Some(file),
+        let existing = match upper.read_overlay_file(dest) {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => bail!("private destination is masked: {}", dest.display()),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
+                if upper.blocks_lower_layer(dest)? {
+                    bail!(
+                        "private destination has an unowned mask: {}",
+                        dest.display()
+                    );
+                }
                 None
             }
             Err(e) => return Err(e),
@@ -717,90 +1145,77 @@ fn evaluate(
                     observed.digest = digests.sha256;
                 }
             }
+            if recovery_paths.contains(dest) {
+                recovery_sources.push(published);
+            }
             verified.insert(dest.clone(), observed);
             report.completed += 1;
             continue;
         }
         report.pending += 1;
-        let Some(guard) = guard else {
-            continue;
-        };
-        guard.validate(dirs, client)?;
-        let (_, mut source) = layers
-            .read_exact_source(&published.source, false)?
-            .context("published source disappeared during preparation")?;
-        let parent = dest.parent().context("destination has no parent")?;
-        upper.create_dir_all(parent)?;
-        upper.require_unaliased_directories(parent)?;
-        let temporary = parent.join(format!(
-            ".quma-preparation-{}-{}",
-            std::process::id(),
-            report.completed
-        ));
-        let mut target = upper.create_new_file(&temporary)?;
-        let copy = (|| -> Result<()> {
-            let mut hash = Sha256::new();
-            let mut crc = !0u32;
-            let mut size = 0u64;
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = source.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                size += n as u64;
-                hash.update(&buf[..n]);
-                target.write_all(&buf[..n])?;
-                #[cfg(test)]
-                if size == 64 * 1024 {
-                    copy_probe::after_write()?;
-                }
-                for &byte in &buf[..n] {
-                    crc ^= u32::from(byte);
-                    for _ in 0..8 {
-                        crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
-                    }
-                }
-            }
-            report.source_bytes_read += size;
-            #[cfg(test)]
-            BULK_READS[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-            if size != published.size
-                || format!("{:x}", hash.finalize()) != published.digest
-                || published.crc.is_some_and(|expected| !crc != expected)
-            {
-                bail!("published source mutated or failed verification");
-            }
-            target.sync_all()?;
-            guard.validate(dirs, client)?;
-            layers.verify_identity()?;
-            upper.publish_new_file(&temporary, dest)?;
-            Ok(())
-        })();
-        if copy.is_err() {
-            let _ = upper.remove_file(&temporary);
-        }
-        copy?;
-        let placed = upper.read_file(dest)?;
-        let digests = digest_file(placed.try_clone()?)?;
-        report.destination_bytes_read += digests.size;
-        if digests.sha256 != published.digest || digests.size != published.size {
-            bail!("placed content failed verification");
-        }
-        let (observed, sampled) = evidence(&placed, &digests.sha256)?;
-        report.destination_bytes_read += sampled;
-        verified.insert(dest.clone(), observed);
-        report.completed += 1;
-        report.pending -= 1;
+        pending.push((dest, published));
     }
-    if guard.is_some() && !report.conflicting.is_empty() {
-        bail!(
-            "private client has {} conflicting published files: {:?}",
-            report.conflicting.len(),
-            report.conflicting
-        );
+    if guard.is_some() {
+        report.refuse_conflicts()?;
     }
     if let Some(guard) = guard {
+        // The complete inventory/exclusion union has passed before the first
+        // admitted payload or seed is published. Unchanged cached files above
+        // are sampled once; batching does not add an unconditional full rehash.
+        for (_, published) in &pending {
+            confirm_source(&layers, published)?;
+        }
+        for published in recovery_sources {
+            confirm_source(&layers, published)?;
+        }
+        if !recovery_paths.is_empty() {
+            // Recovery may clean exact unused stages or advance ownership only
+            // after all current destinations, sources and exclusions pass.
+            crate::headless::exclusions::recover_materializations(dirs, policy, client, guard)?;
+        }
+        if capture_materializations {
+            let plan: crate::headless::exclusions::MaterializationPlan =
+                crate::headless::exclusions::plan_materializations(
+                    dirs, policy, client, inventory, mode,
+                )?;
+            crate::headless::exclusions::apply_materializations(dirs, client, plan, guard)?;
+        }
+        for (dest, published) in pending {
+            guard.validate(dirs, client)?;
+            let target = if capture_materializations && materializable(dest) {
+                // Already committed by the bounded journal batch, not a second
+                // copy and not authority reconstructed from a matching receipt.
+                upper.read_file(dest)?
+            } else {
+                let (temporary, target) =
+                    copy_verified_stage(&upper, &layers, published, dirs, client, guard)?;
+                let parent = dest.parent().context("destination has no parent")?;
+                upper.create_dir_all(parent)?;
+                upper.require_unaliased_directories(dest)?;
+                guard.validate(dirs, client)?;
+                layers.verify_identity()?;
+                upper.publish_new_file(&temporary, dest)?;
+                target
+            };
+            upper.require_unaliased_directories(dest)?;
+            let placed = upper.read_file(dest)?;
+            let created = target.metadata()?;
+            let named = placed.metadata()?;
+            if created.dev() != named.dev() || created.ino() != named.ino() || named.nlink() != 1 {
+                bail!("placed file no longer names our exclusive creation");
+            }
+            let digests = digest_file(placed.try_clone()?)?;
+            report.destination_bytes_read += digests.size;
+            if digests.sha256 != published.digest || digests.size != published.size {
+                bail!("placed content failed verification");
+            }
+            report.source_bytes_read += published.size;
+            let (observed, sampled) = evidence(&placed, &digests.sha256)?;
+            report.destination_bytes_read += sampled;
+            verified.insert(dest.clone(), observed);
+            report.completed += 1;
+            report.pending -= 1;
+        }
         guard.validate(dirs, client)?;
         layers.verify_identity()?;
         let state = ScopedDir::open(&dirs.root)?;
@@ -836,6 +1251,12 @@ fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preparation_guard(dirs: &QumaDirs) -> PreparationGuard {
+        let transition = crate::server_transition::TransitionGuard::try_acquire(dirs).unwrap();
+        let policy = crate::headless::exclusions::lifecycle::acquire(dirs, 1).unwrap();
+        PreparationGuard::from_held(dirs, 1, transition, policy).unwrap()
+    }
     use crate::db::Database;
     use crate::spt::server::BundleManifestEntry;
 
@@ -880,7 +1301,7 @@ mod tests {
             std::fs::write(&published, b"changed").unwrap();
             assert!(inventory_from_manifest(&dirs, vec![entry.clone()]).is_err());
             let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
-            let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+            let guard = preparation_guard(&dirs);
             assert!(prepare_private_client(
                 &dirs,
                 &policy,
@@ -931,7 +1352,7 @@ mod tests {
         }
         let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
         let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = preparation_guard(&dirs);
         let dest = dirs.headless_upper(1).join("BepInEx/config/native.cfg");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(&dest, b"player-settings").unwrap();
@@ -1287,7 +1708,7 @@ mod tests {
         let inventory = PreparationInventory::from_manifest(&dirs, vec![], &policy).unwrap();
         assert!(inventory.files.contains_key(Path::new(name)));
         std::fs::write(&source, b"mutation-after").unwrap();
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = preparation_guard(&dirs);
         let error = prepare_private_client(
             &dirs,
             &policy,
@@ -1328,7 +1749,7 @@ mod tests {
             !state.exists(),
             "diagnostic must not create a lock, journal or receipt"
         );
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = preparation_guard(&dirs);
         let first = prepare_private_client(
             &dirs,
             &policy,
@@ -1400,7 +1821,7 @@ mod tests {
             let dirs = QumaDirs::from_root(PathBuf::from(root));
             let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
             let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
-            let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+            let guard = preparation_guard(&dirs);
             let resumed = prepare_private_client(
                 &dirs,
                 &policy,
@@ -1438,7 +1859,7 @@ mod tests {
         std::fs::write(&unrelated, b"keep").unwrap();
         let policy = PolicySnapshot::load(&Database::open_in_memory().unwrap()).unwrap();
         let inventory = inventory_from_manifest(&dirs, vec![]).unwrap();
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = preparation_guard(&dirs);
         let state = dirs.root.join("headless-policy/client-1");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir(state.join("preparation.next")).unwrap();
@@ -1469,7 +1890,7 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&placed).unwrap().ino(), placed_inode);
         assert!(state.join("preparation.json").is_file());
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = preparation_guard(&dirs);
 
         std::fs::write(&source, b"new-published").unwrap();
         let changed = inventory_from_manifest(&dirs, vec![]).unwrap();

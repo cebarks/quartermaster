@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
 };
 
 const PREFIX: &str = "diagnostic-publication-ownership-";
@@ -124,7 +124,12 @@ fn stale_marker_observation_sensitivity() {
     println!("OWNERSHIP_OBSERVER_SENSITIVITY missing duplicate root client phase mode guard cached7/destination216 rejected");
 }
 
-fn held(d: &QumaDirs, guard: &Arc<PolicyOperationGuard>, id: &str, phase: &str) {
+fn held(
+    d: &QumaDirs,
+    guard: &crate::headless::exclusions::PreparationGuard,
+    id: &str,
+    phase: &str,
+) {
     guard.validate(d, 1).unwrap();
     let busy = PolicyOperationGuard::acquire(d, 1).expect_err("contender acquired held guard");
     assert!(busy.to_string().contains("busy"));
@@ -181,7 +186,7 @@ async fn run_case(f: Fixture, id: &str) {
         config.server_port = Some(server.port);
         config.save(&f.dirs.config_path()).unwrap();
         let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         held(&f.dirs, &guard, id, "before-setup");
         seed(&f.dirs);
         let queued = f.dirs.root.join("queue/queued.txt");
@@ -311,7 +316,7 @@ pub(crate) fn assert_request_time(d: &QumaDirs, case: &str, second: bool) {
         &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(journal["version"], 3);
+    assert!(matches!(journal["version"].as_u64(), Some(3 | 4)));
     assert!(
         journal["entries"].as_object().unwrap().is_empty(),
         "matching unowned bytes adopted path authority"
