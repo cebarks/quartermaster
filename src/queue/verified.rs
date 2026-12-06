@@ -83,6 +83,9 @@ impl VerifiedArchive {
     }
 
     pub fn evidence(&self, dirs: &QumaDirs, db: &Database, item: &ReviewItem) -> Result<Evidence> {
+        if item.item_type == "mod" && item.source == "url" && item.action == "install" {
+            crate::ops::ensure_url_install_name_available(db, &item.name)?;
+        }
         let extraction = tempfile::Builder::new()
             .prefix(".quma-review-manifest-")
             .tempdir_in(&dirs.root)?;
@@ -124,15 +127,7 @@ impl Evidence {
             let addon = db
                 .get_addon_by_forge_id(item.forge_addon_id.context("missing addon identity")?)?
                 .context("installed addon missing")?;
-            let expected_parent = item
-                .related_installed
-                .values()
-                .flatten()
-                .find(|parent| {
-                    Some(parent.local_id) == item.installed.as_ref().and_then(|i| i.parent_mod_id)
-                })
-                .or_else(|| item.related_installed.values().flatten().next())
-                .context("addon parent identity missing")?;
+            let expected_parent = item.addon_parent()?;
             if addon.parent_mod_id != expected_parent.local_id {
                 bail!("addon parent changed");
             }
@@ -163,6 +158,7 @@ impl Evidence {
         let expected_url = item
             .installed
             .as_ref()
+            .filter(|_| item.source != "url")
             .map_or(&item.source_url, |old| &old.source_url);
         if source != item.source
             || (item.item_type == "mod" && &source_url != expected_url)

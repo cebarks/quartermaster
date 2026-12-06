@@ -1140,6 +1140,7 @@ fn fix1_f2_web_producer_checks_pin_and_idempotence() {
                 assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 1);
             }
             let before = app.db.lock().list_pending_ops().unwrap().remove(0);
+            let retained_bytes = std::fs::read(before.archive_path.as_ref().unwrap()).unwrap();
             app.db
                 .lock()
                 .conn()
@@ -1154,14 +1155,23 @@ fn fix1_f2_web_producer_checks_pin_and_idempotence() {
                     &format!("csrf_token={csrf}&mod_ref=42&version_id=420"),
                 )
                 .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let bytes = read_body(app.get("/quma/mods").await).await;
+            let html = String::from_utf8_lossy(&bytes);
             assert!(
-                response.status().is_client_error() || response.status().is_server_error(),
-                "wrong-version pending work must not be reported as already queued"
+                html.contains("Requested mod: failed to stage install"),
+                "wrong-version pending work must have visible failure feedback"
             );
+            assert!(!html.contains("already staged install"));
             let after = app.db.lock().list_pending_ops().unwrap().remove(0);
             assert_eq!(after.id, before.id);
             assert_eq!(after.forge_version_id, Some(421));
             assert_eq!(after.archive_path, before.archive_path);
+            assert_eq!(
+                std::fs::read(after.archive_path.as_ref().unwrap()).unwrap(),
+                retained_bytes
+            );
+            assert!(app.db.lock().list_mods().unwrap().is_empty());
         });
     });
 }
@@ -1271,15 +1281,23 @@ fn fix1_f2_cli_producer_idempotence_and_cross_policy() {
                 assert_eq!(after[0].archive_path, before.archive_path);
                 app.login_as("resolver", "pass").await;
                 let csrf = app.csrf_token_from("/quma/").await;
-                assert!(app
+                let retained_bytes = std::fs::read(before.archive_path.as_ref().unwrap()).unwrap();
+                let response = app
                     .post_form(
                         "/quma/mods/install",
-                        &format!("csrf_token={csrf}&mod_ref=42&version_id=420")
+                        &format!("csrf_token={csrf}&mod_ref=42&version_id=420"),
                     )
-                    .await
-                    .status()
-                    .is_server_error());
+                    .await;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let bytes = read_body(app.get("/quma/mods").await).await;
+                let html = String::from_utf8_lossy(&bytes);
+                assert!(html.contains("Requested mod: failed to stage install"));
+                assert!(!html.contains("already staged install"));
                 assert_eq!(ctx.db.list_pending_ops().unwrap()[0].id, before.id);
+                assert_eq!(
+                    std::fs::read(before.archive_path.as_ref().unwrap()).unwrap(),
+                    retained_bytes
+                );
                 ctx.db.cancel_pending_tree(before.id).unwrap();
                 library_stage(&app, 42).await;
                 let protected = ctx.db.list_pending_ops().unwrap().remove(0);

@@ -41,7 +41,7 @@
         {% if user.can("mods.update") && mod_info.forge_mod_id.is_some() %}
         <form method="post" action="/quma/mods/{{ mod_info.id }}/update">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn">{% call icons::refresh() %}{% endcall %} Update</button>
+            <button type="submit" class="btn">{% call icons::refresh() %}{% endcall %} Stage update</button>
         </form>
         {% endif %}
         {% if user.can("mods.remove") %}

@@ -53,7 +53,7 @@ pub struct ReviewBatch {
     pub items: Vec<ReviewItem>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct InstalledState {
     pub local_id: i64,
     pub forge_id: Option<i64>,
@@ -102,6 +102,9 @@ pub struct ReviewItem {
     pub artifact: Option<ArtifactIdentity>,
     /// None means unknown, not an empty prerequisite set.
     pub prerequisites: Option<Vec<Prerequisite>>,
+    /// Transitive execution/exclusion requirements, not installed direct edges.
+    #[serde(default)]
+    pub dependency_footprint: Option<Vec<Prerequisite>>,
     /// Removal cascades have not been confirmed and therefore remain None.
     pub affected_subjects: Option<Vec<String>>,
     /// Canonical metadata preserves unknown fields, request links, dependency
@@ -129,6 +132,50 @@ impl ReviewBatch {
 }
 
 impl ReviewItem {
+    pub(crate) fn addon_parent(&self) -> anyhow::Result<&InstalledState> {
+        use anyhow::Context;
+        let metadata: serde_json::Value = serde_json::from_str(&self.metadata)?;
+        let forge = metadata
+            .get("parent_forge_mod_id")
+            .and_then(|id| id.as_i64())
+            .context("missing addon parent")?;
+        let parent = self
+            .related_installed
+            .get(&forge)
+            .and_then(Option::as_ref)
+            .context("named addon parent not installed")?;
+        anyhow::ensure!(
+            parent.forge_id == Some(forge)
+                && self
+                    .installed
+                    .as_ref()
+                    .and_then(|old| old.parent_mod_id)
+                    .is_none_or(|id| id == parent.local_id),
+            "frozen addon parent identity mismatch"
+        );
+        Ok(parent)
+    }
+
+    pub(crate) fn required_prerequisites(&self) -> Option<&Vec<Prerequisite>> {
+        self.dependency_footprint
+            .as_ref()
+            .or(self.prerequisites.as_ref())
+    }
+
+    pub(crate) fn validate_required_mods(&self, db: &Database) -> anyhow::Result<()> {
+        if let Some(pins) = self.required_prerequisites() {
+            for pin in pins {
+                anyhow::ensure!(
+                    db.get_mod_by_forge_id(pin.forge_mod_id)?
+                        .is_some_and(|m| m.forge_version_id == Some(pin.version_id)),
+                    "required mod {} is not at the frozen version",
+                    pin.forge_mod_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn installed_version_label(&self) -> &str {
         match &self.installed {
             Some(state) => &state.version,
@@ -222,27 +269,19 @@ pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Res
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     let installed = if op.item_type == "addon" {
         op.forge_addon_id
-            .map(|id| db.get_addon_by_forge_id(id))
+            .map(|id| installed_addon(db, id))
             .transpose()?
             .flatten()
-            .map(|addon| InstalledState {
-                local_id: addon.id,
-                forge_id: Some(addon.forge_addon_id),
-                forge_version_id: Some(addon.forge_version_id),
-                version: addon.version,
-                disabled: addon.disabled,
-                source: "forge".into(),
-                source_url: None,
-                guid: None,
-                group_id: None,
-                parent_mod_id: Some(addon.parent_mod_id),
-                mod_version_constraint: addon.mod_version_constraint,
-            })
+    } else if let Some(id) = op.forge_mod_id {
+        installed_mod(db, id)?
+    } else if let Some(id) = parsed
+        .as_ref()
+        .and_then(|m| m.get("local_mod_id"))
+        .and_then(|id| id.as_i64())
+    {
+        installed_local(db, id)?
     } else {
-        op.forge_mod_id
-            .map(|id| installed_mod(db, id))
-            .transpose()?
-            .flatten()
+        db.get_mod_by_name_or_slug(&op.mod_name)?.map(mod_state)
     };
     let artifact = op
         .artifact_sha256
@@ -255,7 +294,13 @@ pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Res
             path: path.clone(),
         });
     let known = match op.item_type.as_str() {
-        "mod" => op.forge_mod_id.is_some(),
+        "mod" => {
+            op.forge_mod_id.is_some()
+                || (op.source == "url"
+                    && parsed
+                        .as_ref()
+                        .is_some_and(|m| m.get("project_source").is_some()))
+        }
         "addon" => op.forge_addon_id.is_some(),
         _ => false,
     };
@@ -284,6 +329,15 @@ pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Res
                 deps.sort();
                 deps.dedup();
                 deps
+            }),
+        dependency_footprint: parsed
+            .as_ref()
+            .and_then(super::pins::required)
+            .and_then(|v| serde_json::from_value::<Vec<Prerequisite>>(v.clone()).ok())
+            .map(|mut pins| {
+                pins.sort();
+                pins.dedup();
+                pins
             }),
         affected_subjects: (op.action != crate::db::users::QueueAction::Remove)
             .then(|| vec![op.subject_key.clone()]),
@@ -324,18 +378,18 @@ fn blocked_reason(item: &ReviewItem, metadata: Option<&serde_json::Value>) -> Op
     if item.action == "remove" {
         return Some("Removal effects are unverified; automatic removals deferred and protected cascade unconfirmed");
     }
-    if !matches!(item.item_type.as_str(), "mod" | "addon") || item.source != "forge" {
+    if !matches!(item.item_type.as_str(), "mod" | "addon")
+        || !matches!(item.source.as_str(), "forge" | "url")
+        || (item.source == "url" && (!item.installed_identity_known || item.forge_mod_id.is_some()))
+    {
         return Some(
             "Reviewed action unsupported: non-Forge identity is unproven; unstage explicitly",
         );
     }
     if item.item_type == "addon"
-        && item
-            .prerequisites
-            .as_ref()
-            .is_some_and(|deps| !deps.is_empty())
+        && metadata.is_some_and(|m| validate_addon_targets(m, &item.related_installed).is_err())
     {
-        return Some("Add-on dependency relationships cannot yet be committed; unstage explicitly");
+        return Some("Add-on prerequisite evidence is incomplete or changed; unstage and re-stage");
     }
     let Some(artifact) = &item.artifact else {
         return Some("Artifact identity unavailable; unstage and re-stage before review");
@@ -348,14 +402,18 @@ fn blocked_reason(item: &ReviewItem, metadata: Option<&serde_json::Value>) -> Op
     if !item.installed_identity_known {
         return Some("Legacy subject identity unresolved; installed state cannot be proven");
     }
-    if item.target_version_id.is_none() || item.target_version.as_deref().is_none_or(str::is_empty)
+    if (item.source == "forge" && item.target_version_id.is_none())
+        || item.target_version.as_deref().is_none_or(str::is_empty)
     {
         return Some("Pinned target unavailable; unstage and re-stage");
     }
     if !matches!(item.source.as_str(), "forge" | "url" | "file") {
         return Some("Unknown artifact source");
     }
-    if item.prerequisites.is_none() {
+    if item.prerequisites.is_none()
+        || (metadata.is_some_and(|m| m.get("dependency_footprint").is_some())
+            && item.dependency_footprint.is_none())
+    {
         return Some("Dependency set unresolved; legacy metadata is not a confirmed empty graph");
     }
     if item.item_type == "addon"
@@ -368,6 +426,24 @@ fn blocked_reason(item: &ReviewItem, metadata: Option<&serde_json::Value>) -> Op
     }
     let expected_subject = if item.item_type == "addon" {
         format!("addon:forge:{}", item.forge_addon_id.unwrap_or_default())
+    } else if item.source == "url" {
+        let Some(meta) = metadata else {
+            return Some("Missing URL identity");
+        };
+        if let Some(id) = meta.get("local_mod_id").and_then(|id| id.as_i64()) {
+            if item.action != "update"
+                || item.installed.as_ref().is_none_or(|old| {
+                    old.local_id != id || old.forge_id.is_some() || old.source != "url"
+                })
+            {
+                return Some("Invalid local update identity");
+            }
+            format!("mod:local:{id}")
+        } else if let Some(project) = meta.get("project_source").and_then(|p| p.as_str()) {
+            format!("mod:project:{}", serde_json::json!([project, item.name]))
+        } else {
+            return Some("Missing project identity");
+        }
     } else {
         format!("mod:forge:{}", item.forge_mod_id.unwrap_or_default())
     };
@@ -382,11 +458,56 @@ fn blocked_reason(item: &ReviewItem, metadata: Option<&serde_json::Value>) -> Op
     if item.action == "update" && item.installed.is_none() {
         return Some("Update target is not installed");
     }
+    if let Some(expected) = metadata.and_then(|m| m.get("parent_target")) {
+        let current = metadata
+            .and_then(|m| m.get("parent_forge_mod_id"))
+            .and_then(|id| id.as_i64())
+            .and_then(|id| item.related_installed.get(&id));
+        if current
+            .and_then(|parent| serde_json::to_value(parent).ok())
+            .as_ref()
+            != Some(expected)
+        {
+            return Some("Add-on parent changed since staging; unstage and re-stage");
+        }
+    }
+    if let Some(expected) = metadata.and_then(|m| m.get("installed_target")) {
+        if serde_json::to_value(&item.installed).ok().as_ref() != Some(expected) {
+            return Some("Installed target changed since staging; unstage and re-stage");
+        }
+    }
     None
 }
 
-fn installed_mod(db: &Database, forge_id: i64) -> rusqlite::Result<Option<InstalledState>> {
-    Ok(db.get_mod_by_forge_id(forge_id)?.map(|m| InstalledState {
+pub(crate) fn installed_mod(
+    db: &Database,
+    forge_id: i64,
+) -> rusqlite::Result<Option<InstalledState>> {
+    Ok(db.get_mod_by_forge_id(forge_id)?.map(mod_state))
+}
+
+pub(crate) fn installed_local(db: &Database, id: i64) -> rusqlite::Result<Option<InstalledState>> {
+    Ok(db.get_mod(id)?.map(mod_state))
+}
+
+pub(crate) fn installed_addon(db: &Database, id: i64) -> rusqlite::Result<Option<InstalledState>> {
+    Ok(db.get_addon_by_forge_id(id)?.map(|a| InstalledState {
+        local_id: a.id,
+        forge_id: Some(a.forge_addon_id),
+        forge_version_id: Some(a.forge_version_id),
+        version: a.version,
+        disabled: a.disabled,
+        source: "forge".into(),
+        source_url: None,
+        guid: None,
+        group_id: None,
+        parent_mod_id: Some(a.parent_mod_id),
+        mod_version_constraint: a.mod_version_constraint,
+    }))
+}
+
+fn mod_state(m: crate::db::mods::InstalledMod) -> InstalledState {
+    InstalledState {
         local_id: m.id,
         forge_id: m.forge_mod_id,
         forge_version_id: m.forge_version_id,
@@ -398,7 +519,76 @@ fn installed_mod(db: &Database, forge_id: i64) -> rusqlite::Result<Option<Instal
         group_id: m.group_id,
         parent_mod_id: None,
         mod_version_constraint: None,
-    }))
+    }
+}
+
+pub(crate) fn validate_addon_prerequisites(
+    db: &Database,
+    metadata: &serde_json::Value,
+) -> anyhow::Result<()> {
+    validate_addon_targets(metadata, &related_installed(db, Some(metadata))?)
+}
+
+fn validate_addon_targets(
+    metadata: &serde_json::Value,
+    installed: &BTreeMap<i64, Option<InstalledState>>,
+) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    // Other source kinds and signed legacy explicit-empty add-on evidence remain supported.
+    if metadata.get("parent_forge_mod_id").is_none() {
+        return Ok(());
+    }
+    let pins: Vec<Prerequisite> = serde_json::from_value(
+        metadata
+            .get("dependencies")
+            .context("unknown prerequisites")?
+            .clone(),
+    )?;
+    let Some(targets) = metadata
+        .get("prerequisite_targets")
+        .and_then(|v| v.as_object())
+    else {
+        ensure!(
+            pins.is_empty(),
+            "nonempty add-on prerequisites lack target evidence"
+        );
+        return Ok(());
+    };
+    let graph = metadata
+        .get("dependency_graph")
+        .and_then(|v| v.as_object())
+        .context("missing nested graph")?;
+    ensure!(
+        pins.len() == targets.len() && pins.len() == graph.len(),
+        "incomplete prerequisite graph"
+    );
+    for pin in pins {
+        let target = targets
+            .get(&pin.forge_mod_id.to_string())
+            .context("missing prerequisite target")?;
+        ensure!(
+            target["version_id"].as_i64() == Some(pin.version_id)
+                && target["version"].as_str().is_some_and(|v| !v.is_empty()),
+            "inconsistent prerequisite pin"
+        );
+        let current = installed
+            .get(&pin.forge_mod_id)
+            .context("missing prerequisite snapshot")?;
+        if !target["installed"].is_null() {
+            ensure!(
+                serde_json::to_value(current)? == target["installed"],
+                "installed prerequisite changed since preparation"
+            );
+        }
+        if let Some(current) = current {
+            ensure!(
+                current.forge_version_id == Some(pin.version_id)
+                    && Some(current.version.as_str()) == target["version"].as_str(),
+                "installed prerequisite pin changed"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn related_installed(
@@ -407,7 +597,7 @@ fn related_installed(
 ) -> rusqlite::Result<BTreeMap<i64, Option<InstalledState>>> {
     let mut ids = BTreeSet::new();
     if let Some(metadata) = metadata {
-        for key in ["dependencies", "queued_for"] {
+        for key in ["dependencies", "dependency_footprint", "queued_for"] {
             if let Some(array) = metadata.get(key).and_then(|v| v.as_array()) {
                 for value in array {
                     if let Some(id) = value

@@ -2,7 +2,9 @@ pub(crate) mod execute;
 pub(crate) mod pins;
 pub mod removal;
 pub mod review;
+pub(crate) mod sources;
 pub mod stage;
+pub use sources::{stage_url, UrlStageRequest};
 mod verified;
 
 use std::collections::HashSet;
@@ -13,7 +15,7 @@ use parking_lot::Mutex;
 
 use crate::config::Config;
 use crate::container::ContainerManager;
-use crate::db::users::{InsertPendingOp, QueueAction};
+use crate::db::users::QueueAction;
 use crate::db::Database;
 use crate::dirs::QumaDirs;
 use crate::forge::client::ForgeClient;
@@ -357,8 +359,38 @@ pub struct StageRequest<'a> {
     pub metadata: Option<&'a str>,
 }
 
+/// The requested root's actual outcome, including concurrent installation with
+/// no queued work; selected target labels are not inferred from installed state.
 pub struct StageResult {
     pub dep_count: usize,
+    pub already_staged: bool,
+    pub target_state: stage::TargetState,
+    pub version_id: Option<i64>,
+    pub version: String,
+    pub warning: Option<String>,
+}
+
+impl StageResult {
+    fn from_draft(draft: &stage::StageDraft, receipt: stage::StageReceipt) -> Self {
+        let warning = draft
+            .ops
+            .last()
+            .and_then(|op| serde_json::from_str::<serde_json::Value>(&op.metadata).ok())
+            .and_then(|metadata| {
+                metadata
+                    .get("fika_warning")
+                    .and_then(|w| w.as_str())
+                    .map(str::to_owned)
+            });
+        Self {
+            dep_count: draft.dep_count(),
+            already_staged: receipt.linked,
+            target_state: receipt.target_state,
+            version_id: receipt.version_id,
+            version: receipt.version,
+            warning,
+        }
+    }
 }
 
 // ── Stage + queue: mods ──────────────────────────────────────────────
@@ -379,12 +411,19 @@ pub async fn stage_and_queue_mod(
     let mut downloaded_archives: Vec<QueueArchive> = Vec::new();
 
     let result = async {
-        let draft = stage_mod_inner(forge, db, dirs, req, &mut downloaded_archives, None).await?;
+        let draft = stage_mod_inner(
+            forge,
+            db,
+            dirs,
+            req,
+            &mut downloaded_archives,
+            None,
+            QueueAction::Install,
+        )
+        .await?;
         let _guard = crate::server_transition::acquire(dirs).await?;
-        stage::commit_staged(&db.lock(), &draft, None)?;
-        Ok(StageResult {
-            dep_count: draft.dep_count(),
-        })
+        let receipt = stage::commit_staged(&db.lock(), &draft, None)?;
+        Ok(StageResult::from_draft(&draft, receipt))
     }
     .await;
     cleanup_prepared(db, &downloaded_archives);
@@ -415,15 +454,23 @@ pub async fn stage_request_mod(
             }
         }
         std::fs::create_dir_all(dirs.queue_dir()).context(stage::StageFailure::Preparation)?;
-        let draft = stage_mod_inner(forge, db, dirs, req, &mut downloaded, Some(target))
-            .await
-            .map_err(|error| {
-                if error.downcast_ref::<stage::StageFailure>().is_some() {
-                    error
-                } else {
-                    error.context(stage::StageFailure::Preparation)
-                }
-            })?;
+        let draft = stage_mod_inner(
+            forge,
+            db,
+            dirs,
+            req,
+            &mut downloaded,
+            Some(target),
+            QueueAction::Install,
+        )
+        .await
+        .map_err(|error| {
+            if error.downcast_ref::<stage::StageFailure>().is_some() {
+                error
+            } else {
+                error.context(stage::StageFailure::Preparation)
+            }
+        })?;
         let _guard = crate::server_transition::acquire(dirs).await?;
         stage::commit_staged(&db.lock(), &draft, Some(request))
     }
@@ -455,17 +502,22 @@ struct StagedOp {
     mod_name: String,
     metadata: String,
     item_type: &'static str,
+    forge_addon_id: Option<i64>,
+    source: &'static str,
     archive_path: QueueArchive,
     source_url: String,
 }
 
 impl QueueArchive {
-    pub(crate) fn capture_artifact(&self) -> std::io::Result<(String, i64)> {
-        let path = self
-            .path
+    pub(crate) fn capture_artifact(
+        &self,
+    ) -> std::io::Result<crate::db::queue_review::CapturedArtifact> {
+        self.path
             .to_str()
             .ok_or_else(|| std::io::Error::other("queue path is not UTF-8"))?;
-        crate::db::queue_review::capture_artifact(path)
+        let captured = crate::db::queue_review::capture_open_artifact(&self._lease)?;
+        captured.validate_path(&self.path)?;
+        Ok(captured)
     }
 }
 
@@ -476,12 +528,17 @@ async fn stage_mod_inner(
     req: &StageRequest<'_>,
     downloaded: &mut Vec<QueueArchive>,
     known_target: Option<&crate::forge::models::ForgeVersion>,
+    action: QueueAction,
 ) -> Result<stage::StageDraft> {
     let queue_dir = dirs.queue_dir();
 
     // 1. Resolve version to get download URL
     let forge_mod = forge.get_mod(req.forge_mod_id, false).await?;
     let version = if let Some(target) = known_target {
+        anyhow::ensure!(
+            target.id == req.version_id,
+            "prepared target differs from selected version"
+        );
         target.clone()
     } else {
         forge
@@ -506,35 +563,142 @@ async fn stage_mod_inner(
         .await?;
 
     let pins = pins::capture(req.forge_mod_id, req.version_id, &dep_nodes)?;
-    let main_metadata = pins::metadata(
+    let mut main_metadata: serde_json::Value = serde_json::from_str(&pins::metadata(
         &build_metadata(&version.version, req.metadata),
         req.forge_mod_id,
         &pins,
-    )?;
+    )?)?;
+    if action == QueueAction::Update {
+        let installed = review::installed_mod(&db.lock(), req.forge_mod_id)?
+            .context("update target is not installed")?;
+        let installed = serde_json::to_value(installed)?;
+        if let Some(expected) = main_metadata.get("installed_target") {
+            anyhow::ensure!(
+                *expected == installed,
+                "installed update target changed before preparation; refresh selection"
+            );
+        }
+        main_metadata["installed_target"] = installed;
+    }
+    if db
+        .lock()
+        .get_mod_by_forge_id(crate::config::FIKA_CLIENT_FORGE_ID)?
+        .is_some()
+    {
+        use crate::forge::models::FikaCompat;
+        let warning = match version.fika_compatibility {
+            Some(FikaCompat::Incompatible) => Some("is Fika INCOMPATIBLE"),
+            Some(FikaCompat::Unknown) => Some("has unknown Fika compatibility"),
+            _ => None,
+        };
+        if let Some(warning) = warning {
+            main_metadata["fika_warning"] =
+                format!("{} v{} {warning}", req.mod_name, version.version).into();
+        }
+    }
+    let main_metadata = main_metadata.to_string();
     let retained_root = {
         let existing = {
             let db = db.lock();
             db.pending_for_policy(
                 &format!("mod:forge:{}", req.forge_mod_id),
-                QueueAction::Install,
+                action,
                 crate::db::queue_review::ReviewPolicy::ReviewRequired,
             )
             .context(stage::StageFailure::Conflict)?;
-            db.get_pending_op_by_forge_id(req.forge_mod_id, QueueAction::Install)?
+            db.get_pending_op_by_forge_id(req.forge_mod_id, action)?
         };
         existing
             .map(|op| {
-                stage::PreparedReuse::capture(op, req.version_id, &version.version, &main_metadata)
+                stage::PreparedReuse::capture_target(
+                    op,
+                    action,
+                    req.version_id,
+                    &version.version,
+                    &main_metadata,
+                )
             })
             .transpose()
             .context(stage::StageFailure::Conflict)?
     };
+    let direct_nodes = dep_nodes
+        .iter()
+        .find(|node| node.id == req.forge_mod_id)
+        .map_or(dep_nodes.as_slice(), |node| node.dependencies.as_slice());
+    let (mut staged_ops, reused) = prepare_dependencies(
+        forge,
+        db,
+        dirs,
+        direct_nodes,
+        &pins,
+        DependencyOwner::Mod(req.forge_mod_id),
+        downloaded,
+    )
+    .await?;
+
+    // 4. Download main mod archive
+    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let slug = sanitize_slug(
+        req.slug
+            .unwrap_or_else(|| forge_mod.slug.as_deref().unwrap_or("mod")),
+    );
+    let ext = archive_extension(download_url);
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
+    downloaded.push(dest.clone());
+    forge.download_file(download_url, &dest).await?;
+
+    staged_ops.push(StagedOp {
+        action,
+        forge_mod_id: Some(req.forge_mod_id),
+        forge_version_id: Some(req.version_id),
+        mod_name: req.mod_name.to_string(),
+        metadata: main_metadata,
+        item_type: "mod",
+        forge_addon_id: None,
+        source: "forge",
+        archive_path: dest,
+        source_url: download_url.to_string(),
+    });
+
+    // === INSERT PHASE ===
+    // All downloads succeeded. Batch-insert all ops in a single SQLite transaction.
+    let artifacts = staged_ops
+        .iter()
+        .map(|op| op.archive_path.capture_artifact())
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(stage::StageDraft {
+        ops: staged_ops,
+        artifacts,
+        reused,
+        retained_root,
+        queued_by: req.queued_by.map(str::to_owned),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DependencyOwner {
+    Mod(i64),
+    Addon(i64),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_dependencies(
+    forge: &ForgeClient,
+    db: &Arc<Mutex<Database>>,
+    dirs: &QumaDirs,
+    nodes: &[crate::forge::models::DependencyNode],
+    pins: &pins::Pins,
+    owner: DependencyOwner,
+    downloaded: &mut Vec<QueueArchive>,
+) -> Result<(Vec<StagedOp>, Vec<stage::PreparedReuse>)> {
+    let queue_dir = dirs.queue_dir();
     let mut deps_to_install = Vec::new();
     let mut skipped_conflicts = Vec::new();
     {
         let db_guard = db.lock();
         crate::cli::install::collect_deps_to_install(
-            &dep_nodes,
+            nodes,
             &db_guard,
             &mut deps_to_install,
             &mut skipped_conflicts,
@@ -557,7 +721,9 @@ async fn stage_mod_inner(
 
     // 3. Download each uninstalled dep
     let mut visited: HashSet<i64> = HashSet::new();
-    visited.insert(req.forge_mod_id);
+    if let DependencyOwner::Mod(id) = owner {
+        visited.insert(id);
+    }
 
     for dep in &deps_to_install {
         if !visited.insert(dep.mod_id) {
@@ -587,7 +753,7 @@ async fn stage_mod_inner(
                     op,
                     dep.version_id,
                     &dep.version,
-                    &pins::metadata("{}", dep.mod_id, &pins)?,
+                    &pins::metadata("{}", dep.mod_id, pins)?,
                 )
                 .context(stage::StageFailure::Conflict)?,
             );
@@ -602,6 +768,10 @@ async fn stage_mod_inner(
             .ok_or_else(|| {
                 anyhow::anyhow!("version {} for dep {} not found", dep.version_id, dep.name)
             })?;
+        anyhow::ensure!(
+            dep_version.version == dep.version,
+            "selected dependency version label changed"
+        );
         let dep_url = dep_version.link.as_deref().ok_or_else(|| {
             anyhow::anyhow!("no download link for dep {} v{}", dep.name, dep.version)
         })?;
@@ -623,9 +793,12 @@ async fn stage_mod_inner(
         forge.download_file(dep_url, &dest).await?;
 
         let dep_metadata = pins::metadata(
-            &build_dep_metadata(&dep.version, req.forge_mod_id),
+            &match owner {
+                DependencyOwner::Mod(id) => build_dep_metadata(&dep.version, id),
+                DependencyOwner::Addon(id) => serde_json::json!({"version":dep.version,"queued_for":[],"queued_for_addons":[id],"auto_dependency":true}).to_string(),
+            },
             dep.mod_id,
-            &pins,
+            pins,
         )?;
 
         staged_ops.push(StagedOp {
@@ -635,47 +808,14 @@ async fn stage_mod_inner(
             mod_name: dep.name.clone(),
             metadata: dep_metadata,
             item_type: "mod",
+            forge_addon_id: None,
+            source: "forge",
             archive_path: dest,
             source_url: dep_url.to_string(),
         });
     }
 
-    // 4. Download main mod archive
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-    let slug = sanitize_slug(
-        req.slug
-            .unwrap_or_else(|| forge_mod.slug.as_deref().unwrap_or("mod")),
-    );
-    let ext = archive_extension(download_url);
-    let dest =
-        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
-    downloaded.push(dest.clone());
-    forge.download_file(download_url, &dest).await?;
-
-    staged_ops.push(StagedOp {
-        action: QueueAction::Install,
-        forge_mod_id: Some(req.forge_mod_id),
-        forge_version_id: Some(req.version_id),
-        mod_name: req.mod_name.to_string(),
-        metadata: main_metadata,
-        item_type: "mod",
-        archive_path: dest,
-        source_url: download_url.to_string(),
-    });
-
-    // === INSERT PHASE ===
-    // All downloads succeeded. Batch-insert all ops in a single SQLite transaction.
-    let artifacts = staged_ops
-        .iter()
-        .map(|op| op.archive_path.capture_artifact())
-        .collect::<std::io::Result<Vec<_>>>()?;
-    Ok(stage::StageDraft {
-        ops: staged_ops,
-        artifacts,
-        reused,
-        retained_root,
-        queued_by: req.queued_by.map(str::to_owned),
-    })
+    Ok((staged_ops, reused))
 }
 
 // ── Stage + queue: updates ───────────────────────────────────────────
@@ -692,218 +832,53 @@ pub async fn stage_and_queue_update(
     mod_name: &str,
     queued_by: Option<&str>,
 ) -> Result<StageResult> {
-    let queue_dir = dirs.queue_dir();
-    std::fs::create_dir_all(&queue_dir)?;
-
-    let mut downloaded_archives: Vec<QueueArchive> = Vec::new();
-
-    let result = stage_update_inner(
-        forge,
-        db,
-        dirs,
+    let req = StageRequest {
         forge_mod_id,
         version_id,
         mod_name,
+        slug: None,
         queued_by,
-        &mut downloaded_archives,
-    )
-    .await;
-
-    if result.is_err() {
-        for path in &downloaded_archives {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    result
+        metadata: None,
+    };
+    stage_update_target(forge, db, dirs, &req, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stage_update_inner(
+/// Preserve an already validated offered target through preparation; legacy
+/// callers without an offer still resolve the requested numeric pin normally.
+pub(crate) async fn stage_update_target(
     forge: &ForgeClient,
     db: &Arc<Mutex<Database>>,
     dirs: &QumaDirs,
-    forge_mod_id: i64,
-    version_id: i64,
-    mod_name: &str,
-    queued_by: Option<&str>,
-    downloaded: &mut Vec<QueueArchive>,
+    req: &StageRequest<'_>,
+    target: Option<&crate::forge::models::ForgeVersion>,
 ) -> Result<StageResult> {
-    let queue_dir = dirs.queue_dir();
-
-    // Resolve version
-    let versions = forge.get_versions(forge_mod_id, None).await?;
-    let version = versions
-        .iter()
-        .find(|v| v.id == version_id)
-        .ok_or_else(|| anyhow::anyhow!("version {} not found", version_id))?;
-    let download_url = version
-        .link
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no download link for {} v{}", mod_name, version.version))?;
-
-    // Resolve deps for the new version — queue installs for any uninstalled
-    let dep_nodes = forge
-        .get_dependencies(
-            &[(&forge_mod_id.to_string(), &version.version)],
-            &crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version,
+    std::fs::create_dir_all(dirs.queue_dir())?;
+    let mut downloaded = Vec::new();
+    let result = async {
+        let draft = stage_mod_inner(
+            forge,
+            db,
+            dirs,
+            req,
+            &mut downloaded,
+            target,
+            QueueAction::Update,
         )
         .await?;
-
-    let pins = pins::capture(forge_mod_id, version_id, &dep_nodes)?;
-    // A resolved response may wrap the requested (already installed) root.
-    // Collect its children, otherwise collect_deps_to_install skips that subtree.
-    let direct_nodes = dep_nodes
-        .iter()
-        .find(|node| node.id == forge_mod_id)
-        .map_or(dep_nodes.as_slice(), |node| node.dependencies.as_slice());
-    let mut deps_to_install = Vec::new();
-    let mut skipped = Vec::new();
-    {
-        let db_guard = db.lock();
-        crate::cli::install::collect_deps_to_install(
-            direct_nodes,
-            &db_guard,
-            &mut deps_to_install,
-            &mut skipped,
-        )?;
+        let _guard = crate::server_transition::acquire(dirs).await?;
+        let receipt = stage::commit_staged(&db.lock(), &draft, None)?;
+        Ok(StageResult::from_draft(&draft, receipt))
     }
-
-    // === DOWNLOAD PHASE ===
-    let mut staged_ops: Vec<StagedOp> = Vec::new();
-    let mut reused = Vec::new();
-
-    let mut visited: HashSet<i64> = HashSet::new();
-    visited.insert(forge_mod_id);
-
-    for dep in &deps_to_install {
-        if !visited.insert(dep.mod_id) {
-            continue;
-        }
-        // Read-only early check; link only in the final admission transaction.
-        if db.lock().pending_for_policy(
-            &format!("mod:forge:{}", dep.mod_id),
-            QueueAction::Install,
-            crate::db::queue_review::ReviewPolicy::ReviewRequired,
-        )? {
-            reused.push((dep.mod_id, dep.version_id));
-            continue;
-        }
-
-        let dep_versions = forge.get_versions(dep.mod_id, None).await?;
-        let dep_ver = dep_versions
-            .iter()
-            .find(|v| v.id == dep.version_id)
-            .ok_or_else(|| anyhow::anyhow!("dep version not found for {}", dep.name))?;
-        let dep_url = dep_ver
-            .link
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("no download link for dep {}", dep.name))?;
-
-        let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-        let dep_mod_info = forge.get_mod(dep.mod_id, false).await?;
-        let dep_slug = sanitize_slug(&dep_mod_info.slug.unwrap_or_else(|| dep.name.clone()));
-        let ext = archive_extension(dep_url);
-        let dest = crate::queue::reserve_queue_archive(
-            &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
-        )?;
-        forge.download_file(dep_url, &dest).await?;
-        downloaded.push(dest.clone());
-
-        let dep_metadata = pins::metadata(
-            &build_dep_metadata(&dep.version, forge_mod_id),
-            dep.mod_id,
-            &pins,
-        )?;
-
-        staged_ops.push(StagedOp {
-            action: QueueAction::Install,
-            forge_mod_id: Some(dep.mod_id),
-            forge_version_id: Some(dep.version_id),
-            mod_name: dep.name.clone(),
-            metadata: dep_metadata,
-            item_type: "mod",
-            archive_path: dest,
-            source_url: dep_url.to_string(),
-        });
-    }
-
-    // Download main mod archive
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-    let mod_info = forge.get_mod(forge_mod_id, false).await?;
-    let slug = sanitize_slug(&mod_info.slug.unwrap_or_else(|| mod_name.to_string()));
-    let ext = archive_extension(download_url);
-    let dest =
-        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
-    forge.download_file(download_url, &dest).await?;
-    downloaded.push(dest.clone());
-
-    let update_metadata =
-        pins::metadata(&build_metadata(&version.version, None), forge_mod_id, &pins)?;
-
-    staged_ops.push(StagedOp {
-        action: QueueAction::Update,
-        forge_mod_id: Some(forge_mod_id),
-        forge_version_id: Some(version_id),
-        mod_name: mod_name.to_string(),
-        metadata: update_metadata,
-        item_type: "mod",
-        archive_path: dest,
-        source_url: download_url.to_string(),
-    });
-
-    // === INSERT PHASE ===
-    // All downloads succeeded. Batch-insert in a single SQLite transaction.
-    let artifacts = staged_ops
-        .iter()
-        .map(|op| op.archive_path.capture_artifact())
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let dep_count = staged_ops.len() - 1;
-    {
-        let db_guard = db.lock();
-        let tx = rusqlite::Transaction::new_unchecked(
-            db_guard.conn(),
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        for (op, artifact) in staged_ops.iter().zip(&artifacts) {
-            db_guard.insert_pending_op_captured(
-                &InsertPendingOp {
-                    origin: "web",
-                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                    action: op.action,
-                    forge_mod_id: op.forge_mod_id,
-                    forge_version_id: op.forge_version_id,
-                    mod_name: &op.mod_name,
-                    metadata: Some(&op.metadata),
-                    queued_by,
-                    item_type: op.item_type,
-                    forge_addon_id: None,
-                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                    source: "forge",
-                    source_url: Some(&op.source_url),
-                },
-                Some(artifact),
-            )?;
-        }
-        for (dep, version) in reused {
-            db_guard.link_pending_dependency(
-                dep,
-                version,
-                forge_mod_id,
-                crate::db::queue_review::ReviewPolicy::ReviewRequired,
-            )?;
-        }
-        tx.commit()?;
-    }
-
-    Ok(StageResult { dep_count })
+    .await;
+    cleanup_prepared(db, &downloaded);
+    result
 }
 
 // ── Stage + queue: addons ────────────────────────────────────────────
 
 /// Stage a Forge addon install/update — downloads the archive and queues the operation.
-/// Addons have no dependency resolution. Stores `parent_forge_mod_id` in metadata so
-/// `apply_addon_install` can find the parent mod at apply time without a Forge API call.
+/// Captures the selected add-on's prerequisite forest and exact installed parent;
+/// Apply and recovery use those frozen identities without a Forge API call.
 #[allow(clippy::too_many_arguments)]
 pub async fn stage_and_queue_addon(
     forge: &ForgeClient,
@@ -915,62 +890,96 @@ pub async fn stage_and_queue_addon(
     addon_name: &str,
     parent_forge_mod_id: i64,
     queued_by: Option<&str>,
-) -> Result<()> {
-    let queue_dir = dirs.queue_dir();
-    std::fs::create_dir_all(&queue_dir)?;
-
-    let addon = forge.get_addon(forge_addon_id, true).await?;
-    let versions = addon.versions.unwrap_or_default();
+) -> Result<stage::StageReceipt> {
+    let addon = forge.get_addon(forge_addon_id, false).await?;
+    anyhow::ensure!(
+        addon.mod_id == Some(parent_forge_mod_id),
+        "add-on belongs to a different parent"
+    );
+    let versions = forge.get_addon_versions(forge_addon_id).await?;
     let version = versions
         .iter()
         .find(|v| v.id == version_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("version {} not found for addon {}", version_id, addon_name)
-        })?;
-    let download_url = version.link.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "no download link for addon {} v{}",
-            addon_name,
-            version.version
+        .context("add-on version not found")?;
+    let url = version
+        .link
+        .as_deref()
+        .context("add-on has no download link")?;
+    let nodes = forge
+        .get_addon_dependencies(
+            &[(&forge_addon_id.to_string(), &version.version)],
+            &crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version,
         )
-    })?;
-
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-    let slug = sanitize_slug(addon.slug.as_deref().unwrap_or("addon"));
-    let ext = archive_extension(download_url);
-    let dest =
-        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{slug}.{ext}")))?;
-    forge.download_file(download_url, &dest).await?;
-
-    // Store parent_forge_mod_id, version, and mod_version_constraint in metadata
-    // so apply can find the parent mod without a Forge API call
-    let mut meta = serde_json::json!({
-        "version": version.version,
-        "parent_forge_mod_id": parent_forge_mod_id,
-    });
-    if let Some(ref constraint) = version.mod_version_constraint {
-        meta["mod_version_constraint"] = serde_json::Value::String(constraint.clone());
+        .await?;
+    let (graph, flat) = pins::capture_forest(&nodes)?;
+    let mut targets = serde_json::Map::new();
+    let mut prerequisites = Vec::new();
+    {
+        let db = db.lock();
+        for node in &flat {
+            let selected = node
+                .latest_compatible_version
+                .as_ref()
+                .context("missing selected version")?;
+            let installed = review::installed_mod(&db, node.id)?;
+            if let Some(old) = &installed {
+                anyhow::ensure!(
+                    old.forge_version_id == Some(selected.id) && old.version == selected.version,
+                    "installed prerequisite conflicts with selected add-on pin"
+                );
+            }
+            targets.insert(node.id.to_string(), serde_json::json!({"version_id":selected.id,"version":selected.version,"installed":installed}));
+            prerequisites.push(review::Prerequisite {
+                forge_mod_id: node.id,
+                version_id: selected.id,
+            });
+        }
     }
-    let metadata = meta.to_string();
-
-    let db_guard = db.lock();
-    db_guard.insert_pending_op(&InsertPendingOp {
-        origin: "web",
-        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-        action,
-        forge_mod_id: None,
-        forge_version_id: Some(version_id),
-        mod_name: addon_name,
-        metadata: Some(&metadata),
-        queued_by,
-        item_type: "addon",
-        forge_addon_id: Some(forge_addon_id),
-        archive_path: Some(dest.to_str().expect("valid UTF-8 path")),
-        source: "forge",
-        source_url: Some(download_url),
-    })?;
-
-    Ok(())
+    let mut metadata = serde_json::json!({
+        "version": version.version, "dependencies": prerequisites,
+        "dependency_graph": graph, "prerequisite_targets": targets, "parent_forge_mod_id": parent_forge_mod_id,
+        "mod_version_constraint": version.mod_version_constraint,
+    });
+    {
+        let db = db.lock();
+        let parent = review::installed_mod(&db, parent_forge_mod_id)?
+            .context("add-on parent is not installed")?;
+        if let Some(constraint) = &version.mod_version_constraint {
+            anyhow::ensure!(
+                crate::cli::common::version_satisfies_constraint(&parent.version, constraint),
+                "add-on version does not support installed parent"
+            );
+        }
+        if action == QueueAction::Update {
+            anyhow::ensure!(
+                review::installed_addon(&db, forge_addon_id)?
+                    .is_some_and(|old| old.parent_mod_id == Some(parent.local_id)),
+                "add-on installed parent differs"
+            );
+        }
+        metadata["parent_target"] = serde_json::to_value(parent)?;
+        if action == QueueAction::Update {
+            metadata["installed_target"] = serde_json::to_value(
+                review::installed_addon(&db, forge_addon_id)?.context("add-on is not installed")?,
+            )?;
+        }
+    }
+    sources::stage_other(
+        forge,
+        db,
+        dirs,
+        sources::OtherRequest {
+            action,
+            addon_id: Some(forge_addon_id),
+            version_id: Some(version_id),
+            name: addon_name,
+            url,
+            metadata,
+            queued_by,
+            mod_dependencies: flat,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

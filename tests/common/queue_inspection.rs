@@ -82,7 +82,7 @@ fn inspected_input(test: &str, input: Option<&str>, run: impl FnOnce()) {
     eprintln!("PRIVATE INSPECTION DOUBLE, not actual Podman");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
         .env("QUMA_OPERATOR_INSPECTION_CHILD", "1")
         .env("QUMA_OPERATOR_REQUEST_LOG", log)
         .env("DOCKER_HOST", format!("unix://{}", socket.display()));

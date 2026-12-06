@@ -6,14 +6,13 @@ use super::{users::PendingOperation, Database};
 
 /// Capture a regular, non-symlink archive once at the admission boundary.
 /// Rechecking these bytes under the execution guard remains mandatory.
-pub(crate) fn capture_artifact(path: &str) -> std::io::Result<(String, i64)> {
+pub(crate) fn capture_artifact(path: &str) -> std::io::Result<CapturedArtifact> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let captured = capture_open_artifact(&mut file)?;
-    Ok((captured.sha256, captured.size))
+    capture_open_artifact(&file)
 }
 
 /// Digest and identity belong to the same verified open-file hash interval.
@@ -24,25 +23,30 @@ pub(crate) struct CapturedArtifact {
 }
 
 /// Hash the very inode held by a preparation lease, not a separately opened path.
-pub(crate) fn capture_open_artifact(file: &mut std::fs::File) -> std::io::Result<CapturedArtifact> {
+pub(crate) fn capture_open_artifact(file: &std::fs::File) -> std::io::Result<CapturedArtifact> {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::FileExt;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(std::io::Error::other("artifact is not a regular file"));
     }
     let mut hash = Sha256::new();
-    let size = std::io::copy(file, &mut hash)?;
+    // Positional reads do not share/advance a cloned lease's file cursor.
+    let mut size = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let read = match file.read_at(&mut buffer, size) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        size += read as u64;
+    }
     let after = file.metadata()?;
-    if size != before.len()
-        || before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.len() != after.len()
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-    {
+    if size != before.len() || !same_file_version(&before, &after) {
         return Err(std::io::Error::other("artifact changed during capture"));
     }
     let size = i64::try_from(size).map_err(std::io::Error::other)?;
@@ -51,6 +55,31 @@ pub(crate) fn capture_open_artifact(file: &mut std::fs::File) -> std::io::Result
         size,
         identity: after,
     })
+}
+
+fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.is_file()
+        && b.is_file()
+        && a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+impl CapturedArtifact {
+    /// Cheap publication check; no reopening/re-hashing under the writer lock.
+    pub(crate) fn validate_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if !same_file_version(&self.identity, &std::fs::symlink_metadata(path)?) {
+            return Err(std::io::Error::other(
+                "prepared archive changed before publication",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Database {
@@ -133,7 +162,7 @@ impl Database {
                     eligible[index] = false;
                 }
             }
-            if let Some(deps) = metadata.get("dependencies") {
+            if let Some(deps) = crate::queue::pins::required(&metadata) {
                 eligible[index] &= self.resolve_queue_prerequisites(
                     deps,
                     &ops,

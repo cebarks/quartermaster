@@ -145,8 +145,7 @@ impl Database {
             let mut required_rows = Vec::new();
             for child in &selected {
                 let pin = item
-                    .prerequisites
-                    .as_ref()
+                    .required_prerequisites()
                     .context("unknown prerequisite set")?
                     .iter()
                     .any(|pin| {
@@ -261,7 +260,7 @@ impl Database {
             let item = items.get(&op.id).context("selected item missing")?.clone();
             let mut required_rows = Vec::new();
             for child in &selected {
-                let pin = item.prerequisites.as_ref().is_some_and(|pins| {
+                let pin = item.required_prerequisites().is_some_and(|pins| {
                     pins.iter().any(|pin| {
                         Some(pin.forge_mod_id) == child.forge_mod_id
                             && Some(pin.version_id) == child.forge_version_id
@@ -346,6 +345,7 @@ impl Database {
     /// One parent's edges, request publication, outcome and retirement are atomic.
     pub(crate) fn finalize_queue_claim(&self, claim: &Claim) -> Result<()> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        claim.item.validate_required_mods(self)?;
         if claim.item.item_type == "addon" {
             let addon = self
                 .get_addon_by_forge_id(claim.item.forge_addon_id.context("missing addon id")?)?
@@ -355,12 +355,52 @@ impl Database {
             {
                 bail!("addon target mismatch");
             }
+            let metadata: serde_json::Value = serde_json::from_str(&claim.item.metadata)?;
+            let parent = claim.item.addon_parent()?;
+            let parent_id = parent.forge_id.context("missing parent identity")?;
+            anyhow::ensure!(
+                addon.parent_mod_id == parent.local_id,
+                "addon parent changed"
+            );
+            anyhow::ensure!(
+                serde_json::to_value(crate::queue::review::installed_mod(self, parent_id)?)?
+                    == serde_json::to_value(Some(parent))?,
+                "addon parent state changed"
+            );
+            if let Some(pins) = &claim.item.prerequisites {
+                crate::queue::review::validate_addon_prerequisites(self, &metadata)?;
+                let mut resolved = Vec::new();
+                for pin in pins {
+                    let dependency = self
+                        .get_mod_by_forge_id(pin.forge_mod_id)?
+                        .context("add-on prerequisite missing")?;
+                    anyhow::ensure!(
+                        dependency.forge_version_id == Some(pin.version_id),
+                        "add-on prerequisite pin changed"
+                    );
+                    resolved.push((pin, dependency));
+                }
+                self.conn().execute(
+                    "DELETE FROM addon_dependencies WHERE addon_id=?1",
+                    [addon.id],
+                )?;
+                for (pin, dependency) in resolved {
+                    self.conn().execute("INSERT INTO addon_dependencies(addon_id,depends_on_mod_id,depends_on_forge_id,version_id,version) VALUES (?1,?2,?3,?4,?5)",
+                        rusqlite::params![addon.id,dependency.id,pin.forge_mod_id,pin.version_id,dependency.version])?;
+                }
+            }
+            // An automatic legacy operation with unknown evidence must not prune known relations.
             self.finish_claim_row(claim)?;
             tx.commit()?;
             return Ok(());
         }
         if claim.item.forge_mod_id.is_none() {
-            if claim.item.policy != super::queue_review::ReviewPolicy::CliAutomatic {
+            if claim.item.policy != super::queue_review::ReviewPolicy::CliAutomatic
+                && (!claim.item.installed_identity_known
+                    || claim.item.source != "url"
+                    || !(claim.item.subject_key.starts_with("mod:project:")
+                        || claim.item.subject_key.starts_with("mod:local:")))
+            {
                 bail!("unproven reviewed local identity");
             }
             // The executor proved the returned local ID against private file evidence.

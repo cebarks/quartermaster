@@ -5,7 +5,7 @@ pub mod headless_stats;
 pub mod logs;
 pub mod mods;
 pub mod notes;
-mod queue_admission;
+pub(crate) mod queue_admission;
 pub(crate) mod queue_claims;
 pub mod queue_review;
 pub mod raids;

@@ -33,6 +33,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/027_nonowning_queue_outcomes.sql"),
     include_str!("../../migrations/028_request_queue_links.sql"),
     include_str!("../../migrations/029_request_stage_feedback.sql"),
+    include_str!("../../migrations/030_staged_source_identity.sql"),
+    include_str!("../../migrations/031_addon_prerequisites.sql"),
+    include_str!("../../migrations/032_queue_requirement_ownership.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
@@ -79,6 +82,104 @@ pub(crate) mod tests {
             tx.commit().unwrap();
         }
         Database { conn }
+    }
+
+    fn legacy_graph_retirement(cross_policy: bool, independent: bool) {
+        use crate::db::{
+            queue_review::ReviewPolicy,
+            users::{InsertPendingOp, QueueAction},
+        };
+        let db = database_at_version(31);
+        let pin = |id| serde_json::json!({"forge_mod_id":id,"version_id":id*10});
+        let child=serde_json::json!({"version":"1.0","auto_dependency":!independent,"queued_for":[],"queued_for_addons":[7],"dependencies":[pin(30)]}).to_string();
+        let owner=serde_json::json!({"version":"1.0","parent_forge_mod_id":9,"dependencies":[pin(20),pin(30)]}).to_string();
+        let automatic_child=serde_json::json!({"version":"1.0","auto_dependency":true,"queued_for":[42],"dependencies":[pin(30)]}).to_string();
+        let automatic_root =
+            serde_json::json!({"version":"1.0","dependencies":[pin(40)]}).to_string();
+        let temp = tempfile::tempdir().unwrap();
+        let insert = |id, addon: bool, version, policy, meta: &str| {
+            let archive = temp.path().join(format!("{id}.zip"));
+            std::fs::write(&archive, b"legacy archive").unwrap();
+            db.insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: (!addon).then_some(id),
+                forge_addon_id: addon.then_some(id),
+                forge_version_id: Some(version),
+                mod_name: "Legacy",
+                metadata: Some(meta),
+                queued_by: None,
+                item_type: if addon { "addon" } else { "mod" },
+                archive_path: archive.to_str(),
+                source: "forge",
+                source_url: None,
+                origin: "web",
+                review_policy: policy,
+            })
+            .unwrap()
+        };
+        insert(
+            20,
+            false,
+            if cross_policy { 200 } else { 201 },
+            ReviewPolicy::ReviewRequired,
+            &child,
+        );
+        let root = insert(7, true, 70, ReviewPolicy::ReviewRequired, &owner);
+        if cross_policy {
+            insert(40, false, 400, ReviewPolicy::CliAutomatic, &automatic_child);
+            insert(42, false, 420, ReviewPolicy::CliAutomatic, &automatic_root);
+        }
+        let before = format!("{:?}", db.list_pending_ops().unwrap());
+        run_migrations(db.conn()).unwrap();
+        assert_eq!(
+            format!("{:?}", db.list_pending_ops().unwrap()),
+            before,
+            "migration must not rewrite legacy decisions"
+        );
+        db.cancel_pending_tree(root)
+            .expect("legacy conflicts must not prevent retiring an owner and its exclusive child");
+        let remaining = db.list_pending_ops().unwrap();
+        assert_eq!(
+            remaining.len(),
+            usize::from(independent) + if cross_policy { 2 } else { 0 }
+        );
+        assert!(remaining
+            .iter()
+            .all(|p| p.forge_mod_id == Some(20) || p.review_policy == ReviewPolicy::CliAutomatic));
+        if independent {
+            let child = remaining
+                .iter()
+                .find(|p| p.forge_mod_id == Some(20))
+                .unwrap();
+            let mut meta: serde_json::Value =
+                serde_json::from_str(child.metadata.as_ref().unwrap()).unwrap();
+            assert_eq!(meta["queued_for_addons"], serde_json::json!([]));
+            assert_eq!(meta["dependencies"], serde_json::json!([pin(30)]));
+            assert_eq!(
+                std::fs::read(child.archive_path.as_ref().unwrap()).unwrap(),
+                b"legacy archive"
+            );
+            if cross_policy {
+                meta["queued_for_addons"] = serde_json::json!([8]);
+                assert!(db.update_pending_op_metadata(child.id,&meta.to_string()).is_err(),"retirement exception must not admit new ownership into a conflicting legacy graph");
+                assert_eq!(
+                    format!("{:?}", db.list_pending_ops().unwrap()),
+                    format!("{remaining:?}")
+                );
+            }
+        }
+    }
+    #[test]
+    fn workbench_mixed_fix1_legacy_policy_retirement() {
+        for independent in [false, true] {
+            legacy_graph_retirement(true, independent);
+        }
+    }
+    #[test]
+    fn workbench_mixed_fix1_legacy_pin_retirement() {
+        for independent in [false, true] {
+            legacy_graph_retirement(false, independent);
+        }
     }
 
     #[test]

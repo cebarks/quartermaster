@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/queue_inspection.rs"]
+mod queue_inspection;
 
 use actix_web::http::StatusCode;
 use common::TestAppBuilder;
@@ -217,14 +219,29 @@ async fn install_mod_requires_capability() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
-#[actix_web::test]
-async fn svm_update_refreshes_selected_preset() {
+#[test]
+fn svm_update_refreshes_selected_preset() {
+    queue_inspection::inspected("svm_update_refreshes_selected_preset", || {
+        actix_web::rt::System::new().block_on(svm_update_stage_then_apply());
+    });
+}
+
+async fn svm_update_stage_then_apply() {
     use std::io::{Cursor, Write};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     let forge_id = spt_quartermaster::svm::SVM_FORGE_ID;
+    Mock::given(method("GET"))
+        .and(path(format!("/mod/{forge_id}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":{"id":forge_id,"name":"SVM","slug":"svm"}}),
+            ),
+        )
+        .mount(&server)
+        .await;
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
     for (name, data) in [
@@ -261,6 +278,7 @@ async fn svm_update_refreshes_selected_preset() {
     let mut app = TestAppBuilder::new()
         .with_user("admin", "pass", "admin")
         .with_mod(forge_id, "SVM", "2.2")
+        .with_managed_container("stopped")
         .with_mock_server(server)
         .build()
         .await;
@@ -303,20 +321,29 @@ async fn svm_update_refreshes_selected_preset() {
         )
         .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let tasks = app.app_state.tasks.task_views();
-            if let Some(task) = tasks.first() {
-                if !task.is_running {
-                    assert!(task.message.contains("successfully"), "{}", task.message);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("update did not finish");
+    assert_eq!(app.db.lock().get_mod(id).unwrap().unwrap().version, "2.2");
+    assert_eq!(
+        app.app_state
+            .svm
+            .read()
+            .as_ref()
+            .unwrap()
+            .active_preset_name(),
+        ""
+    );
+    let batch = spt_quartermaster::queue::review::review(
+        &app.db.lock(),
+        spt_quartermaster::queue::review::ReviewScope::Protected,
+    )
+    .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    let response = app
+        .post_form(
+            "/quma/queue/apply",
+            &format!("csrf_token={csrf}&scope=protected&digest={}", batch.digest),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         app.app_state
             .svm
@@ -332,8 +359,14 @@ async fn svm_update_refreshes_selected_preset() {
     );
 }
 
-#[actix_web::test]
-async fn url_install_and_remove_refresh_svm_navigation() {
+#[test]
+fn url_install_and_remove_refresh_svm_navigation() {
+    queue_inspection::inspected("url_install_and_remove_refresh_svm_navigation", || {
+        actix_web::rt::System::new().block_on(url_install_stage_then_apply());
+    });
+}
+
+async fn url_install_stage_then_apply() {
     use std::io::{Cursor, Write};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -364,6 +397,7 @@ async fn url_install_and_remove_refresh_svm_navigation() {
     let mut app = TestAppBuilder::new()
         .with_user("admin", "pass", "admin")
         .with_nested_layout()
+        .with_managed_container("stopped")
         .with_mock_server(server)
         .build()
         .await;
@@ -376,19 +410,26 @@ async fn url_install_and_remove_refresh_svm_navigation() {
         )
         .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(task) = app.app_state.tasks.task_views().first() {
-                if !task.is_running {
-                    assert!(task.message.contains("installed"), "{}", task.message);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("URL install did not finish");
+    assert!(app.app_state.svm.read().is_none());
+    assert!(app
+        .db
+        .lock()
+        .get_mod_by_name_or_slug("SVM")
+        .unwrap()
+        .is_none());
+    let batch = spt_quartermaster::queue::review::review(
+        &app.db.lock(),
+        spt_quartermaster::queue::review::ReviewScope::Protected,
+    )
+    .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    let response = app
+        .post_form(
+            "/quma/queue/apply",
+            &format!("csrf_token={csrf}&scope=protected&digest={}", batch.digest),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(
         app.app_state.svm.read().is_some(),
         "SVM was not detected after URL install"

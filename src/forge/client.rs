@@ -32,15 +32,6 @@ enum DependencyData {
     Flat(Vec<DependencyNode>),
 }
 
-impl DependencyData {
-    fn into_nodes(self) -> Vec<DependencyNode> {
-        match self {
-            Self::Groups(groups) => groups.into_values().flatten().collect(),
-            Self::Flat(nodes) => nodes,
-        }
-    }
-}
-
 fn format_id_version_pairs(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -271,6 +262,21 @@ impl ForgeClient {
         mods: &[(&str, &str)],
         spt_version: &str,
     ) -> Result<Vec<DependencyNode>> {
+        Ok(self
+            .get_dependency_groups(mods, spt_version)
+            .await?
+            .into_values()
+            .flatten()
+            .collect())
+    }
+
+    /// Preserve ownership by exact requested pair. A flat legacy response has
+    /// no root association and is usable only when one pair was requested.
+    pub async fn get_dependency_groups(
+        &self,
+        mods: &[(&str, &str)],
+        spt_version: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<DependencyNode>>> {
         let url = format!("{}/mods/dependencies", self.base_url);
         let mods_param = format_id_version_pairs(mods);
         let req = self
@@ -280,18 +286,22 @@ impl ForgeClient {
         let data = self
             .fetch_and_parse::<DependencyData>(req, "get_dependencies")
             .await?;
-        if let DependencyData::Groups(groups) = &data {
-            let requested: std::collections::BTreeSet<_> = mods
-                .iter()
-                .map(|(id, version)| format!("{id}:{version}"))
-                .collect();
-            if groups.len() != requested.len()
-                || !requested.iter().all(|key| groups.contains_key(key))
+        let requested: std::collections::BTreeSet<_> = mods
+            .iter()
+            .map(|(id, version)| format!("{id}:{version}"))
+            .collect();
+        match data {
+            DependencyData::Groups(groups)
+                if groups.len() == requested.len()
+                    && requested.iter().all(|key| groups.contains_key(key)) =>
             {
-                anyhow::bail!("incomplete or unexpected dependency response groups");
+                Ok(groups)
             }
+            DependencyData::Flat(nodes) if mods.len() == 1 => Ok(std::collections::BTreeMap::from(
+                [(format!("{}:{}", mods[0].0, mods[0].1), nodes)],
+            )),
+            _ => anyhow::bail!("incomplete, unexpected or ambiguous dependency response groups"),
         }
-        Ok(data.into_nodes())
     }
 
     /// Check for available updates for the given mods.
@@ -352,7 +362,8 @@ impl ForgeClient {
         self.fetch_all_pages(req, "get_addon_versions").await
     }
 
-    #[allow(dead_code)] // used in Task 4
+    /// Select each exact queried add-on group; an omitted group is unresolved, not empty.
+    /// Legacy flat trees are unambiguous only for a single queried add-on version.
     pub async fn get_addon_dependencies(
         &self,
         addons: &[(&str, &str)],
@@ -364,10 +375,26 @@ impl ForgeClient {
             ("addons", addons_param.as_str()),
             ("spt_version", spt_version),
         ]);
-        Ok(self
+        match self
             .fetch_and_parse::<DependencyData>(req, "get_addon_dependencies")
             .await?
-            .into_nodes())
+        {
+            DependencyData::Groups(mut groups) => {
+                let mut nodes = Vec::new();
+                for (id, version) in addons {
+                    nodes.extend(
+                        groups
+                            .remove(&format!("{id}:{version}"))
+                            .context("add-on dependency response omitted the queried version")?,
+                    );
+                }
+                Ok(nodes)
+            }
+            DependencyData::Flat(nodes) if addons.len() == 1 => Ok(nodes),
+            DependencyData::Flat(_) => {
+                anyhow::bail!("legacy add-on dependency response is ambiguous for multiple targets")
+            }
+        }
     }
 
     /// Get all known SPT versions with mod counts and release links.

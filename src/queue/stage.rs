@@ -1,6 +1,9 @@
 //! Short, atomic publication of privately prepared Forge installs.
 
 #[cfg(test)]
+mod new_artifacts_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn fix2_f2_hash_interval_identity_cannot_be_rebaselined() {
@@ -39,9 +42,9 @@ mod tests {
         healthy.validate(&db).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         file.try_lock_shared().unwrap();
-        let mut lease = crate::queue::ArchiveLease(file);
+        let lease = crate::queue::ArchiveLease(file);
         let verified_mtime = lease.metadata().unwrap().modified().unwrap();
-        let captured = crate::db::queue_review::capture_open_artifact(&mut lease).unwrap();
+        let captured = crate::db::queue_review::capture_open_artifact(&lease).unwrap();
         // Natural boundary: hashing finished, but the capture has not yet been
         // packaged for admission. Advisory ownership does not freeze bytes.
         let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -89,6 +92,8 @@ mod tests {
                 mod_name: id.to_string(),
                 metadata: metadata.into(),
                 item_type: "mod",
+                forge_addon_id: None,
+                source: "forge",
                 archive_path: archive,
                 source_url: format!("https://example.invalid/{id}"),
             });
@@ -121,12 +126,12 @@ use crate::db::{
     Database,
 };
 
-/// Prepared review-required Forge installs; policy is fixed by this producer.
+/// Prepared review-required installs and updates; policy is fixed by this producer.
 /// Artifacts remain leased until the caller finishes admission and cleanup.
 /// Construction is private: callers cannot substitute uncaptured artifact evidence.
 pub struct StageDraft {
     pub(super) ops: Vec<StagedOp>,
-    pub(super) artifacts: Vec<(String, i64)>,
+    pub(super) artifacts: Vec<crate::db::queue_review::CapturedArtifact>,
     pub(super) reused: Vec<PreparedReuse>,
     pub(super) retained_root: Option<PreparedReuse>,
     pub(super) queued_by: Option<String>,
@@ -143,7 +148,7 @@ impl StageDraft {
 pub(crate) struct PreparedReuse {
     pub(crate) op: PendingOperation,
     _lease: super::ArchiveLease,
-    identity: std::fs::Metadata,
+    captured: crate::db::queue_review::CapturedArtifact,
 }
 
 impl PreparedReuse {
@@ -153,17 +158,31 @@ impl PreparedReuse {
         version: &str,
         expected: &str,
     ) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        if op.action != QueueAction::Install
+        Self::capture_target(op, QueueAction::Install, version_id, version, expected)
+    }
+
+    pub(crate) fn capture_target(
+        op: PendingOperation,
+        action: QueueAction,
+        version_id: i64,
+        version: &str,
+        expected: &str,
+    ) -> Result<Self> {
+        if op.action != action
             || op.item_type != "mod"
             || op.source != "forge"
             || op.forge_version_id != Some(version_id)
             || super::extract_version_from_metadata(op.metadata.as_deref()).as_deref()
                 != Some(version)
-            || dependencies(op.metadata.as_deref())? != dependencies(Some(expected))?
+            || dependency_evidence(op.metadata.as_deref())? != dependency_evidence(Some(expected))?
         {
             bail!("queued prerequisite has incompatible target or dependency evidence");
         }
+        Self::capture_archive(op)
+    }
+
+    pub(crate) fn capture_archive(op: PendingOperation) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = op
             .archive_path
             .as_deref()
@@ -175,8 +194,8 @@ impl PreparedReuse {
         lease
             .try_lock_shared()
             .context("reused archive is still being prepared")?;
-        let mut lease = super::ArchiveLease(lease);
-        let captured = crate::db::queue_review::capture_open_artifact(&mut lease)?;
+        let lease = super::ArchiveLease(lease);
+        let captured = crate::db::queue_review::capture_open_artifact(&lease)?;
         Self::from_capture(op, lease, captured)
     }
 
@@ -193,12 +212,11 @@ impl PreparedReuse {
         Ok(Self {
             op,
             _lease: lease,
-            identity: captured.identity,
+            captured,
         })
     }
 
     pub(crate) fn validate(&self, db: &Database) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let old = &self.op;
         db.pending_for_policy(&old.subject_key, old.action, old.review_policy)?;
         let current = db
@@ -206,7 +224,8 @@ impl PreparedReuse {
             .into_iter()
             .find(|op| op.id == old.id)
             .context("prepared prerequisite disappeared")?;
-        if current.subject_key != old.subject_key
+        if current.mod_name != old.mod_name
+            || current.subject_key != old.subject_key
             || current.action != old.action
             || current.review_policy != old.review_policy
             || current.origin != old.origin
@@ -223,20 +242,9 @@ impl PreparedReuse {
         {
             bail!("prepared prerequisite changed before admission");
         }
-        let now =
-            std::fs::symlink_metadata(old.archive_path.as_deref().context("missing archive")?)?;
-        let then = &self.identity;
-        if !now.is_file()
-            || now.dev() != then.dev()
-            || now.ino() != then.ino()
-            || now.len() != then.len()
-            || now.mtime() != then.mtime()
-            || now.mtime_nsec() != then.mtime_nsec()
-            || now.ctime() != then.ctime()
-            || now.ctime_nsec() != then.ctime_nsec()
-        {
-            bail!("prepared prerequisite archive changed before admission");
-        }
+        self.captured.validate_path(std::path::Path::new(
+            old.archive_path.as_deref().context("missing archive")?,
+        ))?;
         Ok(())
     }
 }
@@ -245,6 +253,7 @@ fn immutable_metadata(raw: Option<&str>) -> Result<serde_json::Value> {
     let mut metadata: serde_json::Value = serde_json::from_str(raw.context("missing metadata")?)?;
     let object = metadata.as_object_mut().context("invalid metadata")?;
     object.remove("queued_for");
+    object.remove("queued_for_addons");
     object.remove("auto_dependency");
     Ok(metadata)
 }
@@ -289,6 +298,8 @@ pub struct StageReceipt {
     pub linked: bool,
     pub inserted: usize,
     pub target_state: TargetState,
+    pub version_id: Option<i64>,
+    pub version: String,
 }
 
 /// Resolve an already-installed target without fetching unused archive bytes.
@@ -331,6 +342,8 @@ pub(super) fn commit_if_installed(
         linked: false,
         inserted: 0,
         target_state: TargetState::AlreadyInstalled,
+        version_id: Some(target.id),
+        version: target.version.clone(),
     }))
 }
 
@@ -343,6 +356,12 @@ pub fn commit_staged(
 ) -> Result<StageReceipt> {
     let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
     let root = draft.ops.last().context("empty prepared draft")?;
+    if root.source != "forge" || root.item_type != "mod" {
+        anyhow::ensure!(request.is_none(), "requests require Forge mod targets");
+        let receipt = super::sources::commit_other(db, draft)?;
+        tx.commit()?;
+        return Ok(receipt);
+    }
     let forge_id = root.forge_mod_id.context("missing root identity")?;
     let version_id = root.forge_version_id.context("missing root pin")?;
     let version =
@@ -354,7 +373,18 @@ pub fn commit_staged(
     if let Some(retained) = &draft.retained_root {
         retained.validate(db)?;
     }
-    if let Some(installed) = db.get_mod_by_forge_id(forge_id)? {
+    if root.action == QueueAction::Update {
+        let metadata: serde_json::Value = serde_json::from_str(&root.metadata)?;
+        let current =
+            super::review::installed_mod(db, forge_id)?.context("update target disappeared")?;
+        if metadata.get("installed_target") != Some(&serde_json::to_value(current)?) {
+            bail!("installed update target changed during preparation");
+        }
+    }
+    if let Some(installed) = db
+        .get_mod_by_forge_id(forge_id)?
+        .filter(|_| root.action == QueueAction::Install)
+    {
         if installed.forge_version_id != Some(version_id) || installed.version != version {
             return Err(StageFailure::InstalledMismatch.into());
         }
@@ -377,6 +407,8 @@ pub fn commit_staged(
             linked: false,
             inserted: 0,
             target_state: TargetState::AlreadyInstalled,
+            version_id: Some(version_id),
+            version,
         });
     }
     validate_prerequisites(db, draft)?;
@@ -443,10 +475,12 @@ pub fn commit_staged(
         linked: existing.is_some(),
         inserted,
         target_state: TargetState::AwaitingInstallation,
+        version_id: Some(version_id),
+        version,
     })
 }
 
-fn validate_prerequisites(db: &Database, draft: &StageDraft) -> Result<()> {
+pub(super) fn validate_prerequisites(db: &Database, draft: &StageDraft) -> Result<()> {
     for metadata in draft.ops.iter().map(|op| op.metadata.as_str()).chain(
         draft
             .reused
@@ -454,7 +488,7 @@ fn validate_prerequisites(db: &Database, draft: &StageDraft) -> Result<()> {
             .filter_map(|reused| reused.op.metadata.as_deref()),
     ) {
         let pins: Vec<super::review::Prerequisite> =
-            serde_json::from_value(dependencies(Some(metadata))?)?;
+            serde_json::from_value(dependency_evidence(Some(metadata))?.1)?;
         for pin in pins {
             let subject = format!("mod:forge:{}", pin.forge_mod_id);
             db.pending_for_policy(&subject, QueueAction::Install, ReviewPolicy::ReviewRequired)?;
@@ -463,8 +497,7 @@ fn validate_prerequisites(db: &Database, draft: &StageDraft) -> Result<()> {
                 .into_iter()
                 .filter(|op| op.subject_key == subject)
             {
-                if op.action != QueueAction::Install || op.forge_version_id != Some(pin.version_id)
-                {
+                if op.action == QueueAction::Remove || op.forge_version_id != Some(pin.version_id) {
                     bail!("prerequisite has conflicting pending work");
                 }
             }
@@ -486,13 +519,18 @@ fn validate_prerequisites(db: &Database, draft: &StageDraft) -> Result<()> {
     Ok(())
 }
 
-fn dependencies(metadata: Option<&str>) -> Result<serde_json::Value> {
+fn dependency_evidence(metadata: Option<&str>) -> Result<(serde_json::Value, serde_json::Value)> {
     let value: serde_json::Value = serde_json::from_str(metadata.context("missing metadata")?)?;
-    value
+    let direct = value
         .get("dependencies")
         .filter(|v| v.is_array())
         .cloned()
-        .context("unknown dependency evidence")
+        .context("unknown direct dependency evidence")?;
+    let required = super::pins::required(&value)
+        .filter(|v| v.is_array())
+        .cloned()
+        .context("unknown dependency footprint")?;
+    Ok((direct, required))
 }
 
 fn compatible_pending(db: &Database, op: &StagedOp) -> Result<Option<PendingOperation>> {
@@ -513,7 +551,8 @@ fn compatible_pending(db: &Database, op: &StagedOp) -> Result<Option<PendingOper
             || old.source_url.as_deref() != Some(&op.source_url)
             || super::extract_version_from_metadata(old.metadata.as_deref())
                 != super::extract_version_from_metadata(Some(&op.metadata))
-            || dependencies(old.metadata.as_deref())? != dependencies(Some(&op.metadata))?
+            || dependency_evidence(old.metadata.as_deref())?
+                != dependency_evidence(Some(&op.metadata))?
         {
             bail!("queued subject has incompatible target or evidence");
         }

@@ -237,7 +237,7 @@ pub async fn run_deps(apply: bool, ctx: &CliContext) -> Result<()> {
             total_edges += edge_count as u64;
 
             if apply {
-                crate::cli::install::record_dependency_edges_from_tree(&ctx.db, m.id, &dep_nodes);
+                crate::cli::install::record_dependency_edges_from_tree(&ctx.db, m.id, &dep_nodes)?;
             }
         }
     }

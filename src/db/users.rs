@@ -482,11 +482,34 @@ impl Database {
     pub(crate) fn insert_pending_op_captured(
         &self,
         op: &InsertPendingOp<'_>,
-        artifact: Option<&(String, i64)>,
+        artifact: Option<&super::queue_review::CapturedArtifact>,
     ) -> rusqlite::Result<i64> {
-        match self.conn.execute(
-            "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id, mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, artifact_sha256, artifact_size)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        let subject = super::queue_admission::staged_subject(op)?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| {
+                rusqlite::Transaction::new_unchecked(
+                    &self.conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+            })
+            .transpose()?;
+        let invalid = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+        match (op.archive_path, artifact) {
+            (Some(path), Some(captured)) => captured
+                .validate_path(std::path::Path::new(path))
+                .map_err(invalid)?,
+            (None, None) => {}
+            _ => {
+                return Err(invalid(std::io::Error::other(
+                    "archive path and captured evidence disagree",
+                )))
+            }
+        }
+        let inserted=match self.conn.execute(
+            "INSERT INTO pending_operations (action, forge_mod_id, forge_version_id, mod_name, metadata, queued_by, item_type, forge_addon_id, archive_path, source, source_url, origin, review_policy, artifact_sha256, artifact_size, subject_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 op.action.as_str(),
                 op.forge_mod_id,
@@ -501,8 +524,9 @@ impl Database {
                 op.source_url,
                 op.origin,
                 op.review_policy.as_str(),
-                artifact.map(|(sha, _)| sha),
-                artifact.map(|(_, size)| size),
+                artifact.map(|captured| &captured.sha256),
+                artifact.map(|captured| captured.size),
+                subject,
             ],
         ) {
             Ok(_) => Ok(self.conn.last_insert_rowid()),
@@ -515,7 +539,11 @@ impl Database {
                 ))
             }
             Err(e) => Err(e),
+        }?;
+        if let Some(tx) = tx {
+            tx.commit()?;
         }
+        Ok(inserted)
     }
 
     #[allow(dead_code)] // Observational query, not authorization for producer reuse.

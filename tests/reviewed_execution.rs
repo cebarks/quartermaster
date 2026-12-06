@@ -29,6 +29,77 @@ fn archive(root: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathB
     path
 }
 
+// Build actual schema-31 data, then let Database::open perform the real upgrade.
+// No live guard is disabled to manufacture an incompatible current admission.
+fn seed_legacy_prerequisite_conflict(dirs: &QumaDirs) {
+    use sha2::{Digest, Sha256};
+    let conn = rusqlite::Connection::open(dirs.db_path()).unwrap();
+    let mut scripts: Vec<_> =
+        std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+    scripts.sort();
+    assert!(scripts.len() >= 31);
+    for (i, path) in scripts.iter().take(31).enumerate() {
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("{:03}_", i + 1)));
+        conn.execute_batch(&std::fs::read_to_string(path).unwrap())
+            .unwrap();
+        conn.pragma_update(None, "user_version", (i + 1) as i32)
+            .unwrap();
+    }
+    let file = "SPT/user/mods/mod-1/payload";
+    let live = dirs.mod_overlay().join(file);
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    std::fs::write(&live, b"version 1").unwrap();
+    conn.execute("INSERT INTO installed_mods(id,forge_mod_id,forge_version_id,name,version,source) VALUES(1,1,1,'Fixture','1','forge')",[]).unwrap();
+    conn.execute(
+        "INSERT INTO installed_files(mod_id,file_path,file_hash,file_size) VALUES(1,?1,?2,9)",
+        rusqlite::params![
+            file,
+            format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"version 1"))
+        ],
+    )
+    .unwrap();
+    for (row, id, action, version, deps) in [
+        (
+            2,
+            2,
+            "install",
+            1,
+            serde_json::json!([{"forge_mod_id":1,"version_id":1}]),
+        ),
+        (3, 1, "update", 2, serde_json::json!([])),
+    ] {
+        let path = archive(
+            &dirs.root,
+            &format!("mod-{id}"),
+            format!("version {version}").as_bytes(),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let meta =
+            serde_json::json!({"version":version.to_string(),"dependencies":deps}).to_string();
+        conn.execute("INSERT INTO pending_operations(id,action,forge_mod_id,forge_version_id,mod_name,metadata,archive_path,artifact_sha256,artifact_size,origin,review_policy,source,item_type) VALUES(?1,?2,?3,?4,'Fixture',?5,?6,?7,?8,'web','review_required','forge','mod')",rusqlite::params![row,action,id,version,meta,path.to_str().unwrap(),format!("{:x}",Sha256::digest(&bytes)),bytes.len() as i64]).unwrap();
+    }
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap(),
+        31
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pending_operations", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     dirs: QumaDirs,
@@ -38,10 +109,16 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_legacy_conflict(false)
+    }
+    fn new_with_legacy_conflict(legacy: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_legacy(root.path().into());
         std::fs::create_dir_all(root.path().join("SPT")).unwrap();
         std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
+        if legacy {
+            seed_legacy_prerequisite_conflict(&dirs);
+        }
         let db = Arc::new(Mutex::new(Database::open(&dirs.db_path()).unwrap()));
         Self {
             _root: root,
@@ -55,32 +132,37 @@ impl Fixture {
         }
     }
     fn stage(&self, id: i64, action: QueueAction, version: i64, deps: serde_json::Value) -> i64 {
+        self.try_stage(id, action, version, deps).unwrap()
+    }
+    fn try_stage(
+        &self,
+        id: i64,
+        action: QueueAction,
+        version: i64,
+        deps: serde_json::Value,
+    ) -> rusqlite::Result<i64> {
         let path = archive(
             &self.dirs.root,
             &format!("mod-{id}"),
             format!("version {version}").as_bytes(),
         );
-        self.db
-            .lock()
-            .insert_pending_op(&InsertPendingOp {
-                action,
-                forge_mod_id: Some(id),
-                forge_version_id: Some(version),
-                mod_name: "Fixture",
-                metadata: Some(
-                    &serde_json::json!({"version":version.to_string(),"dependencies":deps})
-                        .to_string(),
-                ),
-                queued_by: None,
-                item_type: "mod",
-                forge_addon_id: None,
-                archive_path: path.to_str(),
-                source: "forge",
-                source_url: None,
-                origin: "web",
-                review_policy: ReviewPolicy::ReviewRequired,
-            })
-            .unwrap()
+        self.db.lock().insert_pending_op(&InsertPendingOp {
+            action,
+            forge_mod_id: Some(id),
+            forge_version_id: Some(version),
+            mod_name: "Fixture",
+            metadata: Some(
+                &serde_json::json!({"version":version.to_string(),"dependencies":deps}).to_string(),
+            ),
+            queued_by: None,
+            item_type: "mod",
+            forge_addon_id: None,
+            archive_path: path.to_str(),
+            source: "forge",
+            source_url: None,
+            origin: "web",
+            review_policy: ReviewPolicy::ReviewRequired,
+        })
     }
 }
 
@@ -941,6 +1023,61 @@ fn reviewed_queue_partial_failure() {
 }
 
 #[test]
+fn workbench_mixed_fix1_new_pin_conflict_preserves_old_graph() {
+    inspected(
+        "workbench_mixed_fix1_new_pin_conflict_preserves_old_graph",
+        || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mgr = spt_quartermaster::container::ContainerManager::new(1).unwrap();
+                let f = Fixture::new();
+                f.stage(1, QueueAction::Install, 1, serde_json::json!([]));
+                assert_eq!(
+                    f.apply(Some(&mgr), f.digest()).await.unwrap().applied.len(),
+                    1
+                );
+                let parent = f.stage(
+                    2,
+                    QueueAction::Install,
+                    1,
+                    serde_json::json!([{"forge_mod_id":1,"version_id":1}]),
+                );
+                let rows = f.db.lock().list_pending_ops().unwrap();
+                let bytes = std::fs::read(rows[0].archive_path.as_ref().unwrap()).unwrap();
+                assert!(f
+                    .try_stage(1, QueueAction::Update, 2, serde_json::json!([]))
+                    .is_err());
+                assert_eq!(
+                    format!("{:?}", f.db.lock().list_pending_ops().unwrap()),
+                    format!("{rows:?}")
+                );
+                assert_eq!(
+                    std::fs::read(rows[0].archive_path.as_ref().unwrap()).unwrap(),
+                    bytes
+                );
+                let batch = review(&f.db.lock(), ReviewScope::Protected).unwrap();
+                assert!(batch
+                    .items
+                    .iter()
+                    .any(|i| i.row_id == parent && i.blocked_reason.is_none()));
+                assert_eq!(
+                    f.apply(Some(&mgr), batch.digest)
+                        .await
+                        .unwrap()
+                        .applied
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    f.db.lock().get_mod_by_forge_id(1).unwrap().unwrap().version,
+                    "1"
+                );
+                assert!(f.db.lock().get_mod_by_forge_id(2).unwrap().is_some());
+            })
+        },
+    );
+}
+
+#[test]
 fn reviewed_queue_pending_prerequisite_overrides_installed_pin() {
     inspected(
         "reviewed_queue_pending_prerequisite_overrides_installed_pin",
@@ -948,10 +1085,17 @@ fn reviewed_queue_pending_prerequisite_overrides_installed_pin() {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
         let mgr=spt_quartermaster::container::ContainerManager::new(1).unwrap();
         for target in [1,2] {
-            let f=Fixture::new(); f.stage(1,QueueAction::Install,1,serde_json::json!([]));
-            assert_eq!(f.apply(Some(&mgr),f.digest()).await.unwrap().applied.len(),1);
-            let parent=f.stage(2,QueueAction::Install,1,serde_json::json!([{ "forge_mod_id":1,"version_id":1 }]));
-            let dependency=f.stage(1,QueueAction::Update,target,serde_json::json!([]));
+            let (f,parent,dependency)=if target==1 {
+                let f=Fixture::new(); f.stage(1,QueueAction::Install,1,serde_json::json!([]));
+                assert_eq!(f.apply(Some(&mgr),f.digest()).await.unwrap().applied.len(),1);
+                let parent=f.stage(2,QueueAction::Install,1,serde_json::json!([{ "forge_mod_id":1,"version_id":1 }]));
+                let dependency=f.stage(1,QueueAction::Update,target,serde_json::json!([]));
+                (f,parent,dependency)
+            } else {
+                let f=Fixture::new_with_legacy_conflict(true);
+                assert_eq!(f.db.lock().conn().pragma_query_value(None,"user_version",|r|r.get::<_,i32>(0)).unwrap(),32);
+                (f,2,3)
+            };
             let batch=review(&f.db.lock(),ReviewScope::Protected).unwrap();
             if target==1 {
                 let eligible:Vec<_>=batch.items.iter().filter(|i|i.blocked_reason.is_none()).map(|i|i.row_id).collect();

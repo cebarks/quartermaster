@@ -510,6 +510,46 @@ fn reviewed_queue_automatic_selection_excludes_protected_prerequisite_closure() 
 }
 
 #[test]
+fn workbench_mixed_fix1_opaque_requirement_shapes_stay_blocked() {
+    let db = Database::open_in_memory().unwrap();
+    for (id, metadata) in [
+        (10, r#"{"version":"1","dependencies":"unknown"}"#),
+        (20, r#"{"version":"1","dependencies":["unknown",7,null]}"#),
+        (
+            30,
+            r#"{"version":"1","dependency_footprint":"unknown","dependencies":[{"forge_mod_id":999,"version_id":1}]}"#,
+        ),
+    ] {
+        let row = pending(&db, "install", id, "cli_automatic").unwrap();
+        db.update_pending_op_metadata(row, metadata).unwrap();
+        assert_eq!(
+            db.list_pending_ops()
+                .unwrap()
+                .into_iter()
+                .find(|op| op.id == row)
+                .unwrap()
+                .metadata
+                .as_deref(),
+            Some(metadata)
+        );
+    }
+    let independent = pending(&db, "install", 100, "cli_automatic").unwrap();
+    assert_eq!(
+        db.list_automatic_pending_ops()
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![independent]
+    );
+    assert!(
+        pending(&db, "update", 999, "cli_automatic").is_err(),
+        "known direct pins survive opaque footprint metadata"
+    );
+    assert_eq!(db.list_pending_ops().unwrap().len(), 4);
+}
+
+#[test]
 fn reviewed_queue_automatic_selection_rejects_unknown_prerequisites() {
     let db = Database::open_in_memory().unwrap();
     let unknown = pending(&db, "install", 10, "cli_automatic").unwrap();

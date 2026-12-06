@@ -4,7 +4,68 @@ use crate::forge::models::DependencyNode;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 
-type Pins = BTreeMap<i64, Vec<Prerequisite>>;
+pub(super) type Pins = BTreeMap<i64, Vec<Prerequisite>>;
+
+/// An add-on response is a forest of mods, never a node in the mod ID namespace.
+/// Keep each mod's outgoing pins and a shallow node list, including installed nodes.
+pub(super) fn capture_forest(nodes: &[DependencyNode]) -> Result<(Pins, Vec<DependencyNode>)> {
+    let mut pins = Pins::new();
+    let mut flat = BTreeMap::new();
+    for node in nodes {
+        let version = node
+            .latest_compatible_version
+            .as_ref()
+            .context("missing selected dependency version")?;
+        for (id, edges) in capture(node.id, version.id, std::slice::from_ref(node))? {
+            if pins
+                .insert(id, edges.clone())
+                .is_some_and(|old| old != edges)
+            {
+                bail!("conflicting nested dependency graph for {id}");
+            }
+        }
+        flatten(node, &mut flat)?;
+    }
+    Ok((pins, flat.into_values().collect()))
+}
+
+fn flatten(node: &DependencyNode, flat: &mut BTreeMap<i64, DependencyNode>) -> Result<()> {
+    let version = node
+        .latest_compatible_version
+        .as_ref()
+        .context("missing selected dependency version")?;
+    anyhow::ensure!(
+        !version.version.is_empty(),
+        "missing selected dependency version label"
+    );
+    if let Some(old) = flat.get(&node.id) {
+        let old = old
+            .latest_compatible_version
+            .as_ref()
+            .context("missing prior version")?;
+        anyhow::ensure!(
+            old.id == version.id && old.version == version.version,
+            "conflicting dependency version or label"
+        );
+    } else {
+        flat.insert(
+            node.id,
+            DependencyNode {
+                id: node.id,
+                guid: node.guid.clone(),
+                name: node.name.clone(),
+                slug: node.slug.clone(),
+                latest_compatible_version: node.latest_compatible_version.clone(),
+                dependencies: vec![],
+                conflict: node.conflict,
+            },
+        );
+    }
+    for child in &node.dependencies {
+        flatten(child, flat)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -30,6 +91,10 @@ pub(crate) fn capture(root: i64, version: i64, nodes: &[DependencyNode]) -> Resu
     } else {
         bail!("ambiguous dependency root");
     };
+    let mut labels = BTreeMap::new();
+    for node in direct {
+        flatten(node, &mut labels)?;
+    }
     let mut versions = BTreeMap::from([(root, version)]);
     let mut pins = BTreeMap::new();
     visit(root, direct, &mut versions, &mut pins)?;
@@ -90,5 +155,31 @@ pub(crate) fn metadata(raw: &str, parent: i64, pins: &Pins) -> Result<String> {
                     .context("missing parent dependency evidence")?,
             )?,
         );
+    // Eligibility and exclusion need the transitive footprint even when an
+    // intermediate is installed; completion still publishes only direct edges.
+    metadata["dependency_footprint"] = serde_json::to_value(footprint(parent, pins)?)?;
     Ok(serde_json::to_string(&metadata)?)
+}
+
+pub(crate) fn required(metadata: &serde_json::Value) -> Option<&serde_json::Value> {
+    metadata
+        .get("dependency_footprint")
+        .or_else(|| metadata.get("dependencies"))
+}
+
+fn footprint(parent: i64, pins: &Pins) -> Result<Vec<Prerequisite>> {
+    let mut pending = vec![parent];
+    let mut required = BTreeMap::new();
+    while let Some(id) = pending.pop() {
+        for pin in pins
+            .get(&id)
+            .context("missing nested dependency evidence")?
+        {
+            anyhow::ensure!(pin.forge_mod_id != parent, "cyclic dependency evidence");
+            if required.insert(pin.forge_mod_id, pin.clone()).is_none() {
+                pending.push(pin.forge_mod_id);
+            }
+        }
+    }
+    Ok(required.into_values().collect())
 }

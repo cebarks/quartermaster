@@ -365,6 +365,7 @@ fn mutate(
     item: &ReviewItem,
     snapshot: &VerifiedArchive,
 ) -> Result<i64> {
+    item.validate_required_mods(db)?;
     if item.item_type == "addon" {
         return mutate_addon(db, dirs, config, prepared, item, snapshot);
     }
@@ -411,7 +412,7 @@ fn mutate(
             {
                 bail!("update subject changed after claim");
             }
-            crate::ops::update_mod_from_archive(
+            crate::ops::update_reviewed_mod(
                 prepared,
                 db,
                 dirs,
@@ -420,7 +421,9 @@ fn mutate(
                 item.target_version_id,
                 item.target_version.as_deref().context("missing target")?,
                 &snapshot.path,
-                None,
+                (item.source == "url")
+                    .then_some(item.source_url.as_deref())
+                    .flatten(),
             )?;
             Ok(old.local_id)
         }
@@ -441,7 +444,7 @@ pub(crate) fn automatic_blocker(item: &ReviewItem) -> Option<String> {
     {
         "Pinned Forge target unavailable"
     } else if item.item_type == "addon"
-        && (item.forge_addon_id.is_none() || item.source != "forge" || addon_parent(item).is_err())
+        && (item.forge_addon_id.is_none() || item.source != "forge" || item.addon_parent().is_err())
     {
         "Add-on parent or Forge identity unavailable"
     } else if item.item_type == "mod" && item.source == "forge" && item.forge_mod_id.is_none() {
@@ -462,18 +465,6 @@ pub(crate) fn automatic_blocker(item: &ReviewItem) -> Option<String> {
     Some(reason.into())
 }
 
-fn addon_parent(item: &ReviewItem) -> Result<&super::review::InstalledState> {
-    let metadata: serde_json::Value = serde_json::from_str(&item.metadata)?;
-    let forge = metadata
-        .get("parent_forge_mod_id")
-        .and_then(|id| id.as_i64())
-        .context("missing addon parent")?;
-    item.related_installed
-        .get(&forge)
-        .and_then(Option::as_ref)
-        .context("addon parent not installed")
-}
-
 fn mutate_addon(
     db: &Database,
     dirs: &QumaDirs,
@@ -482,7 +473,7 @@ fn mutate_addon(
     item: &ReviewItem,
     snapshot: &VerifiedArchive,
 ) -> Result<i64> {
-    let parent = addon_parent(item)?;
+    let parent = item.addon_parent()?;
     let current = db
         .get_mod(parent.local_id)?
         .context("addon parent disappeared")?;
@@ -493,6 +484,9 @@ fn mutate_addon(
         bail!("addon parent changed after claim");
     }
     let metadata: serde_json::Value = serde_json::from_str(&item.metadata)?;
+    if item.prerequisites.is_some() {
+        super::review::validate_addon_prerequisites(db, &metadata)?;
+    }
     match item.action.as_str() {
         "install" => {
             if db
@@ -501,7 +495,7 @@ fn mutate_addon(
             {
                 bail!("addon appeared after claim");
             }
-            crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
+            crate::ops::install_reviewed_addon(&crate::ops::InstallAddonRequest {
                 db,
                 dirs,
                 config,
@@ -531,7 +525,7 @@ fn mutate_addon(
             {
                 bail!("addon changed after claim");
             }
-            crate::ops::update_addon_from_archive(
+            crate::ops::update_reviewed_addon(
                 prepared,
                 db,
                 dirs,

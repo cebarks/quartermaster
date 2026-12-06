@@ -244,6 +244,23 @@ pub struct InstallAddonRequest<'a> {
 }
 
 pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
+    install_direct_mod(req, None)
+}
+
+pub(crate) fn install_direct_mod(
+    req: &InstallRequest<'_>,
+    prepared: Option<&crate::server_transition::PreparedUpdate>,
+) -> Result<i64> {
+    let _guard = if let Some(prepared) = prepared {
+        prepared.validate(req.dirs)?;
+        None
+    } else {
+        Some(crate::server_transition::TransitionGuard::try_acquire(
+            req.dirs,
+        )?)
+    };
+    req.db
+        .check_direct_mod(req.forge_mod_id, None, req.source_url, req.name)?;
     install_mod_archive(req, true)
 }
 
@@ -252,7 +269,72 @@ pub(crate) fn install_reviewed_mod(req: &InstallRequest<'_>) -> Result<i64> {
     install_mod_archive(req, false)
 }
 
+pub(crate) struct PreparedModInstall {
+    staging_dir: tempfile::TempDir,
+    extracted: Vec<ExtractedFile>,
+    root_identity: (u64, u64),
+    layout: crate::spt::layout::RuntimeLayout,
+}
+
+/// Private extraction and hashing can precede the direct graph's exclusion.
+pub(crate) fn prepare_mod_install(dirs: &QumaDirs, archive: &Path) -> Result<PreparedModInstall> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::metadata(&dirs.root)?;
+    let staging_dir = staging_tempdir(dirs)?;
+    let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
+    let extracted = crate::spt::mods::extract_mod_for_layout(archive, staging_dir.path(), layout)?;
+    Ok(PreparedModInstall {
+        staging_dir,
+        extracted,
+        root_identity: (root.dev(), root.ino()),
+        layout,
+    })
+}
+
+pub(crate) fn install_prepared_direct_mod(
+    req: &InstallRequest<'_>,
+    prepared: PreparedModInstall,
+    guard: &crate::server_transition::TransitionGuard,
+) -> Result<i64> {
+    use std::os::unix::fs::MetadataExt;
+    guard.validate(req.dirs)?;
+    let root = std::fs::metadata(&req.dirs.root)?;
+    anyhow::ensure!(
+        prepared.root_identity == (root.dev(), root.ino())
+            && prepared.layout == crate::spt::layout::detect_layout(&req.dirs.spt_server)?,
+        "installation layout changed during preparation; retry"
+    );
+    req.db
+        .check_direct_mod(req.forge_mod_id, None, req.source_url, req.name)?;
+    publish_prepared_mod(req, prepared, true)
+}
+
 fn install_mod_archive(req: &InstallRequest<'_>, publish_requests: bool) -> Result<i64> {
+    let prepared = prepare_mod_install(req.dirs, req.archive_path)?;
+    publish_prepared_mod(req, prepared, publish_requests)
+}
+
+pub(crate) fn ensure_url_install_name_available(db: &Database, name: &str) -> Result<()> {
+    anyhow::ensure!(
+        db.get_mod_by_name_or_slug(name)?.is_none(),
+        "mod name already installed: {name}"
+    );
+    Ok(())
+}
+
+fn publish_prepared_mod(
+    req: &InstallRequest<'_>,
+    prepared: PreparedModInstall,
+    publish_requests: bool,
+) -> Result<i64> {
+    let PreparedModInstall {
+        staging_dir,
+        extracted,
+        ..
+    } = prepared;
+    if matches!(req.source, ModSource::Url) {
+        ensure_url_install_name_available(req.db, req.name)?;
+    }
     tracing::info!(
         mod_name = req.name,
         mod_id = ?req.forge_mod_id,
@@ -260,15 +342,6 @@ fn install_mod_archive(req: &InstallRequest<'_>, publish_requests: bool) -> Resu
         source = req.source.as_str(),
         "installing mod from archive"
     );
-
-    // Extract to a staging directory on the same filesystem as spt_dir so
-    // rename() works instead of cross-device copy.
-    let staging_dir = staging_tempdir(req.dirs)?;
-    let extracted = crate::spt::mods::extract_mod_for_layout(
-        req.archive_path,
-        staging_dir.path(),
-        crate::spt::layout::detect_layout(&req.dirs.spt_server)?,
-    )?;
 
     let tx = req.db.begin_transaction()?;
     let db_id = req.db.insert_mod(
@@ -302,6 +375,25 @@ fn install_mod_archive(req: &InstallRequest<'_>, publish_requests: bool) -> Resu
 }
 
 pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> {
+    let _guard = crate::server_transition::TransitionGuard::try_acquire(req.dirs)?;
+    req.db.check_direct_subjects(&[format!(
+        "addon:forge:{}",
+        req.forge_addon_id.context("missing add-on identity")?
+    )])?;
+    let parent = req
+        .db
+        .get_mod(req.parent_mod_id)?
+        .context("add-on parent disappeared")?;
+    req.db.check_direct_mod(
+        parent.forge_mod_id,
+        Some(parent.id),
+        parent.source_url.as_deref(),
+        &parent.name,
+    )?;
+    install_reviewed_addon(req)
+}
+
+pub(crate) fn install_reviewed_addon(req: &InstallAddonRequest<'_>) -> Result<i64> {
     tracing::info!(
         addon_name = req.name,
         addon_id = ?req.forge_addon_id,
@@ -356,6 +448,39 @@ pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> 
 /// passes its new download URL as `source_url` instead.
 #[allow(clippy::too_many_arguments)]
 pub fn update_mod_from_archive(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    mod_db_id: i64,
+    version_id: Option<i64>,
+    version_str: &str,
+    archive_path: &Path,
+    source_url: Option<&str>,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    let old = db.get_mod(mod_db_id)?.context("update mod disappeared")?;
+    db.check_direct_mod(
+        old.forge_mod_id,
+        Some(old.id),
+        old.source_url.as_deref(),
+        &old.name,
+    )?;
+    update_reviewed_mod(
+        prepared,
+        db,
+        dirs,
+        config,
+        mod_db_id,
+        version_id,
+        version_str,
+        archive_path,
+        source_url,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_reviewed_mod(
     prepared: &crate::server_transition::PreparedUpdate,
     db: &Database,
     dirs: &QumaDirs,
@@ -424,6 +549,39 @@ pub fn update_addon_from_archive(
     archive_path: &Path,
 ) -> Result<()> {
     prepared.validate(dirs)?;
+    let old = db
+        .get_addon(addon_db_id)?
+        .context("update add-on disappeared")?;
+    db.check_direct_subjects(&[
+        format!("addon:forge:{}", old.forge_addon_id),
+        format!("addon:local:{}", old.id),
+    ])?;
+    update_reviewed_addon(
+        prepared,
+        db,
+        dirs,
+        config,
+        addon_db_id,
+        version_id,
+        version_str,
+        mod_version_constraint,
+        archive_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_reviewed_addon(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Database,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    addon_db_id: i64,
+    version_id: i64,
+    version_str: &str,
+    mod_version_constraint: Option<&str>,
+    archive_path: &Path,
+) -> Result<()> {
+    prepared.validate(dirs)?;
     tracing::info!(
         addon_db_id,
         version = version_str,
@@ -481,6 +639,7 @@ pub fn update_addon_from_archive(
 /// `extracted` must be the files already extracted to `staging_path` (e.g. via
 /// [`crate::spt::mods::extract_mod`]).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Retained direct/recovery API; web producers now stage instead.
 pub async fn apply_mod_update(
     prepared: crate::server_transition::PreparedUpdate,
     db: Arc<parking_lot::Mutex<Database>>,
@@ -536,6 +695,13 @@ async fn apply_mod_update_with_swap(
         ownership.validate(&dirs_backup)?;
         let _svm = ownership.svm().map(|s| s.write());
         let db = db_step1.lock();
+        let old = db.get_mod(mod_db_id)?.context("update mod disappeared")?;
+        db.check_direct_mod(
+            old.forge_mod_id,
+            Some(old.id),
+            old.source_url.as_deref(),
+            &old.name,
+        )?;
         crate::backup::auto_backup_mod(
             &db,
             &dirs_backup,
@@ -658,6 +824,10 @@ pub async fn apply_addon_update(
         let addon = db
             .get_addon(addon_db_id)?
             .ok_or_else(|| anyhow::anyhow!("addon not found"))?;
+        db.check_direct_subjects(&[
+            format!("addon:forge:{}", addon.forge_addon_id),
+            format!("addon:local:{}", addon.id),
+        ])?;
         let is_disabled = addon.disabled;
         crate::backup::auto_backup_mod(
             &db,
@@ -1761,6 +1931,7 @@ pub fn collect_all_reverse_deps(db: &Database, mod_db_id: i64) -> Result<Vec<Ins
 /// Reuses `download_and_install_with_arc` for each dependency so we get
 /// staging-directory safety and proper DB recording. Returns the DB IDs
 /// of installed dependencies and the raw `DependencyNode` tree for edge recording.
+#[allow(dead_code)] // Retained direct/recovery API; web producers now stage instead.
 pub async fn resolve_and_install_deps(
     forge: &crate::forge::client::ForgeClient,
     db: &Arc<parking_lot::Mutex<crate::db::Database>>,
@@ -1782,6 +1953,7 @@ pub async fn resolve_and_install_deps(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Retained direct/recovery API; web producers now stage instead.
 pub async fn resolve_and_install_deps_for_update(
     prepared: crate::server_transition::PreparedUpdate,
     forge: &crate::forge::client::ForgeClient,
@@ -1908,6 +2080,7 @@ async fn resolve_and_install_deps_inner(
 /// Walks the tree recursively, recording edges for all deps — including those
 /// that were already installed before this batch. Stores `depends_on_forge_id`
 /// and `depends_on_name` for every edge, even if the dep mod isn't installed locally.
+#[allow(dead_code)] // Retained direct/recovery API; web producers now stage instead.
 pub fn record_dep_edges_from_tree(
     db: &Arc<parking_lot::Mutex<crate::db::Database>>,
     main_mod_db_id: i64,

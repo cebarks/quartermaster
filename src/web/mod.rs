@@ -6,7 +6,6 @@ pub mod csrf;
 pub mod error;
 pub mod flash;
 pub mod handlers;
-pub mod install;
 pub mod integrity_cache;
 pub mod invite;
 pub mod nav;
@@ -1619,6 +1618,7 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     let app_state = web::Data::new(AppState {
         db: db_arc,
         forge,
+        github: crate::github::ReleaseClient::default(),
         config: config_handle,
         config_path,
         config_lock,

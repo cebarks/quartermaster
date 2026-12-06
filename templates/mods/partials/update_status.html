@@ -7,14 +7,17 @@
 <span id="mod-update-{{ e.db_id }}" hx-swap-oob="true">
     <form method="post" action="/quma/mods/{{ e.db_id }}/update" style="display:inline">
         <input type="hidden" name="csrf_token" value="{{ e.csrf_token }}">
-        <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Update</button>
+        {% if let Some(target) = &e.target %}
+        <input type="hidden" name="target" value="{{ target }}">
+        {% endif %}
+        <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
     </form>
 </span>
 {% else %}
 <span id="mod-update-{{ e.db_id }}" hx-swap-oob="true">
     <form method="post" action="/quma/mods/{{ e.db_id }}/update" style="display:inline">
         <input type="hidden" name="csrf_token" value="{{ e.csrf_token }}">
-        <button type="submit" class="btn btn-sm btn-outline" disabled>{% call icons::refresh() %}{% endcall %} Update</button>
+        <button type="submit" class="btn btn-sm btn-outline" disabled>{% call icons::refresh() %}{% endcall %} Stage update</button>
     </form>
 </span>
 {% endif %}

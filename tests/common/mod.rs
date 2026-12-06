@@ -222,6 +222,7 @@ impl TestAppBuilder {
         let app_state = web::Data::new(AppState {
             db: db_arc.clone(),
             forge,
+            github: spt_quartermaster::github::ReleaseClient::with_api_base(mock_server.uri()),
             config: config_arc.clone(),
             config_path,
             config_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -343,6 +344,35 @@ impl TestApp {
                 .finish()
                 .unwrap(),
         );
+    }
+
+    /// Opt-in browser fixture using the same routes and private state as Actix tests.
+    #[allow(dead_code)]
+    pub async fn serve_loopback(&self) -> (actix_web::dev::ServerHandle, u16) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = self.app_state.clone();
+        let key = self.session_key.clone();
+        let api = self.api_token_state.clone().unwrap();
+        let server = actix_web::HttpServer::new(move || {
+            App::new()
+                .app_data(state.convoy_publisher.clone())
+                .app_data(state.clone())
+                .app_data(api.clone())
+                .app_data(web::PayloadConfig::new(64 * 1024 * 1024))
+                .wrap(middleware::NormalizePath::new(
+                    middleware::TrailingSlash::MergeOnly,
+                ))
+                .configure(|cfg| configure_app(cfg, key.clone(), false, false, None, None))
+        })
+        .workers(1)
+        .disable_signals()
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        (handle, port)
     }
 
     async fn make_service(
