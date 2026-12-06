@@ -23,6 +23,7 @@ struct QueueContentPartialTemplate {
     csrf_token: String,
     disabled_reason: Option<String>,
     outcomes: Vec<crate::db::queue_claims::QueueOutcome>,
+    actors: std::collections::HashMap<i64, String>,
 }
 
 pub async fn queue_content_partial(
@@ -31,17 +32,34 @@ pub async fn queue_content_partial(
     session: Session,
 ) -> actix_web::Result<Html> {
     let user = require_auth(&req)?;
+    Ok(Html::new(
+        render_queue_content(&state, user, &session).await?,
+    ))
+}
+
+pub(super) async fn render_queue_content(
+    state: &Data<AppState>,
+    user: SessionUser,
+    session: &Session,
+) -> actix_web::Result<String> {
     require_permission(&user, Permission::QueueManage)?;
-    let csrf_token = crate::web::csrf::get_or_create_token(&session);
+    let csrf_token = crate::web::csrf::get_or_create_token(session);
     let db = state.db.clone();
-    let (batches, outcomes) = web::block(move || {
+    let (batches, outcomes, actors) = web::block(move || {
         let db = db.lock();
+        let mut stmt = db.conn().prepare(
+            "SELECT id,coalesce(queued_by,'Unknown legacy actor') FROM pending_operations",
+        )?;
+        let actors = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<std::collections::HashMap<i64, String>>>()?;
         Ok::<_, anyhow::Error>((
             vec![
                 review(&db, ReviewScope::Protected)?,
                 review(&db, ReviewScope::Automatic)?,
             ],
             db.recent_queue_outcomes()?,
+            actors,
         ))
     })
     .await
@@ -52,7 +70,7 @@ pub async fn queue_content_partial(
         .iter()
         .any(|batch| batch.items.iter().any(|item| item.blocked_reason.is_none()))
     {
-        reviewed_disabled_reason(&state).await
+        reviewed_disabled_reason(state).await
     } else {
         Some("No executable work; review the blocked reasons or unstage obsolete entries.".into())
     };
@@ -62,8 +80,9 @@ pub async fn queue_content_partial(
         csrf_token,
         disabled_reason,
         outcomes,
+        actors,
     };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    Ok(tmpl.render().map_err(WebError::from)?)
 }
 
 async fn cancel_op_inner(

@@ -48,7 +48,7 @@ impl Database {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut removals = self.conn().prepare("SELECT r.row_id,r.status,r.reason,group_concat(s.subject_key, ', ') FROM queue_removals r JOIN queue_removal_subjects s ON s.removal_id=r.id WHERE r.row_id IS NOT NULL GROUP BY r.id ORDER BY r.id DESC LIMIT 50")?;
+        let mut removals = self.conn().prepare("SELECT r.row_id,r.status,r.reason,group_concat(s.subject_key, ', ') FROM queue_removals r JOIN queue_removal_subjects s ON s.removal_id=r.id WHERE r.row_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM queue_claims c JOIN queue_attempts a ON a.id=c.attempt_id WHERE c.row_id=r.row_id AND a.scope='protected') GROUP BY r.id ORDER BY r.id DESC LIMIT 50")?;
         let rows = removals.query_map([], |r| {
             Ok(QueueOutcome {
                 scope: "automatic removal".into(),

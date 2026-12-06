@@ -8,29 +8,20 @@
 <div hx-get="/quma/api/tasks/status" hx-trigger="load" hx-swap="outerHTML" id="task-status"></div>
 {% endif %}
 
-<div class="tab-bar">
-    <button class="tab active" data-tab="installed"
-            onclick="window.location.href='/quma/mods'; return false;">Installed</button>
+<script src="/quma/assets/mod-library.js" defer></script>
+<nav class="tab-bar library-tabs" aria-label="Mod library">
+    <a class="tab{% if active_tab == "installed" %} active{% endif %}" href="/quma/mods?tab=installed{{ library_query }}"{% if active_tab == "installed" %} aria-current="page"{% endif %}>Installed</a>
+    <a class="tab{% if active_tab == "requests" %} active{% endif %}" href="/quma/mods?tab=requests{{ library_query }}"{% if active_tab == "requests" %} aria-current="page"{% endif %}>Requests</a>
     {% if user.can("queue.manage") %}
-    <button class="tab" data-tab="queue"
-            hx-get="/quma/api/queue/content"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Queue</button>
+    <a class="tab{% if active_tab == "staged" %} active{% endif %}" href="/quma/mods?tab=staged{{ library_query }}"{% if active_tab == "staged" %} aria-current="page"{% endif %}>Staged Changes</a>
     {% endif %}
-    <button class="tab" data-tab="requests"
-            hx-get="/quma/api/mods/requests"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Requests</button>
-    <button class="tab" data-tab="groups"
-            hx-get="/quma/api/mods/groups"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Groups</button>
-</div>
-
+</nav>
+{% include "mods/partials/stage_feedback.html" %}
 <div id="mods-tab-content">
+{% if active_tab != "installed" || group == "edit" %}
+    {% if group == "edit" && active_tab == "installed" %}<a href="/quma/mods?tab=installed{{ group_query }}" class="btn btn-outline">Back to installed mods</a>{% endif %}
+    {{ tab_content|safe }}
+{% else %}
     <h2>Installed Mods</h2>
 
 <div class="card" style="padding: 0.75rem 1.25rem">
@@ -47,11 +38,12 @@
         {% for m in &infrastructure %}
         <div style="display: flex; align-items: center; gap: 0.5rem">
             <strong>{{ m.mod_info.name }}</strong>
-            <span class="text-muted text-sm">{{ m.mod_info.version }}</span>
+            <span class="text-muted text-sm">Installed {{ m.mod_info.version }}</span>
+            {% for label in &m.staged %}<span class="badge badge-warning">{{ label }}</span>{% endfor %}
             {% if user.can("mods.update") %}
             <form method="post" action="/quma/mods/{{ m.mod_info.id }}/update" style="display:inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-sm btn-outline" style="padding: 0.1rem 0.4rem; font-size: 0.75rem">{% call icons::refresh() %}{% endcall %}</button>
+                <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update for {{ m.mod_info.name }}</button>
             </form>
             {% endif %}
         </div>
@@ -70,7 +62,8 @@
 
 {% if user.can("mods.install") %}
 <div class="card">
-    <h2>Install Mod</h2>
+    <h2>Discover &amp; stage a mod</h2>
+    <p class="text-muted">Staging prepares a target; it does not change installed files. A queue manager must review and Apply.</p>
     <form id="install-form" method="post" action="/quma/mods/install">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="mod_ref" id="install-mod-ref" value="">
@@ -123,7 +116,9 @@
 </div>
 {% else %}
 <div class="card">
-    <div class="mod-filter-bar">
+    <form class="mod-filter-bar" method="get" action="/quma/mods">
+        <input type="hidden" name="tab" value="installed">
+        <label for="filter-q" class="sr-only">Filter installed mods</label>
         <input type="text" placeholder="Filter mods..."
                value="{{ filter_q }}"
                name="q"
@@ -132,39 +127,49 @@
                hx-trigger="input changed delay:300ms"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="[name='status'],[name='sort'],[name='dir']">
-        <select name="status"
+               hx-include="[name='group'],[name='status'],[name='sort'],[name='dir']">
+        <label for="filter-status" class="sr-only">Installed state</label>
+        <select name="status" id="filter-status"
                 hx-get="/quma/api/mods/list"
                 hx-trigger="change"
                 hx-target="#mod-list-table"
                 hx-swap="innerHTML"
-                hx-include="#filter-q,[name='sort'],[name='dir']">
+                hx-include="[name='group'],#filter-q,[name='sort'],[name='dir']">
             <option value="all"{% if filter_status == "all" %} selected{% endif %}>All</option>
             <option value="enabled"{% if filter_status == "enabled" %} selected{% endif %}>Enabled</option>
             <option value="disabled"{% if filter_status == "disabled" %} selected{% endif %}>Disabled</option>
         </select>
+        {% if user.can("convoy.manage") %}
+        <label for="filter-group" class="sr-only">Mod group</label>
+        <select name="group" id="filter-group" hx-get="/quma/api/mods/list" hx-trigger="change" hx-target="#mod-list-table" hx-include="#filter-q,[name='status'],[name='sort'],[name='dir']">
+            <option value="">All groups</option>
+            {% for item in &groups %}<option value="{{ item.slug }}"{% if group == item.slug %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+        </select>
+        <a class="btn btn-outline" data-library-group="edit" href="/quma/mods?tab=installed{{ group_query }}&amp;group=edit">Edit group membership</a>
+        {% endif %}
+        <button class="btn btn-outline" type="submit">Filter</button>
         <input type="hidden" name="sort" id="sort-input" value="{{ sort_column }}">
         <input type="hidden" name="dir" id="dir-input" value="{{ sort_dir }}">
-    </div>
-    <table id="mod-list-table"
+    </form>
+    <table id="mod-list-table" class="library-table"
            hx-get="/quma/api/mods/list"
            hx-trigger="sse:modsChanged"
            hx-swap="innerHTML"
-           hx-include="#filter-q,[name='status'],[name='sort'],[name='dir']">
+           hx-include="[name='group'],#filter-q,[name='status'],[name='sort'],[name='dir']">
         {% include "mods/partials/list_body.html" %}
     </table>
-    <span hx-get="/quma/api/mods/update-status" hx-trigger="load, sse:modsChanged" hx-swap="none"></span>
+    <span hx-get="/quma/api/mods/update-status" hx-trigger="load" hx-swap="none"></span>
 </div>
 {% endif %}
 
 <div hx-get="/quma/api/mods/integrity" hx-trigger="load, sse:integrityChanged" hx-swap="innerHTML">
     <div class="card"><h2>Integrity</h2><p class="text-muted loading-pulse">Checking...</p></div>
 </div>
+{% endif %}
 </div>
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    tabRestore('hash');
 
     var searchInput = document.getElementById('install-search');
     var resultsDiv = document.getElementById('install-search-results');

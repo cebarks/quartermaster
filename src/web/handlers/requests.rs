@@ -428,7 +428,17 @@ pub async fn requests_tab(
     session: Session,
 ) -> actix_web::Result<Html> {
     let user = require_auth(&req)?;
-    let csrf_token = csrf::get_or_create_token(&session);
+    Ok(Html::new(
+        render_requests_tab(&state, user, &session).await?,
+    ))
+}
+
+pub(super) async fn render_requests_tab(
+    state: &Data<AppState>,
+    user: SessionUser,
+    session: &Session,
+) -> actix_web::Result<String> {
+    let csrf_token = csrf::get_or_create_token(session);
 
     let db = state.db.clone();
     let user_id = user.user_id;
@@ -494,7 +504,7 @@ pub async fn requests_tab(
         workbench_html,
         csrf_token,
     };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    Ok(tmpl.render().map_err(WebError::from)?)
 }
 
 pub async fn search_mods(

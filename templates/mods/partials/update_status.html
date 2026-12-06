@@ -2,7 +2,7 @@
 {% for e in &entries %}
 {% if let Some(new_ver) = &e.new_version %}
 <span id="mod-version-{{ e.db_id }}" hx-swap-oob="true">
-    {{ e.installed_version }} <span style="color: var(--success)">→ {{ new_ver }}</span>
+    {{ e.installed_version }} <span class="text-muted text-sm">(Update available: {{ new_ver }})</span>
 </span>
 <span id="mod-update-{{ e.db_id }}" hx-swap-oob="true">
     <form method="post" action="/quma/mods/{{ e.db_id }}/update" style="display:inline">
@@ -10,14 +10,14 @@
         {% if let Some(target) = &e.target %}
         <input type="hidden" name="target" value="{{ target }}">
         {% endif %}
-        <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
+        <button type="submit" id="stage-update-{{ e.db_id }}" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
     </form>
 </span>
 {% else %}
 <span id="mod-update-{{ e.db_id }}" hx-swap-oob="true">
     <form method="post" action="/quma/mods/{{ e.db_id }}/update" style="display:inline">
         <input type="hidden" name="csrf_token" value="{{ e.csrf_token }}">
-        <button type="submit" class="btn btn-sm btn-outline" disabled>{% call icons::refresh() %}{% endcall %} Stage update</button>
+        <button type="submit" id="stage-update-{{ e.db_id }}" class="btn btn-sm btn-outline" disabled>{% call icons::refresh() %}{% endcall %} Stage update</button>
     </form>
 </span>
 {% endif %}

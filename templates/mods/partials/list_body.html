@@ -2,39 +2,39 @@
 <thead>
     <tr>
         <th>
-            <a href="#" class="sortable{% if sort_column == "name" %} active{% endif %}"
+            <a href="/quma/mods?tab=installed{{ sort_query }}&amp;sort=name&amp;dir={% if sort_column == "name" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}" id="sort-name" class="sortable{% if sort_column == "name" %} active{% endif %}"
                hx-get="/quma/api/mods/list?sort=name&amp;dir={% if sort_column == "name" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="#filter-q,[name='status']">Name{% if sort_column == "name" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
+               hx-include="[name='group'],#filter-q,[name='status']">Name{% if sort_column == "name" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
         </th>
         <th>
-            <a href="#" class="sortable{% if sort_column == "version" %} active{% endif %}"
+            <a href="/quma/mods?tab=installed{{ sort_query }}&amp;sort=version&amp;dir={% if sort_column == "version" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}" id="sort-version" class="sortable{% if sort_column == "version" %} active{% endif %}"
                hx-get="/quma/api/mods/list?sort=version&amp;dir={% if sort_column == "version" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="#filter-q,[name='status']">Version{% if sort_column == "version" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
+               hx-include="[name='group'],#filter-q,[name='status']">Version{% if sort_column == "version" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
         </th>
         <th>
-            <a href="#" class="sortable{% if sort_column == "files" %} active{% endif %}"
+            <a href="/quma/mods?tab=installed{{ sort_query }}&amp;sort=files&amp;dir={% if sort_column == "files" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}" id="sort-files" class="sortable{% if sort_column == "files" %} active{% endif %}"
                hx-get="/quma/api/mods/list?sort=files&amp;dir={% if sort_column == "files" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="#filter-q,[name='status']">Files{% if sort_column == "files" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
+               hx-include="[name='group'],#filter-q,[name='status']">Files{% if sort_column == "files" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
         </th>
         <th>
-            <a href="#" class="sortable{% if sort_column == "size" %} active{% endif %}"
+            <a href="/quma/mods?tab=installed{{ sort_query }}&amp;sort=size&amp;dir={% if sort_column == "size" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}" id="sort-size" class="sortable{% if sort_column == "size" %} active{% endif %}"
                hx-get="/quma/api/mods/list?sort=size&amp;dir={% if sort_column == "size" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="#filter-q,[name='status']">Size{% if sort_column == "size" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
+               hx-include="[name='group'],#filter-q,[name='status']">Size{% if sort_column == "size" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
         </th>
         <th>
-            <a href="#" class="sortable{% if sort_column == "installed" %} active{% endif %}"
+            <a href="/quma/mods?tab=installed{{ sort_query }}&amp;sort=installed&amp;dir={% if sort_column == "installed" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}" id="sort-installed" class="sortable{% if sort_column == "installed" %} active{% endif %}"
                hx-get="/quma/api/mods/list?sort=installed&amp;dir={% if sort_column == "installed" %}{% if sort_dir == "asc" %}desc{% else %}asc{% endif %}{% else %}asc{% endif %}"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="#filter-q,[name='status']">Installed{% if sort_column == "installed" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
+               hx-include="[name='group'],#filter-q,[name='status']">Installed{% if sort_column == "installed" %} {% if sort_dir == "asc" %}▲{% else %}▼{% endif %}{% endif %}</a>
         </th>
         {% if user.can("mods.update") || user.can("mods.remove") %}<th>Actions</th>{% endif %}
     </tr>
@@ -58,7 +58,9 @@
             {% endif %}
         {% endif %}
     </td>
-    <td><span id="mod-version-{{ m.mod_info.id }}">{{ m.mod_info.version }}</span></td>
+    <td><span class="text-muted text-sm">Installed</span> <span id="mod-version-{{ m.mod_info.id }}">{{ m.mod_info.version }}</span>
+        {% for label in &m.staged %}<br><a class="badge badge-warning" href="/quma/mods?tab=staged">{{ label }}</a>{% endfor %}
+    </td>
     <td class="text-muted">{{ m.file_count }}</td>
     <td class="text-muted">{{ m.total_size|format_size_i64 }}</td>
     <td class="text-muted text-sm">{{ m.mod_info.installed_at }}</td>
@@ -68,12 +70,12 @@
         <span id="mod-update-{{ m.mod_info.id }}">
             <form method="post" action="/quma/mods/{{ m.mod_info.id }}/update" style="display:inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
+                <button type="submit" id="stage-update-{{ m.mod_info.id }}" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
             </form>
         </span>
         {% endif %}
         {% if user.can("mods.remove") %}
-        <a href="/quma/mods/{{ m.mod_info.id }}/remove" class="btn btn-sm btn-danger">{% call icons::trash() %}{% endcall %} Review removal</a>
+        <a href="/quma/mods/{{ m.mod_info.id }}/remove" id="review-remove-{{ m.mod_info.id }}" class="btn btn-sm btn-danger">{% call icons::trash() %}{% endcall %} Review removal</a>
         {% endif %}
     </td>
     {% endif %}

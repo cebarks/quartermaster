@@ -1,3 +1,4 @@
+mod library;
 mod lifecycle;
 mod update_targets;
 pub use lifecycle::{
@@ -101,6 +102,7 @@ struct ModListEntry {
     addon_count: usize,
     has_client_files: bool,
     excluded_from_headless: bool,
+    staged: Vec<String>,
 }
 
 impl ModListEntry {
@@ -123,6 +125,7 @@ impl ModListEntry {
             addon_count,
             has_client_files,
             excluded_from_headless,
+            staged: Vec::new(),
         }
     }
 }
@@ -151,11 +154,19 @@ struct ModListTemplate {
     sort_column: String,
     sort_dir: String,
     has_any_mods: bool,
+    active_tab: String,
+    tab_content: String,
+    library_query: String,
+    group_query: String,
+    group: String,
+    groups: Vec<crate::db::mods::ModGroup>,
+    sort_query: String,
 }
 
 #[derive(Template)]
 #[template(path = "mods/detail.html")]
 struct ModDetailTemplate {
+    staged: Vec<String>,
     user: SessionUser,
     mod_info: InstalledMod,
     archive_files: Vec<InstalledFile>,
@@ -234,6 +245,7 @@ pub struct CarouselQuery {
 #[derive(Template)]
 #[template(path = "mods/partials/list_body.html")]
 struct ListBodyTemplate {
+    sort_query: String,
     user: SessionUser,
     mods: Vec<ModListEntry>,
     grand_total_size: i64,
@@ -259,6 +271,8 @@ pub struct ModSearchQuery {
 
 #[derive(serde::Deserialize)]
 pub struct ModListQuery {
+    pub tab: Option<String>,
+    pub group: Option<String>,
     pub q: Option<String>,
     pub status: Option<String>,
     pub sort: Option<String>,
@@ -363,7 +377,7 @@ async fn try_queue_mod_op(
     forge_mod_id: i64,
     version_id: Option<i64>,
     mod_name: &str,
-    redirect_url: &str,
+    actor: &str,
 ) -> Result<Option<HttpResponse>, WebError> {
     match action {
         QueueAction::Remove | QueueAction::Enable | QueueAction::Disable => {
@@ -381,7 +395,7 @@ async fn try_queue_mod_op(
                         version_id,
                         mod_name,
                         slug: None,
-                        queued_by: None,
+                        queued_by: Some(actor),
                         metadata: None,
                     },
                 )
@@ -394,7 +408,7 @@ async fn try_queue_mod_op(
                     forge_mod_id,
                     version_id,
                     mod_name,
-                    None,
+                    Some(actor),
                 )
                 .await
             };
@@ -405,7 +419,7 @@ async fn try_queue_mod_op(
 
     Ok(Some(
         HttpResponse::SeeOther()
-            .insert_header(("Location", redirect_url))
+            .insert_header(("Location", "/quma/mods"))
             .finish(),
     ))
 }
@@ -534,11 +548,78 @@ pub async fn list_mods(
     let sd = sort_dir_str(filter.sort_dir).to_string();
     let db = state.db.clone();
 
-    let (all_unfiltered, filtered_entries, addon_counts, all_files, excluded_mods) =
+    let active_tab = match query.tab.as_deref() {
+        Some("requests") => "requests",
+        Some("staged") if user.has_permission(Permission::QueueManage) => "staged",
+        _ => "installed",
+    }
+    .to_string();
+    let group = query.group.clone().unwrap_or_default();
+    let library_query = library::query_suffix(&query);
+    let sort_query = library::sort_suffix(&query);
+    let group_query = library::query_suffix(&ModListQuery {
+        group: None,
+        tab: None,
+        q: query.q.clone(),
+        status: query.status.clone(),
+        sort: query.sort.clone(),
+        dir: query.dir.clone(),
+    });
+    let tab_content = match active_tab.as_str() {
+        "requests" => super::requests::render_requests_tab(&state, user.clone(), &session).await?,
+        "staged" => super::queue::render_queue_content(&state, user.clone(), &session).await?,
+        _ if group == "edit" => {
+            require_permission(&user, Permission::ConvoyManage)?;
+            render_groups_tab(&state, &csrf_token).await?
+        }
+        _ => String::new(),
+    };
+    if active_tab != "installed" || group == "edit" {
+        return Ok(Html::new(
+            ModListTemplate {
+                user,
+                infrastructure: vec![],
+                nav: NavContext::from_state(&state),
+                mods: vec![],
+                grand_total_size: 0,
+                spt_version: state.spt_info.spt_version.clone(),
+                tarkov_version: state.spt_info.tarkov_version.clone(),
+                flash,
+                csrf_token,
+                filter_q,
+                filter_status,
+                sort_column: sc,
+                sort_dir: sd,
+                has_any_mods: false,
+                active_tab,
+                tab_content,
+                library_query,
+                group,
+                groups: vec![],
+                sort_query,
+                group_query,
+            }
+            .render()
+            .map_err(WebError::from)?,
+        ));
+    }
+    let can_review = user.has_permission(Permission::QueueManage);
+    let can_group = user.has_permission(Permission::ConvoyManage);
+    let selected_group = group.clone();
+    let (all_unfiltered, filtered_entries, addon_counts, all_files, excluded_mods, staged, groups) =
         web::block(move || {
             let db = db.lock();
             let all = db.list_mods_with_file_counts()?;
-            let filtered = db.list_mods_filtered(&filter)?;
+            let mut filtered = db.list_mods_filtered(&filter)?;
+            if can_group {
+                library::filter_group(&db, &mut filtered, Some(&selected_group))?;
+            }
+            let staged = if can_review {
+                library::staged_labels(&db)?
+            } else {
+                Default::default()
+            };
+            let groups = if can_group { db.list_groups()? } else { vec![] };
             let addon_counts = db.count_addons_by_mod()?;
             let files = db.get_all_tracked_files()?;
             // build set of mod IDs excluded from headless
@@ -547,7 +628,7 @@ pub async fn list_mods(
                 .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
                 .filter_map(|(m, _, _)| m.forge_mod_id)
                 .collect();
-            Ok::<_, anyhow::Error>((all, filtered, addon_counts, files, excluded))
+            Ok::<_, anyhow::Error>((all, filtered, addon_counts, files, excluded, staged, groups))
         })
         .await
         .map_err(WebError::from)?
@@ -577,6 +658,11 @@ pub async fn list_mods(
         .filter(|e| !e.mod_info.forge_mod_id.is_some_and(is_infrastructure_mod))
         .collect();
 
+    let mut mods = mods;
+    let mut infrastructure = infrastructure;
+    for entry in mods.iter_mut().chain(infrastructure.iter_mut()) {
+        entry.staged = staged.get(&entry.mod_info.id).cloned().unwrap_or_default();
+    }
     let grand_total_size: i64 = mods.iter().map(|m| m.total_size).sum();
 
     let tmpl = ModListTemplate {
@@ -594,6 +680,13 @@ pub async fn list_mods(
         sort_column: sc,
         sort_dir: sd,
         has_any_mods,
+        active_tab,
+        tab_content,
+        library_query,
+        group,
+        groups,
+        sort_query,
+        group_query,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -610,29 +703,45 @@ pub async fn mod_detail(
     let mod_id = path.into_inner();
     let db = state.db.clone();
 
-    let (mod_info, archive_files, runtime_files, dependencies, addons) = web::block(move || {
-        let db = db.lock();
-        let mod_info = db
-            .get_mod(mod_id)?
-            .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
-        let all_files = db.get_files_for_mod(mod_id)?;
-        let (archive_files, runtime_files): (Vec<_>, Vec<_>) =
-            all_files.into_iter().partition(|f| f.source != "runtime");
-        let deps = db.get_dependencies(mod_id)?;
-        let mut dep_entries = Vec::new();
-        for dep in deps {
-            let dep_mod = match dep.depends_on_mod_id {
-                Some(id) => db.get_mod(id)?,
-                None => None,
+    let can_review = user.has_permission(Permission::QueueManage);
+    let (mod_info, archive_files, runtime_files, dependencies, addons, staged) =
+        web::block(move || {
+            let db = db.lock();
+            let mod_info = db
+                .get_mod(mod_id)?
+                .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
+            let all_files = db.get_files_for_mod(mod_id)?;
+            let (archive_files, runtime_files): (Vec<_>, Vec<_>) =
+                all_files.into_iter().partition(|f| f.source != "runtime");
+            let deps = db.get_dependencies(mod_id)?;
+            let mut dep_entries = Vec::new();
+            for dep in deps {
+                let dep_mod = match dep.depends_on_mod_id {
+                    Some(id) => db.get_mod(id)?,
+                    None => None,
+                };
+                dep_entries.push(DepEntry { dep, dep_mod });
+            }
+            let addons = db.list_addons_for_mod(mod_id)?;
+            let staged = if can_review {
+                library::staged_labels(&db)?
+                    .remove(&mod_id)
+                    .unwrap_or_default()
+            } else {
+                vec![]
             };
-            dep_entries.push(DepEntry { dep, dep_mod });
-        }
-        let addons = db.list_addons_for_mod(mod_id)?;
-        Ok::<_, anyhow::Error>((mod_info, archive_files, runtime_files, dep_entries, addons))
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+            Ok::<_, anyhow::Error>((
+                mod_info,
+                archive_files,
+                runtime_files,
+                dep_entries,
+                addons,
+                staged,
+            ))
+        })
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
 
     let nav = NavContext::from_state(&state);
     let can_disable = user.can("mods.disable");
@@ -661,6 +770,7 @@ pub async fn mod_detail(
         .unwrap_or_default();
 
     let tmpl = ModDetailTemplate {
+        staged,
         user,
         mod_info,
         archive_files,
@@ -1003,6 +1113,7 @@ async fn install_mod_from_url(
     url: &str,
     state: &Data<AppState>,
     session: &Session,
+    actor: &str,
 ) -> actix_web::Result<HttpResponse> {
     let mod_name = crate::ops::derive_name_from_url(url);
     let result = crate::queue::stage_url(
@@ -1014,7 +1125,7 @@ async fn install_mod_from_url(
             name: &mod_name,
             version: "unknown",
             installed_id: None,
-            queued_by: None,
+            queued_by: Some(actor),
         },
     )
     .await;
@@ -1064,7 +1175,7 @@ pub async fn install_mod(
 
     // URL install — skip Forge resolution entirely
     if mod_ref.starts_with("http://") || mod_ref.starts_with("https://") {
-        return install_mod_from_url(mod_ref, &state, &session).await;
+        return install_mod_from_url(mod_ref, &state, &session, &user.username).await;
     }
 
     let mod_id: i64 = match mod_ref.parse() {
@@ -1262,7 +1373,7 @@ pub async fn install_mod(
         mod_id,
         Some(version.id),
         &mod_info.name,
-        "/quma/mods",
+        &user.username,
     )
     .await?
     {
@@ -1570,23 +1681,34 @@ pub async fn list_body_partial(
     let sd = sort_dir_str(filter.sort_dir).to_string();
     let db = state.db.clone();
 
-    let (filtered_entries, addon_counts, all_files, excluded_mods) = web::block(move || {
-        let db = db.lock();
-        let filtered = db.list_mods_filtered(&filter)?;
-        let addon_counts = db.count_addons_by_mod()?;
-        let files = db.get_all_tracked_files()?;
-        let mods = db.list_mods_with_file_counts()?;
-        // build set of mod IDs excluded from headless
-        let excluded: std::collections::HashSet<i64> = mods
-            .iter()
-            .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
-            .filter_map(|(m, _, _)| m.forge_mod_id)
-            .collect();
-        Ok::<_, anyhow::Error>((filtered, addon_counts, files, excluded))
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    let can_review = user.has_permission(Permission::QueueManage);
+    let can_group = user.has_permission(Permission::ConvoyManage);
+    let selected_group = query.group.clone();
+    let (filtered_entries, addon_counts, all_files, excluded_mods, staged) =
+        web::block(move || {
+            let db = db.lock();
+            let mut filtered = db.list_mods_filtered(&filter)?;
+            if can_group {
+                library::filter_group(&db, &mut filtered, selected_group.as_deref())?;
+            }
+            let staged = if can_review {
+                library::staged_labels(&db)?
+            } else {
+                Default::default()
+            };
+            let addon_counts = db.count_addons_by_mod()?;
+            let files = db.get_all_tracked_files()?;
+            // Only displayed rows need exclusion badges; do not reload the full library.
+            let excluded: std::collections::HashSet<i64> = filtered
+                .iter()
+                .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
+                .filter_map(|(m, _, _)| m.forge_mod_id)
+                .collect();
+            Ok::<_, anyhow::Error>((filtered, addon_counts, files, excluded, staged))
+        })
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
 
     let client_file_mods: std::collections::HashSet<i64> = all_files
         .into_iter()
@@ -1600,9 +1722,14 @@ pub async fn list_body_partial(
         .filter(|e| !e.mod_info.forge_mod_id.is_some_and(is_infrastructure_mod))
         .collect();
 
+    let mut mods = mods;
+    for entry in &mut mods {
+        entry.staged = staged.get(&entry.mod_info.id).cloned().unwrap_or_default();
+    }
     let grand_total_size: i64 = mods.iter().map(|m| m.total_size).sum();
 
     let tmpl = ListBodyTemplate {
+        sort_query: library::sort_suffix(&query),
         user,
         mods,
         grand_total_size,

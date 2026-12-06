@@ -141,6 +141,20 @@ fn workbench_removal_and_enablement_reviewed_apply() {
                     app.post_form("/quma/queue/apply", &form).await.status(),
                     StatusCode::CONFLICT
                 );
+                if removing {
+                    let response = app.get("/quma/api/queue/content").await;
+                    let body =
+                        String::from_utf8(actix_web::test::read_body(response).await.to_vec())
+                            .unwrap();
+                    assert!(
+                        body.contains("protected #"),
+                        "visible protected outcome required"
+                    );
+                    assert!(
+                        !body.contains("automatic removal #"),
+                        "protected removals must not be relabeled or duplicated as automatic"
+                    );
+                }
                 let db = app.db.lock();
                 match action {
                     "remove" => {

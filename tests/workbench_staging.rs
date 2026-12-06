@@ -45,6 +45,62 @@ async fn forge_fixture() -> MockServer {
 }
 
 #[actix_web::test]
+async fn workbench_library_actor_feedback() {
+    use spt_quartermaster::db::rbac::Permission;
+    for source in ["forge", "url"] {
+        for manager in [false, true] {
+            let server = forge_fixture().await;
+            let url = format!("{}/archive/42", server.uri());
+            let mut app = TestAppBuilder::new()
+                .with_user("actor", "pass", if manager { "admin" } else { "player" })
+                .with_mock_server(server)
+                .build()
+                .await;
+            if !manager {
+                let db = app.db.lock();
+                db.create_role("stager", "Stager", &[Permission::ModsInstall])
+                    .unwrap();
+                let id = db.get_user_by_username("actor").unwrap().unwrap().id;
+                assert_eq!(db.update_user_role(id, "stager").unwrap(), 1);
+            }
+            std::fs::write(
+                app.dirs().spt_server.join("SPT/SPT.Server.deps.json"),
+                r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+            )
+            .unwrap();
+            app.login_as("actor", "pass").await;
+            let csrf = app.csrf_token_from("/quma/mods").await;
+            let mod_ref = if source == "forge" {
+                "42".into()
+            } else {
+                urlencoding::encode(&url).into_owned()
+            };
+            let response = app
+                .post_form(
+                    "/quma/mods/install",
+                    &format!("csrf_token={csrf}&mod_ref={mod_ref}&queued_by=spoofed"),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let rows = app.db.lock().list_pending_ops().unwrap();
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter()
+                    .all(|row| row.queued_by.as_deref() == Some("actor")),
+                "authenticated provenance, including dependencies"
+            );
+            let response = app.get("/quma/mods").await;
+            let body =
+                String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+            assert!(body.to_lowercase().contains("staged"));
+            assert_eq!(body.contains("View batch"), manager);
+            assert!(!body.contains("data-review-digest"));
+            assert!(app.db.lock().list_mods().unwrap().is_empty());
+        }
+    }
+}
+
+#[actix_web::test]
 async fn workbench_install_permission_fika_and_duplicate_evidence() {
     use spt_quartermaster::db::rbac::Permission;
     let server = forge_fixture().await;
@@ -168,6 +224,13 @@ async fn bulk_results(running: bool, queue_changes: bool) {
     .unwrap();
     app.login_as("admin", "password").await;
     let csrf = app.csrf_token_from("/quma/mods").await;
+    let available = app.get("/quma/api/mods/update-status").await;
+    let available =
+        String::from_utf8(actix_web::test::read_body(available).await.to_vec()).unwrap();
+    assert!(
+        available.contains("Update available:") && available.contains("id=\"stage-update-"),
+        "available updates are not installed or staged targets and retain stable action IDs"
+    );
     let response = if running {
         app.post_form_hx("/quma/mods/update-all", &format!("csrf_token={csrf}"))
             .await

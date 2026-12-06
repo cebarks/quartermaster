@@ -4,6 +4,8 @@
 {% block title %}{{ mod_info.name }} — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("mods", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% include "mods/partials/stage_feedback.html" %}
+{% for label in &staged %}<p><a class="badge badge-warning" href="/quma/mods?tab=staged">{{ label }}</a> · installed state below is unchanged until Apply.</p>{% endfor %}
 <h1>{{ mod_info.name }}</h1>
 
 {% if mod_info.disabled %}
