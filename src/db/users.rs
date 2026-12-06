@@ -67,6 +67,8 @@ pub enum QueueAction {
     Install,
     Update,
     Remove,
+    Enable,
+    Disable,
 }
 
 impl QueueAction {
@@ -75,6 +77,8 @@ impl QueueAction {
             QueueAction::Install => "install",
             QueueAction::Update => "update",
             QueueAction::Remove => "remove",
+            QueueAction::Enable => "enable",
+            QueueAction::Disable => "disable",
         }
     }
 }
@@ -87,6 +91,8 @@ impl TryFrom<String> for QueueAction {
             "install" => Ok(QueueAction::Install),
             "update" => Ok(QueueAction::Update),
             "remove" => Ok(QueueAction::Remove),
+            "enable" => Ok(QueueAction::Enable),
+            "disable" => Ok(QueueAction::Disable),
             other => Err(format!("unknown queue action: {other}")),
         }
     }

@@ -15,7 +15,13 @@ pub(crate) fn staged_subject(op: &super::users::InsertPendingOp<'_>) -> rusqlite
     }
     let metadata: serde_json::Value =
         serde_json::from_str(op.metadata.unwrap_or("{}")).unwrap_or_default();
-    if op.item_type == "mod" && op.source == "url" {
+    if op.item_type == "mod"
+        && (op.source == "url"
+            || matches!(
+                op.action,
+                QueueAction::Enable | QueueAction::Disable | QueueAction::Remove
+            ))
+    {
         if let Some(id) = metadata.get("local_mod_id").and_then(|id| id.as_i64()) {
             return Ok(format!("mod:local:{id}"));
         }

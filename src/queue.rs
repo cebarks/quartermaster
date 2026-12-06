@@ -1,4 +1,5 @@
 pub(crate) mod execute;
+pub(crate) mod lifecycle;
 pub(crate) mod pins;
 pub mod removal;
 pub mod review;

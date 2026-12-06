@@ -29,16 +29,11 @@
                 {% if can_disable %}
                 <form method="post" action="/quma/addons/{{ addon.id }}/toggle-disable" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button class="btn btn-sm">{% if addon.disabled %}Enable{% else %}Disable{% endif %}</button>
+                    <button name="desired" value="{% if addon.disabled %}enable{% else %}disable{% endif %}" class="btn btn-sm">{% if addon.disabled %}Stage enable{% else %}Stage disable{% endif %}</button>
                 </form>
                 {% endif %}
                 {% if can_remove %}
-                <form method="post" action="/quma/addons/{{ addon.id }}/remove" style="display:inline"
-                      data-name="{{ addon.name }}"
-                      onsubmit="return confirm('Remove addon ' + this.dataset.name + '?')">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="btn btn-sm btn-danger">Remove</button>
-                </form>
+                <a href="/quma/addons/{{ addon.id }}/remove" class="btn btn-sm btn-danger">Review removal</a>
                 {% endif %}
             </td>
             {% endif %}

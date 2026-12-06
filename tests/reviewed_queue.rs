@@ -1,3 +1,314 @@
+mod common;
+#[path = "common/queue_inspection.rs"]
+mod queue_inspection;
+
+#[test]
+fn workbench_cascade_from_reviewed_install() {
+    queue_inspection::inspected("workbench_cascade_from_reviewed_install", || {
+        actix_web::rt::System::new().block_on(async {
+            use actix_web::http::StatusCode;
+            use spt_quartermaster::{
+                db::{
+                    queue_review::ReviewPolicy,
+                    users::{InsertPendingOp, QueueAction},
+                },
+                queue::review::{review, ReviewScope},
+            };
+            let mut app = common::TestAppBuilder::new()
+                .with_user("admin", "password", "admin")
+                .with_managed_container("stopped")
+                .build()
+                .await;
+            for (id, name, metadata) in [
+                (10, "D", r#"{"version":"1","dependencies":[]}"#),
+                (
+                    20,
+                    "P",
+                    r#"{"version":"1","dependencies":[{"forge_mod_id":10,"version_id":1}]}"#,
+                ),
+            ] {
+                let archive = private_archive(&app.dirs().root, name);
+                app.db
+                    .lock()
+                    .insert_pending_op(&InsertPendingOp {
+                        action: QueueAction::Install,
+                        forge_mod_id: Some(id),
+                        forge_version_id: Some(1),
+                        mod_name: name,
+                        metadata: Some(metadata),
+                        queued_by: None,
+                        item_type: "mod",
+                        forge_addon_id: None,
+                        archive_path: archive.to_str(),
+                        source: "forge",
+                        source_url: None,
+                        origin: "web",
+                        review_policy: ReviewPolicy::ReviewRequired,
+                    })
+                    .unwrap();
+            }
+            app.login_as("admin", "password").await;
+            let csrf = app.csrf_token_from("/quma/api/queue/content").await;
+            let digest = review(&app.db.lock(), ReviewScope::Protected)
+                .unwrap()
+                .digest;
+            let response = app
+                .post_form(
+                    "/quma/queue/apply",
+                    &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let d = {
+                let db = app.db.lock();
+                assert!(db.list_pending_ops().unwrap().is_empty());
+                assert_eq!(
+                    db.get_all_dependencies().unwrap().len(),
+                    1,
+                    "edge must be published by reviewed Apply"
+                );
+                db.get_mod_by_forge_id(10).unwrap().unwrap().id
+            };
+            let response = app.get(&format!("/quma/mods/{d}/remove")).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "installed edge must feed actual removal preview"
+            );
+            let html =
+                String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+            assert!(html.contains("data-removal-name=\"P\""));
+            assert!(html.contains("data-removal-name=\"D\""));
+            let digest = html
+                .split("name=\"digest\" value=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let response = app
+                .post_form(
+                    &format!("/quma/mods/{d}/remove"),
+                    &format!("csrf_token={csrf}&digest={digest}"),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let digest = review(&app.db.lock(), ReviewScope::Protected)
+                .unwrap()
+                .digest;
+            let csrf = app.csrf_token_from("/quma/api/queue/content").await;
+            {
+                let db = app.db.lock();
+                let extra = db
+                    .insert_mod(
+                        Some(30),
+                        Some(1),
+                        "New dependent",
+                        None,
+                        "1",
+                        "forge",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                db.insert_dependency(extra, Some(d), Some(10), Some("D"), None)
+                    .unwrap();
+            }
+            assert_eq!(
+                app.post_form(
+                    "/quma/queue/apply",
+                    &format!("csrf_token={csrf}&scope=protected&digest={digest}")
+                )
+                .await
+                .status(),
+                StatusCode::CONFLICT
+            );
+            let db = app.db.lock();
+            assert_eq!(db.list_mods().unwrap().len(), 3);
+            assert!(app
+                .dirs()
+                .spt_server
+                .join("SPT/user/mods/P/package.json")
+                .exists());
+            assert!(app
+                .dirs()
+                .spt_server
+                .join("SPT/user/mods/D/package.json")
+                .exists());
+        });
+    });
+}
+
+#[test]
+fn workbench_removal_cycles_pins_and_overlapping_ownership() {
+    use spt_quartermaster::{
+        db::users::QueueAction,
+        queue::stage::{removal_preview, stage_lifecycle, RemovalRoot},
+    };
+    let db = Database::open_in_memory().unwrap();
+    let a = db
+        .insert_mod(Some(1), Some(10), "A", None, "1", "forge", None, None)
+        .unwrap();
+    let b = db
+        .insert_mod(Some(2), Some(20), "B", None, "2", "forge", None, None)
+        .unwrap();
+    db.insert_dependency(b, Some(a), Some(1), Some("A"), None)
+        .unwrap();
+    let addon = db
+        .insert_addon(100, b, 1000, "Both owned and dependent", None, "1", None)
+        .unwrap();
+    db.conn().execute("INSERT INTO addon_dependencies(addon_id,depends_on_mod_id,depends_on_forge_id,version_id,version) VALUES (?1,?2,1,10,'1')",rusqlite::params![addon,a]).unwrap();
+    let root = RemovalRoot::Mod(a);
+    let preview = removal_preview(&db, root).unwrap();
+    assert_eq!(
+        preview
+            .targets
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Both owned and dependent", "B", "A"]
+    );
+    let row = stage_lifecycle(
+        &db,
+        root,
+        QueueAction::Remove,
+        Some(&preview.digest),
+        "stager",
+    )
+    .unwrap();
+    assert_eq!(
+        row,
+        stage_lifecycle(
+            &db,
+            root,
+            QueueAction::Remove,
+            Some(&preview.digest),
+            "different stager"
+        )
+        .unwrap()
+    );
+    assert!(stage_lifecycle(
+        &db,
+        RemovalRoot::Mod(b),
+        QueueAction::Disable,
+        None,
+        "stager"
+    )
+    .is_err());
+    db.cancel_pending_tree(row).unwrap();
+    db.conn()
+        .execute(
+            "UPDATE installed_mods SET forge_version_id=11 WHERE id=?1",
+            [a],
+        )
+        .unwrap();
+    assert_ne!(preview.digest, removal_preview(&db, root).unwrap().digest);
+    assert!(stage_lifecycle(
+        &db,
+        root,
+        QueueAction::Remove,
+        Some(&preview.digest),
+        "stager"
+    )
+    .is_err());
+    db.insert_dependency(a, Some(b), Some(2), Some("B"), None)
+        .unwrap();
+    assert!(removal_preview(&db, root)
+        .unwrap_err()
+        .to_string()
+        .contains("cycle"));
+    assert!(db.list_pending_ops().unwrap().is_empty());
+}
+
+#[test]
+fn workbench_removal_consent_does_not_authorize_direct_or_automatic() {
+    use spt_quartermaster::{
+        config::Config,
+        db::{
+            queue_review::ReviewPolicy,
+            users::{InsertPendingOp, QueueAction},
+        },
+        dirs::QumaDirs,
+        queue::stage::{removal_preview, stage_lifecycle, RemovalRoot},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_legacy(root.path().into());
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let a = db
+        .insert_mod(Some(1), Some(10), "A", None, "1", "forge", None, None)
+        .unwrap();
+    let b = db
+        .insert_mod(Some(2), Some(20), "B", None, "2", "forge", None, None)
+        .unwrap();
+    db.insert_dependency(b, Some(a), Some(1), Some("A"), None)
+        .unwrap();
+    let preview = removal_preview(&db, RemovalRoot::Mod(a)).unwrap();
+    stage_lifecycle(
+        &db,
+        RemovalRoot::Mod(a),
+        QueueAction::Remove,
+        Some(&preview.digest),
+        "stager",
+    )
+    .unwrap();
+    assert!(spt_quartermaster::ops::remove_mod_by_id(&db, &dirs, &Config::default(), a).is_err());
+    assert!(spt_quartermaster::ops::remove_mod_by_id(&db, &dirs, &Config::default(), b).is_err());
+    assert!(db
+        .insert_pending_op(&InsertPendingOp {
+            action: QueueAction::Remove,
+            forge_mod_id: Some(2),
+            forge_version_id: None,
+            mod_name: "B",
+            metadata: None,
+            queued_by: None,
+            item_type: "mod",
+            forge_addon_id: None,
+            archive_path: None,
+            source: "forge",
+            source_url: None,
+            origin: "cli",
+            review_policy: ReviewPolicy::CliAutomatic
+        })
+        .is_err());
+    assert_eq!(db.list_pending_ops().unwrap().len(), 1);
+    assert_eq!(db.list_mods().unwrap().len(), 2);
+}
+
+#[test]
+fn workbench_toggle_concurrent_conflicting_desires() {
+    use spt_quartermaster::{
+        db::users::QueueAction,
+        queue::stage::{stage_lifecycle, RemovalRoot},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let db = Database::open(&path).unwrap();
+    let id = db
+        .insert_mod(Some(1), Some(1), "A", None, "1", "forge", None, None)
+        .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let workers: Vec<_> = [QueueAction::Disable, QueueAction::Enable]
+        .into_iter()
+        .map(|action| {
+            let db = Database::open(&path).unwrap();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                stage_lifecycle(&db, RemovalRoot::Mod(id), action, None, "stager").is_ok()
+            })
+        })
+        .collect();
+    assert_eq!(
+        workers
+            .into_iter()
+            .map(|worker| usize::from(worker.join().unwrap()))
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(db.list_pending_ops().unwrap().len(), 1);
+    assert!(!db.get_mod(id).unwrap().unwrap().disabled);
+}
+
 #[path = "common/legacy_queue.rs"]
 mod legacy_queue;
 use spt_quartermaster::db::Database;

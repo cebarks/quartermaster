@@ -73,12 +73,7 @@
         </span>
         {% endif %}
         {% if user.can("mods.remove") %}
-        <form method="post" action="/quma/mods/{{ m.mod_info.id }}/remove" style="display:inline"
-              data-name="{{ m.mod_info.name }}"
-              onsubmit="return confirm('Remove ' + this.dataset.name + '?')">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-sm btn-danger">{% call icons::trash() %}{% endcall %} Remove</button>
-        </form>
+        <a href="/quma/mods/{{ m.mod_info.id }}/remove" class="btn btn-sm btn-danger">{% call icons::trash() %}{% endcall %} Review removal</a>
         {% endif %}
     </td>
     {% endif %}

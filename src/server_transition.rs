@@ -97,6 +97,10 @@ impl PreparedUpdate {
         self.guard.validate(dirs)
     }
 
+    pub(crate) fn guard(&self) -> Arc<TransitionGuard> {
+        self.guard.clone()
+    }
+
     pub(crate) fn managed_stop_verified(&self) -> bool {
         self.managed_stop
     }

@@ -23,6 +23,7 @@ pub struct RemovalReservation {
     row_id: Option<i64>,
     mods: Vec<i64>,
     addons: Vec<i64>,
+    exact: Option<super::lifecycle::RemovalPreview>,
     guard: Arc<TransitionGuard>,
 }
 
@@ -108,6 +109,44 @@ pub fn reserve(
         row_id,
         mods,
         addons,
+        exact: None,
+        guard,
+    })
+}
+
+/// Only the already-owned frozen claim can authorize the dashboard cascade.
+pub(crate) fn reserve_reviewed(
+    db: &Database,
+    dirs: &QumaDirs,
+    guard: Arc<TransitionGuard>,
+    claim: &crate::db::queue_claims::Claim,
+) -> Result<RemovalReservation> {
+    guard.validate(dirs)?;
+    let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
+    let owned: bool = db.conn().query_row("SELECT EXISTS(SELECT 1 FROM queue_claims WHERE attempt_id=?1 AND row_id=?2 AND status='claimed' AND frozen=?3)", params![claim.attempt,claim.item.row_id,serde_json::to_string(&claim.item)?], |r|r.get(0))?;
+    anyhow::ensure!(owned, "reviewed removal claim is not owned");
+    let subjects = super::lifecycle::validate_item(db, &claim.item)?;
+    let metadata: serde_json::Value = serde_json::from_str(&claim.item.metadata)?;
+    let preview: super::lifecycle::RemovalPreview =
+        serde_json::from_value(metadata["removal_preview"].clone())?;
+    db.conn().execute(
+        "INSERT INTO queue_removals(row_id,status) VALUES (?1,'reserved')",
+        [claim.item.row_id],
+    )?;
+    let id = db.conn().last_insert_rowid();
+    for subject in subjects {
+        db.conn().execute(
+            "INSERT INTO queue_removal_subjects(removal_id,subject_key) VALUES (?1,?2)",
+            params![id, subject],
+        )?;
+    }
+    tx.commit()?;
+    Ok(RemovalReservation {
+        id,
+        row_id: Some(claim.item.row_id),
+        mods: vec![],
+        addons: vec![],
+        exact: Some(preview),
         guard,
     })
 }
@@ -226,6 +265,27 @@ impl RemovalReservation {
         if !owned {
             bail!("removal ownership is uncertain; manual reconciliation required");
         }
+        if let Some(preview) = &self.exact {
+            anyhow::ensure!(
+                *preview == super::lifecycle::removal_preview(db, preview.root)?,
+                "removal changed after reservation; refusing mutation"
+            );
+            for target in &preview.targets {
+                match target.identity {
+                    super::lifecycle::RemovalRoot::Mod(id) => {
+                        let incoming: bool = db.conn().query_row("SELECT EXISTS(SELECT 1 FROM mod_dependencies d JOIN installed_mods m ON m.id=?1 WHERE d.depends_on_mod_id=m.id OR d.depends_on_forge_id=m.forge_mod_id) OR EXISTS(SELECT 1 FROM addon_dependencies d JOIN installed_mods m ON m.id=?1 WHERE d.depends_on_mod_id=m.id OR d.depends_on_forge_id=m.forge_mod_id)", [id], |r|r.get(0))?;
+                        anyhow::ensure!(
+                            !incoming,
+                            "new or unordered dependent blocks leaf removal"
+                        );
+                        crate::ops::remove_mod_leaf(db, dirs, config, id)?;
+                    }
+                    super::lifecycle::RemovalRoot::Addon(id) => {
+                        crate::ops::remove_addon_reserved(db, dirs, config, id)?;
+                    }
+                }
+            }
+        }
         for &addon in &self.addons {
             crate::ops::remove_addon_reserved(db, dirs, config, addon)?;
         }
@@ -235,7 +295,7 @@ impl RemovalReservation {
         let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
         // Removal changes current installation, not historical request fulfillment.
         db.conn().execute("UPDATE queue_removals SET status='applied',reason='exact removal completed' WHERE id=?1",[self.id])?;
-        if let Some(row) = self.row_id {
+        if let Some(row) = self.row_id.filter(|_| self.exact.is_none()) {
             if db.delete_pending_op(row)? != 1 {
                 bail!("removed queue row disappeared before retirement");
             }

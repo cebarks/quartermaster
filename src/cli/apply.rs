@@ -31,6 +31,15 @@ fn print_review(batch: &ReviewBatch) {
             item.source,
             item.origin
         );
+        for target in item.removal_targets() {
+            println!(
+                "    remove {} — {} ({}, ID {})",
+                target.name,
+                target.state.version,
+                target.identity.kind(),
+                target.identity.id()
+            );
+        }
         if let Some(reason) = &item.blocked_reason {
             println!("    blocked: {reason}");
         } else {

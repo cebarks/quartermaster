@@ -132,7 +132,13 @@ pub async fn apply_selection_with_prepared(
     let (claims, snapshots) = tokio::task::spawn_blocking(move || {
         let snapshots = claims
             .iter()
-            .map(|c| VerifiedArchive::capture(&dirs, &c.item))
+            .map(|c| {
+                if matches!(c.item.action.as_str(), "remove" | "enable" | "disable") {
+                    Ok(None)
+                } else {
+                    VerifiedArchive::capture(&dirs, &c.item).map(Some)
+                }
+            })
             .collect::<Vec<_>>();
         (claims, snapshots)
     })
@@ -279,7 +285,7 @@ fn execute_claims(
     config: &Config,
     prepared: &PreparedUpdate,
     claims: Vec<Claim>,
-    snapshots: Vec<VerifiedArchive>,
+    snapshots: Vec<Option<VerifiedArchive>>,
     mut report: ApplyReport,
 ) -> Result<ApplyReport> {
     let mut applied = BTreeSet::new();
@@ -294,6 +300,31 @@ fn execute_claims(
             ));
             continue;
         }
+        let Some(snapshot) = snapshot else {
+            let result = {
+                let _svm = prepared.svm().map(|svm| svm.write());
+                let db = db.lock();
+                super::lifecycle::execute(&db, dirs, config, prepared, &claim)
+            };
+            match result {
+                Ok(()) => {
+                    applied.insert(claim.item.row_id);
+                    report.applied.push(ItemOutcome::new(
+                        &claim.item,
+                        "confirmed installed-state operation completed",
+                    ));
+                }
+                Err(error) => {
+                    let outcome = ItemOutcome::new(&claim.item, error.to_string());
+                    if db.lock().queue_row_claimed(claim.item.row_id)? {
+                        report.uncertain.push(outcome);
+                    } else {
+                        report.failed.push(outcome);
+                    }
+                }
+            }
+            continue;
+        };
         let evidence_result = {
             let db = db.lock();
             snapshot.evidence(dirs, &db, &claim.item)

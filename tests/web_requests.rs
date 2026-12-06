@@ -437,15 +437,24 @@ fn workbench_request_role_journey() {
             let installed_id = app.db.lock().get_mod_by_forge_id(42).unwrap().unwrap().id;
             app.login_as("remover", "pass").await;
             let csrf = app.csrf_token_from("/quma/").await;
+            let response = app.get(&format!("/quma/mods/{installed_id}/remove")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(read_body(response).await.to_vec()).unwrap();
+            let removal_digest = html.split("name=\"digest\" value=\"").nth(1).unwrap().split('"').next().unwrap();
             assert_eq!(
                 app.post_form(
                     &format!("/quma/mods/{installed_id}/remove"),
-                    &format!("csrf_token={csrf}")
+                    &format!("csrf_token={csrf}&digest={removal_digest}")
                 )
                 .await
                 .status(),
                 StatusCode::SEE_OTHER
             );
+            assert!(app.dirs().mod_overlay().join("SPT/user/mods/requested/payload").exists(), "staging cannot remove files");
+            app.login_as("manager", "pass").await;
+            let csrf = app.csrf_token_from("/quma/api/queue/content").await;
+            let digest = spt_quartermaster::queue::review::review(&app.db.lock(), spt_quartermaster::queue::review::ReviewScope::Protected).unwrap().digest;
+            assert_eq!(app.post_form("/quma/queue/apply", &format!("csrf_token={csrf}&scope=protected&digest={digest}")).await.status(), StatusCode::SEE_OTHER);
             assert!(!app
                 .dirs()
                 .mod_overlay()

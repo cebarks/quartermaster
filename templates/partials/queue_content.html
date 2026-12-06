@@ -29,7 +29,12 @@
         <tbody>
         {% for item in &batch.items %}
         <tr>
-            <td>{{ item.action }} {{ item.name }} <span class="badge badge-info">{{ item.item_type }}</span><br><code>{{ item.subject_key }}</code> (row {{ item.row_id }})</td>
+            <td>{{ item.action }} {{ item.name }} <span class="badge badge-info">{{ item.item_type }}</span><br><code>{{ item.subject_key }}</code> (row {{ item.row_id }})
+            {% if item.action == "remove" %}
+            <ol aria-label="Confirmed removal set">{% for target in item.removal_targets() %}
+                <li>{{ target.name }} — {{ target.state.version }} ({{ target.identity.kind() }}, ID {{ target.identity.id() }})</li>
+            {% endfor %}</ol>
+            {% endif %}</td>
             <td>{{ item.source }}{% if let Some(url) = &item.source_url %}<br>{{ url }}{% endif %}<br>Origin: {{ item.origin }}<br>{{ item.policy.as_str() }}</td>
             <td>{{ item.installed_version_label() }} → {{ item.target_version_label() }}{% if let Some(id) = item.target_version_id %}<br>Target version ID: {{ id }}{% endif %}</td>
             <td>

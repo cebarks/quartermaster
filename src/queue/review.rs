@@ -105,7 +105,7 @@ pub struct ReviewItem {
     /// Transitive execution/exclusion requirements, not installed direct edges.
     #[serde(default)]
     pub dependency_footprint: Option<Vec<Prerequisite>>,
-    /// Removal cascades have not been confirmed and therefore remain None.
+    /// Exact confirmed lifecycle footprint; None for unverified legacy removals.
     pub affected_subjects: Option<Vec<String>>,
     /// Canonical metadata preserves unknown fields, request links, dependency
     /// pins and cascade meaning. Missing declarations are NOT an empty graph.
@@ -132,6 +132,18 @@ impl ReviewBatch {
 }
 
 impl ReviewItem {
+    pub fn removal_targets(&self) -> Vec<super::lifecycle::RemovalTarget> {
+        serde_json::from_str::<serde_json::Value>(&self.metadata)
+            .ok()
+            .and_then(|m| {
+                serde_json::from_value::<super::lifecycle::RemovalPreview>(
+                    m["removal_preview"].clone(),
+                )
+                .ok()
+            })
+            .map(|p| p.targets)
+            .unwrap_or_default()
+    }
     pub(crate) fn addon_parent(&self) -> anyhow::Result<&InstalledState> {
         use anyhow::Context;
         let metadata: serde_json::Value = serde_json::from_str(&self.metadata)?;
@@ -186,7 +198,15 @@ impl ReviewItem {
 
     pub fn target_version_label(&self) -> &str {
         if self.action == "remove" {
-            "remove (unconfirmed)"
+            if self.affected_subjects.is_some() {
+                "remove confirmed set"
+            } else {
+                "remove (unconfirmed)"
+            }
+        } else if self.action == "enable" {
+            "enabled"
+        } else if self.action == "disable" {
+            "disabled"
         } else {
             self.target_version.as_deref().unwrap_or("unknown")
         }
@@ -362,12 +382,23 @@ pub(crate) fn review_item(db: &Database, op: &PendingOperation) -> rusqlite::Res
     if recipients_match && item.request_ids.len() == 1 {
         item.reject_request_id = item.request_ids.first().copied();
     }
+    let lifecycle = matches!(item.action.as_str(), "remove" | "enable" | "disable")
+        && parsed
+            .as_ref()
+            .is_some_and(|m| m.get("lifecycle_root").is_some());
+    let lifecycle_validation = lifecycle.then(|| super::lifecycle::validate_item(db, &item));
+    if let Some(Ok(subjects)) = &lifecycle_validation {
+        item.affected_subjects = Some(subjects.clone());
+        item.installed_identity_known = true;
+    }
     item.blocked_reason = if db.queue_row_claimed(op.id)? {
         Some("Unresolved execution claim; reconcile before retrying or unstaging".into())
     } else if !recipients_match {
         Some("Linked request target or decision no longer matches; unstage and review".into())
     } else if db.automatic_retry_needs_review(op.id)? {
         Some("Prior automatic dependency evidence is incomplete; retained child outcomes must not be discarded. Unstage and re-stage with complete dependency pins.".into())
+    } else if let Some(validation) = lifecycle_validation {
+        validation.err().map(|e| e.to_string())
     } else {
         blocked_reason(&item, parsed.as_ref()).map(str::to_owned)
     };

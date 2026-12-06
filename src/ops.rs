@@ -1218,7 +1218,20 @@ pub(crate) fn remove_mod_reserved(
         tracing::info!(addon_name = %addon.name, "removing child addon before parent mod removal");
         remove_addon_reserved(db, dirs, config, addon.id)?;
     }
+    remove_mod_leaf(db, dirs, config, mod_db_id)
+}
 
+/// Reviewed cascades enumerate children explicitly; never discover extra targets here.
+pub(crate) fn remove_mod_leaf(
+    db: &Database,
+    dirs: &QumaDirs,
+    config: &crate::config::Config,
+    mod_db_id: i64,
+) -> Result<()> {
+    anyhow::ensure!(
+        db.list_addons_for_mod(mod_db_id)?.is_empty(),
+        "owned add-ons changed; refusing an implicit removal cascade"
+    );
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_remove")?;
     let mod_info_for_disable = db.get_mod(mod_db_id)?;
     let is_disabled = mod_info_for_disable.as_ref().is_some_and(|m| m.disabled);

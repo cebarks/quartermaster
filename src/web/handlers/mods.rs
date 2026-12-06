@@ -1,6 +1,9 @@
-use std::sync::Arc;
-
+mod lifecycle;
 mod update_targets;
+pub use lifecycle::{
+    removal_preview_addon, removal_preview_mod, remove_addon, remove_mod, toggle_addon_disable,
+    toggle_disable,
+};
 
 use actix_session::Session;
 use actix_web::web::{self, Data, Form, Html, Path, Query};
@@ -352,16 +355,7 @@ async fn get_or_fetch_updates(
     }
 }
 
-/// Check if a mod operation should be queued (server running + queue enabled).
-async fn should_queue_operation(state: &Data<AppState>) -> bool {
-    let config = state.config_cloned();
-    crate::queue::should_queue(&config, false, &state.dirs, state.container_mgr.as_deref())
-        .await
-        .unwrap_or(false)
-}
-
-/// Install/update always prepare protected staged work. Removal retains its runtime queue policy.
-/// A response means the caller should return; only an immediate removal can return `None`.
+/// Install/update always prepare protected staged work; lifecycle actions use their own confirmation path.
 async fn try_queue_mod_op(
     state: &Data<AppState>,
     session: &Session,
@@ -371,76 +365,9 @@ async fn try_queue_mod_op(
     mod_name: &str,
     redirect_url: &str,
 ) -> Result<Option<HttpResponse>, WebError> {
-    if action == QueueAction::Remove && !should_queue_operation(state).await {
-        return Ok(None);
-    }
-
-    // Installs and updates compare captured evidence, never just row existence.
-    if action == QueueAction::Remove {
-        let db = state.db.lock();
-        if db.pending_for_policy(
-            &format!("mod:forge:{forge_mod_id}"),
-            action,
-            crate::db::queue_review::ReviewPolicy::ReviewRequired,
-        )? {
-            let action_str = match action {
-                QueueAction::Install => "install",
-                QueueAction::Update => "update",
-                QueueAction::Remove => "removal",
-            };
-            set_flash(
-                session,
-                &format!("This mod is already queued for {action_str}"),
-                FlashType::Warning,
-            );
-            return Ok(Some(
-                HttpResponse::SeeOther()
-                    .insert_header(("Location", redirect_url))
-                    .finish(),
-            ));
-        }
-    }
-
     match action {
-        QueueAction::Remove => {
-            // Remove doesn't need downloading
-            let db = state.db.clone();
-            let mod_name_owned = mod_name.to_string();
-            match web::block(move || {
-                let db = db.lock();
-                db.insert_pending_op(&crate::db::users::InsertPendingOp {
-                    origin: "web",
-                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                    action: QueueAction::Remove,
-                    forge_mod_id: Some(forge_mod_id),
-                    forge_version_id: None,
-                    mod_name: &mod_name_owned,
-                    metadata: None,
-                    queued_by: None,
-                    item_type: "mod",
-                    forge_addon_id: None,
-                    archive_path: None,
-                    source: "forge",
-                    source_url: None,
-                })
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    set_flash(session, "Mod queued for removal", FlashType::Success);
-                }
-                Ok(Err(rusqlite::Error::SqliteFailure(err, _)))
-                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    set_flash(
-                        session,
-                        "This mod removal is already queued",
-                        FlashType::Info,
-                    );
-                }
-                Ok(Err(e)) => return Err(WebError::from(e)),
-                Err(e) => return Err(WebError::from(e)),
-            }
+        QueueAction::Remove | QueueAction::Enable | QueueAction::Disable => {
+            return Err(WebError::BadRequest("use installed-state staging".into()))
         }
         QueueAction::Install | QueueAction::Update => {
             let version_id = version_id.ok_or(WebError::BadRequest("missing version_id".into()))?;
@@ -527,7 +454,7 @@ fn staged_mod_feedback(
     }
 }
 
-/// Add-on install/update always stage; only removal can return `None` for immediate execution.
+/// Add-on install/update always stage. Lifecycle actions use exact installed-state consent.
 #[allow(clippy::too_many_arguments)]
 async fn try_queue_addon_op(
     state: &Data<AppState>,
@@ -540,77 +467,9 @@ async fn try_queue_addon_op(
     parent_forge_mod_id: i64,
     redirect_url: &str,
 ) -> Result<Option<HttpResponse>, WebError> {
-    if action == QueueAction::Remove && !should_queue_operation(state).await {
-        return Ok(None);
-    }
-
-    // Install/update duplicates must prove retained artifacts at admission.
-    if action == QueueAction::Remove {
-        let db = state.db.lock();
-        if db.pending_for_policy(
-            &format!("addon:forge:{forge_addon_id}"),
-            action,
-            crate::db::queue_review::ReviewPolicy::ReviewRequired,
-        )? {
-            let action_str = match action {
-                QueueAction::Install => "install",
-                QueueAction::Update => "update",
-                QueueAction::Remove => "removal",
-            };
-            set_flash(
-                session,
-                &format!("This addon is already queued for {action_str}"),
-                FlashType::Warning,
-            );
-            return Ok(Some(
-                HttpResponse::SeeOther()
-                    .insert_header(("Location", redirect_url))
-                    .finish(),
-            ));
-        }
-    }
-
     match action {
-        QueueAction::Remove => {
-            // No download needed for remove
-            let db = state.db.clone();
-            let addon_name_owned = addon_name.to_string();
-            let username = user.username.clone();
-            match web::block(move || {
-                let db = db.lock();
-                db.insert_pending_op(&crate::db::users::InsertPendingOp {
-                    origin: "web",
-                    review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
-                    action: QueueAction::Remove,
-                    forge_mod_id: None,
-                    forge_version_id: None,
-                    mod_name: &addon_name_owned,
-                    metadata: None,
-                    queued_by: Some(&username),
-                    item_type: "addon",
-                    forge_addon_id: Some(forge_addon_id),
-                    archive_path: None,
-                    source: "forge",
-                    source_url: None,
-                })
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    set_flash(session, "Addon queued for removal", FlashType::Success);
-                }
-                Ok(Err(rusqlite::Error::SqliteFailure(err, _)))
-                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    set_flash(
-                        session,
-                        "This addon removal is already queued",
-                        FlashType::Info,
-                    );
-                }
-                Ok(Err(e)) => return Err(WebError::from(e)),
-                Err(e) => return Err(WebError::from(e)),
-            }
+        QueueAction::Remove | QueueAction::Enable | QueueAction::Disable => {
+            return Err(WebError::BadRequest("use installed-state staging".into()))
         }
         QueueAction::Install | QueueAction::Update => {
             let version_id = version_id.ok_or(WebError::BadRequest("missing version_id".into()))?;
@@ -1426,21 +1285,6 @@ async fn github_update(
     (rel.version != crate::github::normalize_version(&installed.version)).then_some(rel)
 }
 
-// Caller holds the SVM write lock, shared with overlay transitions.
-fn require_unmounted_overlay(state: &AppState) -> Result<(), WebError> {
-    if state
-        .dirs
-        .spt_overlay()
-        .is_mounted()
-        .map_err(WebError::from)?
-    {
-        return Err(WebError::BadRequest(
-            "Stop the server and unmount its overlay before changing mods".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod runtime_update_tests {
     use super::*;
@@ -1593,141 +1437,6 @@ pub async fn update_mod(
     set_flash(&session, &message, kind);
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", format!("/quma/mods/{id}")))
-        .finish())
-}
-
-pub async fn remove_mod(
-    state: Data<AppState>,
-    path: Path<i64>,
-    req: HttpRequest,
-    session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsRemove)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-    let mod_db_id = path.into_inner();
-
-    // Look up the installed mod for queue metadata
-    let db = state.db.clone();
-    let installed = web::block(move || {
-        let db = db.lock();
-        db.get_mod(mod_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?
-    .ok_or(WebError::NotFound)?;
-
-    // Check if the operation should be queued (only for forge mods)
-    if let Some(forge_mod_id) = installed.forge_mod_id {
-        if let Some(resp) = try_queue_mod_op(
-            &state,
-            &session,
-            QueueAction::Remove,
-            forge_mod_id,
-            None,
-            &installed.name,
-            "/quma/mods#queue",
-        )
-        .await?
-        {
-            return Ok(resp);
-        }
-    }
-
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-
-    let state_guard = state.clone();
-    tracing::info!(mod_db_id, mod_name = %installed.name, "removing mod");
-    web::block(move || {
-        let _overlay_guard = state_guard.svm.write();
-        require_unmounted_overlay(&state_guard)?;
-        let db = db.lock();
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, mod_db_id).map_err(WebError::from)
-    })
-    .await
-    .map_err(WebError::from)??;
-
-    state.update_cache.invalidate();
-    state.integrity_cache.invalidate();
-    state.regenerate_convoy();
-    state.clear_fika_items();
-    state.refresh_svm();
-    set_flash(&session, "Mod removed", FlashType::Success);
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods"))
-        .finish())
-}
-
-pub async fn toggle_disable(
-    state: Data<AppState>,
-    path: Path<i64>,
-    req: HttpRequest,
-    session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsDisable)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-    let mod_db_id = path.into_inner();
-
-    let db = state.db.clone();
-    let installed = web::block(move || {
-        let db = db.lock();
-        db.get_mod(mod_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?
-    .ok_or(WebError::NotFound)?;
-
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let was_disabled = installed.disabled;
-    let mod_name = installed.name.clone();
-    let state_guard = state.clone();
-
-    web::block(move || {
-        let _overlay_guard = state_guard.svm.write();
-        require_unmounted_overlay(&state_guard)?;
-        let db = db.lock();
-        if was_disabled {
-            crate::ops::enable_mod(&db, &dirs, &config, mod_db_id)
-        } else {
-            crate::ops::disable_mod(&db, &dirs, &config, mod_db_id)
-        }
-        .map_err(WebError::from)
-    })
-    .await
-    .map_err(WebError::from)??;
-
-    state.integrity_cache.invalidate();
-    state.regenerate_convoy();
-    state.clear_fika_items();
-
-    if was_disabled {
-        set_flash(
-            &session,
-            &format!("{mod_name} has been enabled"),
-            FlashType::Success,
-        );
-    } else {
-        set_flash(
-            &session,
-            &format!("{mod_name} has been disabled"),
-            FlashType::Success,
-        );
-    }
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{mod_db_id}")))
         .finish())
 }
 
@@ -2434,186 +2143,6 @@ pub async fn update_addon(
 
     // Update immediately
     Err(WebError::BadRequest("Staging did not produce a response".into()).into())
-}
-
-pub async fn remove_addon(
-    form: Form<AddonActionForm>,
-    state: Data<AppState>,
-    req: HttpRequest,
-    session: Session,
-    path: Path<i64>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsRemove)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-
-    let addon_db_id = path.into_inner();
-
-    // Get addon info
-    let db = state.db.clone();
-    let db2 = state.db.clone();
-    let addon = web::block(move || {
-        let db = db.lock();
-        db.get_addon(addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let addon = match addon {
-        Some(a) => a,
-        None => {
-            set_flash(&session, "Addon not found", FlashType::Error);
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-
-    let parent_mod_id = addon.parent_mod_id;
-
-    // Check if the operation should be queued
-    let parent_forge_mod_id_opt = {
-        let db = state.db.lock();
-        db.get_mod(parent_mod_id)
-            .ok()
-            .flatten()
-            .and_then(|m| m.forge_mod_id)
-    };
-    if let Some(parent_forge_mod_id) = parent_forge_mod_id_opt {
-        if let Some(resp) = try_queue_addon_op(
-            &state,
-            &session,
-            &user,
-            QueueAction::Remove,
-            addon.forge_addon_id,
-            None,
-            &addon.name,
-            parent_forge_mod_id,
-            &format!("/quma/mods/{}#queue", parent_mod_id),
-        )
-        .await?
-        {
-            return Ok(resp);
-        }
-    }
-
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-
-    let result = web::block(move || {
-        let db = db2.lock();
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?;
-
-    match result {
-        Ok(_) => {
-            set_flash(&session, "Addon removed successfully", FlashType::Success);
-            state.integrity_cache.invalidate();
-            state.regenerate_convoy();
-            state.clear_fika_items();
-        }
-        Err(e) => {
-            tracing::error!(addon_db_id, err = %e, "addon removal failed");
-            set_flash(
-                &session,
-                &format!("Failed to remove addon: {e}"),
-                FlashType::Error,
-            );
-        }
-    }
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", parent_mod_id)))
-        .finish())
-}
-
-pub async fn toggle_addon_disable(
-    form: Form<AddonActionForm>,
-    state: Data<AppState>,
-    req: HttpRequest,
-    session: Session,
-    path: Path<i64>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsDisable)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-
-    let addon_db_id = path.into_inner();
-
-    // Get addon info
-    let db = state.db.clone();
-    let addon = web::block(move || {
-        let db = db.lock();
-        db.get_addon(addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let addon = match addon {
-        Some(a) => a,
-        None => {
-            set_flash(&session, "Addon not found", FlashType::Error);
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-
-    let parent_mod_id = addon.parent_mod_id;
-    let is_disabled = addon.disabled;
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let db2 = state.db.clone();
-
-    let result = if is_disabled {
-        web::block(move || {
-            let db = db2.lock();
-            crate::ops::enable_addon(&db, &dirs, &config, addon_db_id)
-        })
-        .await
-        .map_err(WebError::from)?
-    } else {
-        web::block(move || {
-            let db = db2.lock();
-            crate::ops::disable_addon(&db, &dirs, &config, addon_db_id)
-        })
-        .await
-        .map_err(WebError::from)?
-    };
-
-    match result {
-        Ok(_) => {
-            let msg = if is_disabled {
-                "Addon enabled successfully"
-            } else {
-                "Addon disabled successfully"
-            };
-            set_flash(&session, msg, FlashType::Success);
-            state.integrity_cache.invalidate();
-            state.regenerate_convoy();
-            state.clear_fika_items();
-        }
-        Err(e) => {
-            tracing::error!(addon_db_id, err = %e, "addon toggle failed");
-            set_flash(
-                &session,
-                &format!("Failed to toggle addon: {e}"),
-                FlashType::Error,
-            );
-        }
-    }
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", parent_mod_id)))
-        .finish())
 }
 
 pub async fn integrity_json(

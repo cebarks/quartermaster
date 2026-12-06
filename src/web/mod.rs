@@ -763,6 +763,10 @@ pub fn configure_app(
         )
         .route(
             "/mods/{id}/remove",
+            web::get().to(handlers::mods::removal_preview_mod),
+        )
+        .route(
+            "/mods/{id}/remove",
             web::post().to(handlers::mods::remove_mod),
         )
         .route(
@@ -792,6 +796,10 @@ pub fn configure_app(
         .route(
             "/addons/{id}/update",
             web::post().to(handlers::mods::update_addon),
+        )
+        .route(
+            "/addons/{id}/remove",
+            web::get().to(handlers::mods::removal_preview_addon),
         )
         .route(
             "/addons/{id}/remove",

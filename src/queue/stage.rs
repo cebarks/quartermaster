@@ -1,4 +1,5 @@
 //! Short, atomic publication of privately prepared Forge installs.
+pub use super::lifecycle::{removal_preview, stage_lifecycle, RemovalPreview, RemovalRoot};
 
 #[cfg(test)]
 mod new_artifacts_tests;

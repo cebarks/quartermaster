@@ -45,20 +45,15 @@
         </form>
         {% endif %}
         {% if user.can("mods.remove") %}
-        <form method="post" action="/quma/mods/{{ mod_info.id }}/remove"
-              data-name="{{ mod_info.name }}"
-              onsubmit="return confirm('Remove ' + this.dataset.name + '?')">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-danger">{% call icons::trash() %}{% endcall %} Remove</button>
-        </form>
+        <a href="/quma/mods/{{ mod_info.id }}/remove" class="btn btn-danger">{% call icons::trash() %}{% endcall %} Review removal</a>
         {% endif %}
         {% if user.can("mods.disable") %}
         <form method="post" action="/quma/mods/{{ mod_info.id }}/toggle-disable">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {% if mod_info.disabled %}
-            <button type="submit" class="btn btn-success">Enable</button>
+            <button type="submit" name="desired" value="enable" class="btn btn-success">Stage enable</button>
             {% else %}
-            <button type="submit" class="btn btn-warning">Disable</button>
+            <button type="submit" name="desired" value="disable" class="btn btn-warning">Stage disable</button>
             {% endif %}
         </form>
         {% endif %}

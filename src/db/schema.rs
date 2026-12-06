@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/030_staged_source_identity.sql"),
     include_str!("../../migrations/031_addon_prerequisites.sql"),
     include_str!("../../migrations/032_queue_requirement_ownership.sql"),
+    include_str!("../../migrations/033_staged_lifecycle.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {

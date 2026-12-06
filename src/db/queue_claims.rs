@@ -161,11 +161,12 @@ impl Database {
                     required_rows.push(child.row_id);
                 }
             }
-            let artifact = item
+            // Non-artifact lifecycle claims retain the legacy NOT NULL column without a file path.
+            let archive_path = item
                 .artifact
                 .as_ref()
-                .context("missing captured artifact")?;
-            self.conn().execute("INSERT INTO queue_claims(attempt_id,row_id,ordinal,subject_key,archive_path,frozen,required_rows,status) VALUES (?1,?2,?3,?4,?5,?6,?7,'claimed')",params![attempt,item.row_id,ordinal,item.subject_key,artifact.path,serde_json::to_string(item)?,serde_json::to_string(&required_rows)?])?;
+                .map_or("", |artifact| artifact.path.as_str());
+            self.conn().execute("INSERT INTO queue_claims(attempt_id,row_id,ordinal,subject_key,archive_path,frozen,required_rows,status) VALUES (?1,?2,?3,?4,?5,?6,?7,'claimed')",params![attempt,item.row_id,ordinal,item.subject_key,archive_path,serde_json::to_string(item)?,serde_json::to_string(&required_rows)?])?;
             claims.push(Claim {
                 attempt,
                 item: (*item).clone(),
@@ -346,6 +347,12 @@ impl Database {
     pub(crate) fn finalize_queue_claim(&self, claim: &Claim) -> Result<()> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         claim.item.validate_required_mods(self)?;
+        if matches!(claim.item.action.as_str(), "remove" | "enable" | "disable") {
+            crate::queue::lifecycle::prove_completed(self, &claim.item)?;
+            self.finish_claim_row(claim)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if claim.item.item_type == "addon" {
             let addon = self
                 .get_addon_by_forge_id(claim.item.forge_addon_id.context("missing addon id")?)?
