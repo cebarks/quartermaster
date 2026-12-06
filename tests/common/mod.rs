@@ -29,6 +29,7 @@ pub struct TestAppBuilder {
     proxy_auth: bool,
     nested_layout: bool,
     fika_installed: bool,
+    mock_fika: bool,
     managed_container: Option<String>,
 }
 
@@ -44,6 +45,7 @@ impl TestAppBuilder {
             proxy_auth: false,
             nested_layout: false,
             fika_installed: false,
+            mock_fika: false,
             managed_container: None,
         }
     }
@@ -101,6 +103,12 @@ impl TestAppBuilder {
     /// Enable the Fika feature flag for navigation and page fixture coverage.
     pub fn with_fika_installed(mut self) -> Self {
         self.fika_installed = true;
+        self
+    }
+
+    pub fn with_mock_fika(mut self) -> Self {
+        self.fika_installed = true;
+        self.mock_fika = true;
         self
     }
 
@@ -247,7 +255,17 @@ impl TestAppBuilder {
             }),
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fika_installed: self.fika_installed,
-            fika_client: None,
+            fika_client: if self.mock_fika {
+                Some(Arc::new(
+                    spt_quartermaster::fika::client::FikaClient::new(
+                        &mock_server.uri(),
+                        "fixture-only".to_string(),
+                    )
+                    .unwrap(),
+                ))
+            } else {
+                None
+            },
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
             headless_service: None,
             fika_items: Arc::new(parking_lot::Mutex::new(None)),

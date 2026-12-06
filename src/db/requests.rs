@@ -194,6 +194,27 @@ impl Database {
         Ok(views)
     }
 
+    /// Bounded own-account summary; reuse the request projection without exposing batch data.
+    pub fn recent_own_request_progress(
+        &self,
+        user_id: i64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM mod_requests WHERE user_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 5",
+        )?;
+        let ids = stmt
+            .query_map([user_id], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut progress = Vec::new();
+        for id in ids {
+            if let Some(request) = self.get_mod_request(id)? {
+                let outcome = self.request_outcome_label(&request)?;
+                progress.push((request.mod_name, outcome));
+            }
+        }
+        Ok(progress)
+    }
+
     pub fn get_mod_request(&self, id: i64) -> rusqlite::Result<Option<ModRequest>> {
         self.conn
             .query_row(

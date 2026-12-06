@@ -4,11 +4,12 @@
 {% block title %}Notes — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("notes", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<div class="flex-between" style="margin-bottom: 1rem">
+<div class="page-heading">
     <h1>Notes</h1>
     <a href="/quma/notes/new" class="btn btn-primary">New Note</a>
 </div>
 
+{% include "partials/play_nav.html" %}
 <h2>My Notes</h2>
 {% if my_notes.is_empty() %}
 <p class="text-muted">No notes yet. <a href="/quma/notes/new">Create one</a>.</p>

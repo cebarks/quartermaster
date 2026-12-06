@@ -3,8 +3,10 @@
 {% block title %}Raid Detail — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("raids", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<div class="flex-between">
+{% include "partials/play_nav.html" %}
+<div class="page-heading">
     <h1>{{ raid.map }} Raid</h1>
+    <a href="/quma/profiles/{{ raid_username }}/raids" class="btn btn-primary">Player raid history</a>
     <span class="badge-lg">
     {% if let Some(status) = raid.exit_status %}
         {% include "raids/partials/outcome_badge.html" %}
@@ -14,7 +16,7 @@
     </span>
 </div>
 
-<div style="display:grid;grid-template-columns:2fr 1fr;gap:1.5rem">
+<div class="play-grid">
     <div>
         <div class="card">
             <h2>Raid Info</h2>

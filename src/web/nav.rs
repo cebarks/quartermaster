@@ -56,7 +56,6 @@ impl NavContext {
                 links: vec![
                     link("Overview", "/quma/", "dashboard"),
                     link("Mods", "/quma/mods", "mods"),
-                    link("Setup", "/quma/setup", "setup"),
                 ],
             },
             NavSection {
@@ -68,6 +67,7 @@ impl NavContext {
                         "profile",
                     ),
                     link("Raid stats", "/quma/stats", "stats"),
+                    link("Player setup", "/quma/setup", "setup"),
                     link("Notes", "/quma/notes", "notes"),
                 ],
             },

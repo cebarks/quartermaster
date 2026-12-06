@@ -3,9 +3,13 @@
 {% block title %}All Raids — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("raids", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>All Raids</h1>
+<div class="page-heading">
+    <h1>All Raids</h1>
+    <a href="/quma/stats" class="btn btn-primary">Raid stats</a>
+</div>
+{% include "partials/play_nav.html" %}
 
-<div class="card">
+<div class="card play-table" tabindex="0" role="region" aria-label="Raid history table">
     <div class="flex-between" style="margin-bottom:1rem">
         <h2 style="margin:0">Raid History</h2>
         <span class="text-muted text-sm">{{ raids.len() }} shown{% if offset > 0 %} (offset {{ offset }}){% endif %}</span>
@@ -19,9 +23,9 @@
         </thead>
         <tbody>
             {% for (raid, username) in raids %}
-            <tr onclick="window.location='/quma/raids/{{ raid.id }}'" style="cursor:pointer">
+            <tr>
                 <td><a href="/quma/profiles/{{ username }}">{{ username }}</a></td>
-                <td>{{ raid.map }}</td>
+                <td><a href="/quma/raids/{{ raid.id }}">{{ raid.map }}</a></td>
                 <td>{{ raid.player_side }}</td>
                 <td class="text-sm text-muted">{{ raid.started_at|fmt("{:.16}") }}</td>
                 <td>{% if let Some(duration) = raid.play_time_seconds %}{{ (duration / 60)|fmt("{}") }}m{% else %}—{% endif %}</td>

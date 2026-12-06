@@ -7,9 +7,9 @@
     </thead>
     <tbody>
         {% for (raid, username) in recent_raids %}
-        <tr onclick="window.location='/quma/raids/{{ raid.id }}'" style="cursor:pointer">
+        <tr>
             <td><a href="/quma/profiles/{{ username }}">{{ username }}</a></td>
-            <td>{{ raid.map }}</td>
+            <td><a href="/quma/raids/{{ raid.id }}">{{ raid.map }}</a></td>
             <td>{{ raid.player_side }}</td>
             <td>{% if let Some(duration) = raid.play_time_seconds %}{{ (duration / 60)|fmt("{}") }}m{% else %}—{% endif %}</td>
             <td>

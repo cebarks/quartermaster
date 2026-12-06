@@ -109,6 +109,7 @@ struct ClientsStatusPartialTemplate {
 #[derive(Template)]
 #[template(path = "partials/dashboard_clients_status.html")]
 struct DashboardClientsStatusTemplate {
+    available: bool,
     healthy_count: usize,
     degraded_count: usize,
     down_count: usize,
@@ -1198,11 +1199,12 @@ pub async fn dashboard_clients_status_partial(
     state: Data<AppState>,
     req: HttpRequest,
 ) -> actix_web::Result<web::Html> {
-    require_auth(&req)?;
+    let user = require_auth(&req)?;
+    require_permission(&user, Permission::SettingsManage)?;
 
-    let raw_clients = match state.client_states() {
-        Some(states) => states.read().await.clone(),
-        None => vec![],
+    let (raw_clients, available) = match state.client_states() {
+        Some(states) => (states.read().await.clone(), true),
+        None => (vec![], false),
     };
 
     let dirs = Arc::clone(&state.dirs);
@@ -1225,6 +1227,7 @@ pub async fn dashboard_clients_status_partial(
     let total_count = raw_clients.len();
 
     let tmpl = DashboardClientsStatusTemplate {
+        available,
         healthy_count,
         degraded_count,
         down_count,

@@ -1,10 +1,33 @@
 {% extends "base.html" %}
 {% import "partials/nav.html" as nav %}
 {% import "partials/icons.html" as icons %}
-{% block title %}Dashboard — Quartermaster{% endblock %}
+{% block title %}Overview — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("dashboard", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>Dashboard</h1>
+<div class="page-heading">
+    <h1>Overview</h1>
+    <a href="/quma/setup" class="btn btn-primary">Player setup</a>
+</div>
+<p class="text-muted">Connection status, your progress, and the work you can act on.</p>
+<div class="overview-actions" aria-label="Overview actions">
+    {% if user.can("queue.manage") %}<a href="/quma/mods?tab=staged" class="btn btn-outline">Review staged changes</a>{% endif %}
+    {% if user.can("requests.resolve") %}<a href="/quma/mods?tab=requests" class="btn btn-outline">Review requests</a>{% endif %}
+    {% if user.can("server.logs") %}<a href="/quma/logs" class="btn btn-outline">Server logs</a>{% endif %}
+    {% if user.can("server.metrics") %}<a href="/quma/metrics" class="btn btn-outline">Server metrics</a>{% endif %}
+</div>
+<section class="card" aria-labelledby="my-progress-heading">
+    <h2 id="my-progress-heading">My progress</h2>
+    <p><a href="/quma/profiles/{{ user.username }}">My profile</a>
+    {% if linked_profile %} · SPT profile linked{% else %} · No SPT profile linked to this account.{% endif %}</p>
+    <h3>My latest raid</h3>
+    {% if let Some(raid) = latest_raid %}
+    <p><a href="/quma/raids/{{ raid.id }}">{{ raid.map }} · {{ raid.started_at }}</a>
+        {% if let Some(status) = raid.exit_status %} · {{ status }}{% else %} · In progress{% endif %}</p>
+    {% else %}
+    <p class="text-muted">No raids recorded yet.</p>
+    {% endif %}
+    <a href="/quma/profiles/{{ user.username }}/raids">My raid history</a>
+</section>
 
 <div class="card" style="padding: 0.75rem 1.25rem">
     <div class="flex-between">
@@ -21,16 +44,16 @@
 </div>
 
 <div hx-get="/quma/api/dashboard/mods" hx-trigger="load, every 60s, sse:modsChanged" hx-swap="innerHTML">
-    <div class="card"><h3>Mods</h3><span class="loading-pulse">Loading...</span></div>
+    <div class="card"><h2>Mods</h2><span class="loading-pulse" role="status">Loading mod summary...</span></div>
 </div>
 
 <div class="card">
-    <div class="card-header"><h3>Online Players</h3></div>
+    <div class="card-header"><h2>Online Players</h2></div>
     <div class="card-body"
          hx-get="/quma/api/dashboard/players"
          hx-trigger="load, every 60s, sse:playerRegistered, sse:raidStarted, sse:raidEnded"
          hx-swap="innerHTML">
-        <p class="text-muted">Loading...</p>
+        <p class="text-muted" role="status">Loading players...</p>
     </div>
 </div>
 
@@ -69,7 +92,7 @@
         <div class="stat-detail">mod delivery enabled</div>
     </div>
     {% endif %}
-    {% if nav.fika_installed %}
+    {% if nav.fika_installed && user.can("settings.manage") %}
     <a href="/quma/headless" class="stat-card" style="border-left-color: var(--border)">
         <div class="stat-label">Headless Clients</div>
         <div hx-get="/quma/api/dashboard/headless-status" hx-trigger="load, every 30s, sse:headlessChanged" hx-swap="innerHTML">

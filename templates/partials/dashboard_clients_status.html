@@ -1,5 +1,7 @@
 {% import "clients/partials/badges.html" as badges %}
-{% if total_count == 0 %}
+{% if !available %}
+<p class="text-muted" role="status">Headless status unavailable</p>
+{% elif total_count == 0 %}
 <div class="stat-value" style="font-size: 1rem;">
     <span class="text-muted">No clients</span>
 </div>

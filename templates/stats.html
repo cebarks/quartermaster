@@ -4,7 +4,11 @@
 {% block title %}Stats — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("stats", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>Stats</h1>
+<div class="page-heading">
+    <h1>Raid stats</h1>
+    <a href="/quma/raids" class="btn btn-primary">Browse raid history</a>
+</div>
+{% include "partials/play_nav.html" %}
 
 <div class="tab-bar">
     <button class="tab active" data-tab="raids" onclick="tabSwitch(this, {toggle: '.stats-tab', query: true})">Raids</button>
@@ -28,7 +32,7 @@
             </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.5rem">
+        <div class="play-grid">
             <div class="card">
                 <h2>PMC</h2>
                 <div class="stat-card-grid">
@@ -64,7 +68,7 @@
             </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.5rem">
+        <div class="play-grid">
             <div class="card">
                 <h2>Map Popularity</h2>
                 {% if raid_stats.map_counts.is_empty() %}
@@ -113,7 +117,7 @@
                 <h2 style="margin:0">Recent Raids</h2>
                 <a href="/quma/raids" class="btn btn-sm btn-outline">View All</a>
             </div>
-            <div id="recent-raids" hx-get="/quma/api/raids/recent" hx-trigger="sse:raidEnded" hx-swap="innerHTML">
+            <div id="recent-raids" class="play-table" tabindex="0" role="region" aria-label="Recent raids table" hx-get="/quma/api/raids/recent" hx-trigger="sse:raidEnded" hx-swap="innerHTML">
                 {% include "raids/partials/recent.html" %}
             </div>
         </div>
@@ -126,7 +130,7 @@
         </div>
         {% else %}
         <p class="text-muted text-sm" style="margin-bottom:1rem">Players with {{ min_raids }}+ completed raids</p>
-        <div class="card" style="padding:0;overflow-x:auto">
+        <div class="card play-table" tabindex="0" role="region" aria-label="Leaderboard table">
             <table>
                 <thead>
                     <tr>
