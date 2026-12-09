@@ -901,6 +901,15 @@ mod tests {
     }
 
     #[test]
+    fn publication_nested_bundle_is_ready_before_ordinary_start() {
+        super::super::test_support::run(
+            "headless::exclusions::runtime::tests::publication_nested_bundle_is_ready_before_ordinary_start",
+            "diagnostic-publication-nested",
+            |f| async move { super::super::test_support::run_nested_publication_case(f).await },
+        );
+    }
+
+    #[test]
     fn publication_missing_size_refuses_ordinary_start_and_preserves_complete_state() {
         super::super::test_support::run(
             "headless::exclusions::runtime::tests::publication_missing_size_refuses_ordinary_start_and_preserves_complete_state",

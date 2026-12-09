@@ -22,6 +22,15 @@ use std::{
 use xxhash_rust::xxh3::Xxh3;
 
 #[cfg(test)]
+use crate::spt::scoped::PAYLOAD_OPEN_ATTEMPTS;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_NAMESPACE_VALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_PAYLOAD_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 static BULK_READS: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -400,10 +409,42 @@ fn managed_evidence(
 
 fn exact_name(name: &str) -> Result<PathBuf> {
     let path = relative_path(name)?;
-    if path.to_str() != Some(name) || path.components().collect::<PathBuf>() != path {
-        bail!("noncanonical published path");
+    let canonical = path.components().collect::<PathBuf>();
+    if canonical.to_str() != Some(name) {
+        bail!("noncanonical published path: {name:?}");
     }
-    Ok(path)
+    Ok(canonical)
+}
+
+fn bundle_paths(
+    layout: crate::spt::layout::RuntimeLayout,
+    entry: &crate::spt::server::BundleManifestEntry,
+) -> Result<(PathBuf, PathBuf)> {
+    let mod_path = exact_name(&entry.mod_path).with_context(|| {
+        format!(
+            "unsafe or inconsistent SPT bundle path: ModPath {:?}",
+            entry.mod_path
+        )
+    })?;
+    let filename = exact_name(&entry.file_name).with_context(|| {
+        format!(
+            "unsafe or inconsistent SPT bundle path: FileName {:?}",
+            entry.file_name
+        )
+    })?;
+    if mod_path.components().count() != 3 || !mod_path.starts_with("user/mods") {
+        bail!(
+            "unsafe or inconsistent SPT bundle path: ModPath {:?}",
+            entry.mod_path
+        );
+    }
+    let runtime = Path::new(layout.directory());
+    let source = runtime.join(mod_path).join("bundles").join(&filename);
+    let destination = runtime
+        .join("user/cache/bundles")
+        .join(format!("{:08X}", entry.crc))
+        .join(filename);
+    Ok((source, destination))
 }
 
 impl PreparationInventory {
@@ -429,26 +470,11 @@ impl PreparationInventory {
         #[cfg(test)]
         inventory_probe::after_open()?;
         let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-        let runtime = layout.directory();
         let mut definitions = BTreeMap::<PathBuf, InventoryDefinition>::new();
         let mut bundle_sources = BTreeSet::new();
         // Validate the complete typed inventory before opening or reducing a source.
         for entry in &manifest {
-            let source = exact_name(&entry.mod_path)?;
-            let leaf = exact_name(&entry.file_name)?;
-            if leaf.components().count() != 1
-                || !source.starts_with(format!("{runtime}/user/mods"))
-                || source.components().count() < 6
-                || source.parent().and_then(|p| p.file_name())
-                    != Some(std::ffi::OsStr::new("bundles"))
-                || source.file_name() != leaf.file_name()
-            {
-                bail!("unsafe or inconsistent SPT bundle path");
-            }
-            let destination = PathBuf::from(format!(
-                "{runtime}/user/cache/bundles/{:08X}/{}",
-                entry.crc, entry.file_name
-            ));
+            let (source, destination) = bundle_paths(layout, entry)?;
             if definitions.contains_key(&destination) || !bundle_sources.insert(source.clone()) {
                 bail!("duplicate or conflicting bundle inventory");
             }
@@ -461,8 +487,10 @@ impl PreparationInventory {
                 },
             );
         }
+        let mut discovered = BTreeMap::new();
         for folder in ["BepInEx/plugins", "BepInEx/patchers", "BepInEx/config"] {
-            for path in layers.visible_files(Path::new(folder))? {
+            for (path, evidence) in layers.visible_metadata_files(Path::new(folder))? {
+                discovered.insert(path.clone(), evidence);
                 if definitions
                     .insert(
                         path.clone(),
@@ -493,6 +521,27 @@ impl PreparationInventory {
                 bail!("duplicate Managed publication identity");
             }
         }
+        for destination in definitions.keys() {
+            for ancestor in destination.ancestors().skip(1) {
+                if definitions.contains_key(ancestor) {
+                    bail!("conflicting publication ancestor: {}", ancestor.display());
+                }
+            }
+        }
+        #[cfg(test)]
+        AFTER_NAMESPACE_VALIDATION.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        layers.verify_identity()?;
+        let mut confirmed = BTreeMap::new();
+        for folder in ["BepInEx/plugins", "BepInEx/patchers", "BepInEx/config"] {
+            confirmed.extend(layers.visible_metadata_files(Path::new(folder))?);
+        }
+        if confirmed != discovered {
+            bail!("published namespace changed during inventory validation");
+        }
         let mut files = BTreeMap::new();
         let mut identity = Sha256::new();
         for (destination, definition) in definitions {
@@ -501,10 +550,32 @@ impl PreparationInventory {
                 bundle,
                 managed,
             } = definition;
-            let (_, file) = layers
-                .read_exact_source(&source, false)?
+            let (layer, file) = layers
+                .read_exact_source(&source, discovered.contains_key(&source))?
                 .with_context(|| format!("missing published source {}", source.display()))?;
-            let digests = digest_file(file)?;
+            let opened_identity = crate::spt::scoped::PublicationIdentity::from_file(&file)?;
+            if discovered
+                .get(&source)
+                .is_some_and(|expected| *expected != (layer, opened_identity.clone()))
+            {
+                bail!(
+                    "published source changed after namespace validation: {}",
+                    source.display()
+                );
+            }
+            #[cfg(test)]
+            AFTER_PAYLOAD_OPEN.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            let digests = digest_file(file.try_clone()?)?;
+            if crate::spt::scoped::PublicationIdentity::from_file(&file)? != opened_identity {
+                bail!(
+                    "published source changed during verification: {}",
+                    source.display()
+                );
+            }
             #[cfg(test)]
             BULK_READS[1].fetch_add(digests.size, std::sync::atomic::Ordering::Relaxed);
             if let Some(expected) = managed {
@@ -536,6 +607,7 @@ impl PreparationInventory {
                 },
             );
         }
+        layers.verify_identity()?;
         Ok(Self {
             files,
             identity: format!("{:x}", identity.finalize()),
@@ -848,11 +920,263 @@ mod tests {
     }
 
     #[test]
+    fn bundle_paths_preserve_nested_names_and_runtime_layout() {
+        use crate::spt::layout::RuntimeLayout;
+        let mut entry = BundleManifestEntry {
+            mod_path: "user/mods/BundleProbe".into(),
+            file_name: "assets/example.bundle".into(),
+            crc: 891568578,
+            size: 3,
+        };
+        for (layout, runtime) in [
+            (RuntimeLayout::Current, "SPT_Runtime"),
+            (RuntimeLayout::Legacy, "SPT"),
+        ] {
+            let (source, destination) = bundle_paths(layout, &entry).unwrap();
+            assert_eq!(
+                source,
+                PathBuf::from(format!(
+                    "{runtime}/user/mods/BundleProbe/bundles/assets/example.bundle"
+                ))
+            );
+            assert_eq!(
+                destination,
+                PathBuf::from(format!(
+                    "{runtime}/user/cache/bundles/352441C2/assets/example.bundle"
+                ))
+            );
+        }
+        entry.crc = 0;
+        entry.file_name = "example.bundle".into();
+        assert!(bundle_paths(RuntimeLayout::Current, &entry)
+            .unwrap()
+            .1
+            .ends_with("00000000/example.bundle"));
+        entry.crc = u32::MAX;
+        assert!(bundle_paths(RuntimeLayout::Current, &entry)
+            .unwrap()
+            .1
+            .ends_with("FFFFFFFF/example.bundle"));
+        for bad in [
+            "",
+            "/absolute",
+            "C:/drive",
+            "a\\b",
+            "../bad",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a/b/",
+            "a\0b",
+        ] {
+            let mut malformed = entry.clone();
+            malformed.file_name = bad.into();
+            assert!(
+                bundle_paths(RuntimeLayout::Current, &malformed).is_err(),
+                "filename {bad:?}"
+            );
+        }
+        for bad in [
+            "",
+            "/user/mods/x",
+            "C:/mods/x",
+            "user\\mods\\x",
+            "user/mods/../x",
+            "user/mods/./x",
+            "user//mods/x",
+            "user/mods/x/",
+            "user/mods/x\0y",
+            "other/mods/x",
+            "SPT_Runtime/user/mods/x/bundles/a",
+        ] {
+            let mut malformed = entry.clone();
+            malformed.mod_path = bad.into();
+            assert!(
+                bundle_paths(RuntimeLayout::Current, &malformed).is_err(),
+                "mod path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_inventory_rejects_ancestor_paths_before_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        std::fs::create_dir_all(&dirs.spt_server).unwrap();
+        let plugin = dirs.spt_server.join("BepInEx/plugins/visible.dll");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(plugin, b"visible publication").unwrap();
+        let entry = |name: &str| BundleManifestEntry {
+            mod_path: "user/mods/BundleProbe".into(),
+            file_name: name.into(),
+            crc: 891568578,
+            size: 3,
+        };
+        for rows in [
+            vec![entry("a.bundle"), entry("a.bundle/child.bundle")],
+            vec![entry("a.bundle/child.bundle"), entry("a.bundle")],
+        ] {
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+            let err = inventory_from_manifest(&dirs, rows)
+                .err()
+                .expect("ancestor must fail");
+            assert!(format!("{err:#}").contains("ancestor"), "{err:#}");
+            assert_eq!(PAYLOAD_OPEN_ATTEMPTS.with(|count| count.get()), 0);
+        }
+        let mut bad_mod = entry("late.bundle");
+        bad_mod.mod_path = "user/mods/../invalid".into();
+        for rows in [
+            vec![entry("valid.bundle"), entry("bad/../invalid.bundle")],
+            vec![entry("valid.bundle"), bad_mod],
+            vec![entry("valid.bundle"), entry("valid.bundle")],
+        ] {
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+            assert!(inventory_from_manifest(&dirs, rows).is_err());
+            assert_eq!(PAYLOAD_OPEN_ATTEMPTS.with(|count| count.get()), 0);
+        }
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+        assert!(inventory_from_manifest(&dirs, vec![entry("missing.bundle")]).is_err());
+        assert!(
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| count.get()) > 0,
+            "oracle must observe attempted opens even if inventory fails"
+        );
+    }
+
+    #[test]
+    fn namespace_confirmation_refuses_insertions_replacements_and_layer_changes_before_reads() {
+        for change in [
+            "insert",
+            "replace",
+            "upper",
+            "mutate",
+            "same-size",
+            "xattr",
+            "missing-root",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_root(temp.path().to_owned());
+            let plugin = dirs.spt_server.join("BepInEx/plugins/visible.dll");
+            std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+            std::fs::write(&plugin, b"visible").unwrap();
+            let upper = dirs.mod_overlay().join("BepInEx/plugins/visible.dll");
+            if change == "upper" {
+                std::fs::create_dir_all(dirs.mod_overlay()).unwrap();
+            }
+            let retained_original = dirs.root.join("retained-original.dll");
+            let path = plugin.clone();
+            let missing_root = dirs.runtime_upper();
+            AFTER_NAMESPACE_VALIDATION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    match change {
+                        "insert" => std::fs::write(path.with_file_name("new.dll"), b"new").unwrap(),
+                        "replace" => {
+                            std::fs::rename(&path, retained_original).unwrap();
+                            std::fs::write(path, b"replacement").unwrap();
+                        }
+                        "upper" => {
+                            std::fs::create_dir_all(upper.parent().unwrap()).unwrap();
+                            std::fs::write(upper, b"upper").unwrap();
+                        }
+                        "mutate" => std::fs::write(path, b"changed size").unwrap(),
+                        "same-size" => std::fs::write(path, b"changed").unwrap(),
+                        "missing-root" => std::fs::create_dir_all(missing_root).unwrap(),
+                        "xattr" => {
+                            use std::os::fd::AsRawFd;
+                            let file = std::fs::File::open(path).unwrap();
+                            // SAFETY: live fixture file and constant attribute/value.
+                            assert_eq!(
+                                unsafe {
+                                    libc::fsetxattr(
+                                        file.as_raw_fd(),
+                                        c"user.probe".as_ptr(),
+                                        b"y".as_ptr().cast(),
+                                        1,
+                                        0,
+                                    )
+                                },
+                                0
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }))
+            });
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+            let error = inventory_from_manifest(&dirs, vec![])
+                .expect_err(&format!("namespace mutation {change} must be refused"));
+            let expected_stage = if change == "missing-root" {
+                "installation layer appeared"
+            } else {
+                "published namespace changed during inventory validation"
+            };
+            assert!(
+                format!("{error:#}").contains(expected_stage),
+                "{change}: {error:#}"
+            );
+            assert_eq!(
+                PAYLOAD_OPEN_ATTEMPTS.with(|count| count.get()),
+                0,
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_refuses_same_inode_change_after_readable_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_owned());
+        let plugin = dirs.spt_server.join("BepInEx/plugins/visible.dll");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"visible").unwrap();
+        AFTER_PAYLOAD_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(plugin, b"changed").unwrap();
+            }))
+        });
+        let error = inventory_from_manifest(&dirs, vec![]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("changed during verification"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn bundle_paths_accept_transport_fixture_or_explicit_capture() {
+        use crate::spt::layout::RuntimeLayout;
+        let body = match std::env::var_os("QUMA_BUNDLE_MANIFEST_CAPTURE") {
+            Some(path) => std::fs::read(path).expect("read explicit captured manifest"),
+            None => include_bytes!("../../tests/fixtures/spt/bundle-manifest-real-contract.json")
+                .to_vec(),
+        };
+        let manifest: Vec<BundleManifestEntry> = serde_json::from_slice(&body).unwrap();
+        assert!(!manifest.is_empty());
+        for layout in [RuntimeLayout::Current, RuntimeLayout::Legacy] {
+            let mut sources = BTreeSet::new();
+            let mut destinations = BTreeSet::new();
+            for entry in &manifest {
+                let (source, destination) = bundle_paths(layout, entry).unwrap();
+                assert!(sources.insert(source));
+                assert!(destinations.insert(destination));
+            }
+            for path in &destinations {
+                assert!(!path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| destinations.contains(parent)));
+            }
+        }
+        println!(
+            "validated {} manifest entries in both layouts",
+            manifest.len()
+        );
+    }
+
+    #[test]
     fn current_and_legacy_bundles_require_exact_bytes_before_private_placement() {
         for runtime in ["SPT_Runtime", "SPT"] {
             let temp = tempfile::tempdir().unwrap();
             let dirs = QumaDirs::from_root(temp.path().to_owned());
-            let source = format!("{runtime}/user/mods/Native/bundles/native.bundle");
+            let source = format!("{runtime}/user/mods/Native/bundles/assets/native.bundle");
             let published = dirs.mod_overlay().join(&source);
             std::fs::create_dir_all(published.parent().unwrap()).unwrap();
             std::fs::write(&published, b"bundle").unwrap();
@@ -865,17 +1189,23 @@ mod tests {
                 std::fs::create_dir_all(path).unwrap();
             }
             let entry = BundleManifestEntry {
-                mod_path: source.clone(),
-                file_name: "native.bundle".into(),
+                mod_path: "user/mods/Native".into(),
+                file_name: "assets/native.bundle".into(),
                 crc: 2776314621,
                 size: 6,
             };
             let inventory = inventory_from_manifest(&dirs, vec![entry.clone()]).unwrap();
+            let expected_identity = match runtime {
+                "SPT_Runtime" => "80537d30eff7c300d4ee99e957f895d703c107ff93f42ecc33bcd69bebe578d2",
+                "SPT" => "797f13339128426b6916d5be2a60f8666c98f01b432a28a6f493167ba30920fc",
+                _ => unreachable!(),
+            };
+            assert_eq!(inventory.identity, expected_identity);
             let target = dirs.headless_upper(1).join(format!(
-                "{runtime}/user/cache/bundles/A57B32FD/native.bundle"
+                "{runtime}/user/cache/bundles/A57B32FD/assets/native.bundle"
             ));
             assert!(inventory.files.contains_key(&PathBuf::from(format!(
-                "{runtime}/user/cache/bundles/A57B32FD/native.bundle"
+                "{runtime}/user/cache/bundles/A57B32FD/assets/native.bundle"
             ))));
             std::fs::write(&published, b"changed").unwrap();
             assert!(inventory_from_manifest(&dirs, vec![entry.clone()]).is_err());
@@ -1497,7 +1827,7 @@ mod tests {
             std::fs::write(&published, b"bundle").unwrap();
             std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
             let valid = BundleManifestEntry {
-                mod_path: source.clone(),
+                mod_path: "user/mods/Example".into(),
                 file_name: "example.bundle".into(),
                 crc: 2776314621,
                 size: 6,
@@ -1517,7 +1847,7 @@ mod tests {
                     vec![
                         valid.clone(),
                         BundleManifestEntry {
-                            mod_path: second,
+                            mod_path: "user/mods/Other".into(),
                             ..valid.clone()
                         }
                     ]

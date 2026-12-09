@@ -2033,7 +2033,7 @@ pub(crate) mod tests {
                 Mock::given(method("GET"))
                     .and(path("/singleplayer/bundles"))
                     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                        {"ModPath":"SPT_Runtime/user/mods/Example/bundles/example.bundle",
+                        {"ModPath":"user/mods/Example",
                          "FileName":"example.bundle","Crc":2776314621u64,"Size":6}
                     ])))
                     .mount(&http).await;
@@ -2427,7 +2427,7 @@ pub(crate) mod tests {
                     let http = MockServer::start().await;
                     for (url, body) in [
                         ("/singleplayer/bundles", serde_json::json!([{
-                            "ModPath":"SPT_Runtime/user/mods/Example/bundles/example.bundle",
+                            "ModPath":"user/mods/Example",
                             "FileName":"example.bundle","Crc":2776314621u64,"Size":6
                         }])),
                         ("/launcher/v2/ping", serde_json::json!({"Response":"Pong!"})),

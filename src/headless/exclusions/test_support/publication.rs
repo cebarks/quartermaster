@@ -25,8 +25,9 @@ use std::{
     },
 };
 
-const VALID: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/LayerProbe/bundles/layer.bundle\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088,\"Size\":15}]";
-const MISSING_SIZE: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/LayerProbe/bundles/layer.bundle\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088}]";
+const VALID: &str = "[{\"ModPath\":\"user/mods/LayerProbe\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088,\"Size\":15}]";
+const MISSING_SIZE: &str =
+    "[{\"ModPath\":\"user/mods/LayerProbe\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088}]";
 const INVENTORY: &str = "75fa10f9179569063629f4ce29020bf1b39e34ac204b97f77762c77ec7278a69";
 const OUTPUT: [(&str, &str, &str); 7] = [
     (
@@ -170,6 +171,36 @@ fn seed(d: &QumaDirs) {
     let marker = d.spt_server.join("SPT_Runtime/SPT.Server.deps.json");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(marker, b"{}").unwrap();
+}
+
+const NESTED_SOURCE: &str = "SPT_Runtime/user/mods/Example/bundles/assets/example.bundle";
+const NESTED_DESTINATION: &str = "SPT_Runtime/user/cache/bundles/A57B32FD/assets/example.bundle";
+const NESTED_MANIFEST: &str = r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6}]"#;
+
+pub(super) fn assert_nested_request_time(d: &QumaDirs) {
+    let upper = d.headless_upper(1);
+    let path = upper.join(NESTED_DESTINATION);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes, b"bundle");
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(d.root.join("headless-policy/client-1/preparation.json")).unwrap(),
+    )
+    .unwrap();
+    let metadata = std::fs::metadata(&upper).unwrap();
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(receipt["upper_dev"], metadata.dev());
+    assert_eq!(receipt["upper_ino"], metadata.ino());
+    assert_eq!(
+        receipt["files"][NESTED_DESTINATION]["digest"],
+        format!("{:x}", sha2::Sha256::digest(&bytes))
+    );
+    assert_eq!(receipt["files"][NESTED_DESTINATION]["size"], 6);
+    assert_eq!(receipt["files"].as_object().unwrap().len(), 1);
+    let journal: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(journal["version"], 3);
 }
 
 pub(super) fn assert_request_time(d: &QumaDirs) {
@@ -616,7 +647,7 @@ pub(crate) fn assert_trace(case: &str, lines: &[String]) {
     assert_eq!(starts, 1, "start count {lines:?}");
     assert_eq!(
         stops,
-        usize::from(case.ends_with("missing-size")),
+        usize::from(case.ends_with("missing-size") || case == "diagnostic-publication-nested"),
         "stop count {lines:?}"
     );
     assert!(
@@ -627,6 +658,77 @@ pub(crate) fn assert_trace(case: &str, lines: &[String]) {
                 || s == "POST /containers/fika-headless-1/stop?t=1 HTTP/1.1"),
         "unexpected Docker call {lines:?}"
     );
+}
+
+pub(crate) async fn run_nested_publication_case(f: Fixture) {
+    let mut server = OwnedManifest::start();
+    let result = std::panic::AssertUnwindSafe(async {
+        *server.body.lock().unwrap() = NESTED_MANIFEST;
+        let mut config = crate::config::Config::default();
+        config.server_host = Some("127.0.0.1".into());
+        config.server_port = Some(server.port);
+        config.save(&f.dirs.config_path()).unwrap();
+        for root in [f.dirs.runtime_upper(), f.dirs.root.join("queue")] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        for (name, bytes) in PRESERVED {
+            let path = preserved_path(&f.dirs, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
+        let source = f.dirs.mod_overlay().join(NESTED_SOURCE);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, b"bundle").unwrap();
+        let marker = f.dirs.spt_server.join("SPT_Runtime/SPT.Server.deps.json");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, b"{}").unwrap();
+        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+            .await
+            .unwrap();
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_nested_request_time(&f.dirs);
+        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        guard.validate(&f.dirs, 1).unwrap();
+        f.manager.stop("fika-headless-1").await.unwrap();
+        drop(guard);
+        for body in [
+            r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6},{"ModPath":"user/mods/../bad","FileName":"late.bundle","Crc":2776314621,"Size":6}]"#,
+            r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6},{"ModPath":"user/mods/Example","FileName":"late/../bad.bundle","Crc":2776314621,"Size":6}]"#,
+        ] {
+            *server.body.lock().unwrap() = body;
+            let before = protected_snapshot(&f.dirs);
+            let prior_trace = trace(&f.dirs);
+            let prior_requests = server.requests.load(Ordering::SeqCst);
+            let receipt_path = f.dirs.root.join("headless-policy/client-1/preparation.json");
+            let prior_receipt = std::fs::read(&receipt_path).unwrap();
+            let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+            let error = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+                .await.expect_err("late invalid manifest must not start");
+            assert!(format!("{error:#}").contains("unsafe"), "{error:#}");
+            assert_eq!(server.requests.load(Ordering::SeqCst), prior_requests + 1);
+            assert_eq!(std::fs::read(receipt_path).unwrap(), prior_receipt);
+            assert_eq!(protected_snapshot(&f.dirs), before);
+            let after_trace = trace(&f.dirs);
+            assert!(after_trace[prior_trace.len()..].iter().all(|line| line == "GET /containers/fika-headless-1/json HTTP/1.1"));
+        }
+        assert_eq!(
+            trace(&f.dirs)
+                .iter()
+                .filter(|line| line.contains("/start"))
+                .count(),
+            1
+        );
+    })
+    .catch_unwind()
+    .await;
+    let join = server.stop_join();
+    assert!(join.is_ok());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_err());
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 pub(crate) async fn run_publication_case(f: Fixture, negative: bool) {

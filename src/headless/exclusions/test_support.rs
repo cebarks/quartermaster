@@ -4,8 +4,8 @@ mod publication;
 pub(crate) use publication::cold::run_matrix as run_cold_creation_matrix;
 pub(crate) use publication::OwnedManifest;
 pub(crate) use publication::{
-    run_filtered_matrix, run_manifest_matrix, run_namespace_matrix, run_ownership_matrix,
-    run_publication_case,
+    run_filtered_matrix, run_manifest_matrix, run_namespace_matrix, run_nested_publication_case,
+    run_ownership_matrix, run_publication_case,
 };
 use std::{
     collections::BTreeMap,
@@ -77,7 +77,7 @@ impl ManifestServer {
                 }
                 if request.starts_with(b"GET /singleplayer/bundles ") {
                     count.fetch_add(1, Ordering::SeqCst);
-                    let body = b"[{\"ModPath\":\"SPT_Runtime/user/mods/Example/bundles/example.bundle\",\"FileName\":\"example.bundle\",\"Crc\":2776314621,\"Size\":6}]";
+                    let body = b"[{\"ModPath\":\"user/mods/Example\",\"FileName\":\"example.bundle\",\"Crc\":2776314621,\"Size\":6}]";
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                     stream.write_all(body).unwrap();
                 } else {
@@ -1393,7 +1393,9 @@ where
                                     && starts == 2)),
                         "publication must start original exited bound client"
                     );
-                    if scenario.starts_with("diagnostic-publication-ownership-") {
+                    if scenario == "diagnostic-publication-nested" {
+                        publication::assert_nested_request_time(&dirs);
+                    } else if scenario.starts_with("diagnostic-publication-ownership-") {
                         publication::ownership::assert_request_time(&dirs, &scenario, starts == 2);
                     } else if scenario.starts_with("diagnostic-publication-namespace-") {
                         publication::namespace::assert_request_time(&dirs, &scenario);

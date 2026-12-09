@@ -50,8 +50,8 @@ struct RefusalProof {
     entrypoint_absent: bool,
     bootstrap_absent: bool,
 }
-const MANIFEST: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/Native/bundles/native.bundle\",\"FileName\":\"native.bundle\",\"Crc\":2776314621,\"Size\":6}]";
-const SECOND_MANIFEST: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/Native/bundles/native.bundle\",\"FileName\":\"native.bundle\",\"Crc\":2776314621,\"Size\":6},{\"ModPath\":\"SPT_Runtime/user/mods/Native/bundles/second.bundle\",\"FileName\":\"second.bundle\",\"Crc\":4082391168,\"Size\":18}]";
+const MANIFEST: &str = "[{\"ModPath\":\"user/mods/Native\",\"FileName\":\"native.bundle\",\"Crc\":2776314621,\"Size\":6}]";
+const SECOND_MANIFEST: &str = "[{\"ModPath\":\"user/mods/Native\",\"FileName\":\"native.bundle\",\"Crc\":2776314621,\"Size\":6},{\"ModPath\":\"user/mods/Native\",\"FileName\":\"second.bundle\",\"Crc\":4082391168,\"Size\":18}]";
 const PRIVATE_CONTAINERS_CONF: &str = "[engine]\nlock_type = \"file\"\ncgroup_manager = \"cgroupfs\"\nconmon_cgroup = \"none\"\n[containers]\ncgroups = \"disabled\"\n";
 
 #[derive(serde::Serialize, serde::Deserialize)]

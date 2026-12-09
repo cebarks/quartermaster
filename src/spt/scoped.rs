@@ -4,6 +4,36 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, OpenOptions};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAYLOAD_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static AFTER_METADATA_WHITEOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Metadata evidence excludes access time, which readable opens may update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl PublicationIdentity {
+    pub(crate) fn from_file(file: &File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 /// An explicitly selected root. All subsequent I/O uses its directory handle.
 pub(crate) struct ScopedDir {
     path: PathBuf,
@@ -245,6 +275,81 @@ impl ScopedDir {
         Ok(names)
     }
 
+    /// Classify an overlay entry using a metadata-only descriptor, never a readable payload handle.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlay_file_metadata(&self, path: &Path) -> Result<Option<PublicationIdentity>> {
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let relative = self.resolve(path)?;
+        if relative != path {
+            bail!("opened file is outside the allowed namespace");
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+        let file = self.dir.open_with(&relative, &options)?.into_std();
+        let metadata = file.metadata()?;
+        let identity = PublicationIdentity::from_file(&file)?;
+        if is_kernel_whiteout(metadata.mode(), metadata.rdev()) {
+            self.verify_publication_identity(path, &file, &identity)?;
+            return Ok(None);
+        }
+        if !metadata.is_file() || self.opened_relative_path(&file)? != path {
+            bail!("source is not an exact regular file");
+        }
+        if identity.size == 0 {
+            let proc_path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            for attr in [
+                c"trusted.overlay.whiteout",
+                c"user.overlay.whiteout",
+                c"user.fuseoverlayfs.whiteout",
+            ] {
+                // SAFETY: live O_PATH descriptor and NUL-terminated strings; null buffer only probes presence.
+                let size = unsafe {
+                    libc::getxattr(proc_path.as_ptr(), attr.as_ptr(), std::ptr::null_mut(), 0)
+                };
+                if size >= 0 {
+                    #[cfg(test)]
+                    AFTER_METADATA_WHITEOUT.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    self.verify_publication_identity(path, &file, &identity)?;
+                    return Ok(None);
+                }
+                let error = std::io::Error::last_os_error();
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENODATA | libc::ENOTSUP | libc::EPERM)
+                ) {
+                    return Err(error.into());
+                }
+            }
+        }
+        self.verify_publication_identity(path, &file, &identity)?;
+        Ok(Some(identity))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_publication_identity(
+        &self,
+        path: &Path,
+        file: &File,
+        expected: &PublicationIdentity,
+    ) -> Result<()> {
+        self.verify_identity()?;
+        if PublicationIdentity::from_file(file)? != *expected
+            || self.opened_relative_path(file)? != path
+        {
+            bail!("published source changed during metadata classification");
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_overlay_file(&self, path: &Path) -> Result<Option<File>> {
         #[cfg(target_os = "linux")]
         {
@@ -295,6 +400,8 @@ impl ScopedDir {
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
+        #[cfg(test)]
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let file = self.dir.open_with(relative, &options)?;
         if !file.metadata()?.is_file() {
             bail!("source is not a regular file");

@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Accept the SPT bundle manifest's mod-directory `ModPath` and nested relative `FileName` during headless preparation, while rejecting unsafe paths and destination conflicts before reading bundle payloads.
+
 ## [0.7.0] - 2026-12-06
 
 ### Breaking

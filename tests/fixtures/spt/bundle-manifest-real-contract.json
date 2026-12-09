@@ -1,0 +1,29 @@
+[
+  {
+    "ModPath": "user/mods/BundleProbe",
+    "FileName": "leaf.bundle",
+    "Bundle": {"key": "leaf.bundle", "dependencyKeys": []},
+    "Crc": 891568578,
+    "Size": 3,
+    "ModifiedUtcTicks": 0,
+    "Dependencies": []
+  },
+  {
+    "ModPath": "user/mods/BundleProbe",
+    "FileName": "assets/example.bundle",
+    "Bundle": {"key": "assets/example.bundle", "dependencyKeys": []},
+    "Crc": 891568578,
+    "Size": 3,
+    "ModifiedUtcTicks": 0,
+    "Dependencies": []
+  },
+  {
+    "ModPath": "user/mods/BundleProbe",
+    "FileName": "other/example.bundle",
+    "Bundle": {"key": "other/example.bundle", "dependencyKeys": []},
+    "Crc": 891568578,
+    "Size": 3,
+    "ModifiedUtcTicks": 0,
+    "Dependencies": []
+  }
+]
