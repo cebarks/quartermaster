@@ -7,6 +7,7 @@ All notable changes to Quartermaster will be documented in this file.
 ### Fixed
 
 - Accept the SPT bundle manifest's mod-directory `ModPath` and nested relative `FileName` during headless preparation, while rejecting unsafe paths and destination conflicts before reading bundle payloads.
+- Update the locked `serde_json` dependency to 1.0.157 to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 
 ## [0.7.0] - 2026-12-06
 
