@@ -4,14 +4,8 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
-### Breaking
-
-- Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
-
 ### Added
 
-- Log startup verification of SQLite MAIN/SHM locks and the parked validation descriptor count; report missing locks without aborting the service.
-- Add `quma headless prepare <client> [--check] [--full]` to inspect or prepare a stopped client's private mod payload and bundle cache.
 - Record genuine creation provenance for privately prepared headless payloads: the policy journal advances to version 4 with a nested materializations record binding each created file's device, inode, size, SHA-256 and a file-attached `user.quma.materialization.v1` token captured from the actual created descriptor. Pre-existing matching bytes stay verification-only and are refused rather than adopted; missing, altered or unrecorded proof refuses preparation and start without repair, replacement or journal writes.
 - Recover interrupted private creation after a failed verification-receipt write: durable intent records the exact staged object before publication and ownership commits before the receipt. Retry reuses an already-published created object exactly as recorded; unpublished exact stages are durably marked, discarded and replanned against the current publication, never replayed from obsolete sources.
 - Bound private policy persistence: owned installs persist full journal state at intent and completion (two saves per batch, independent of path count) and native exclusion work at intent, completion and cleanup-clear (three saves), with per-action native outcomes in small durable receipt files under a freshly created, nonce-bound policy-state directory. A native result without exact durable proof stays unproven and refuses instead of being adopted from merged absence.
@@ -20,15 +14,34 @@ All notable changes to Quartermaster will be documented in this file.
 
 - Apply CPU-affinity settings only to each headless client's private upper during guarded creation: overlay setup no longer patches the shared installation `Game.ini`, an already-equal value leaves the file byte-identical, and a symlinked settings path refuses instead of writing through an alias.
 - Give mod/addon removal and queued-apply drains server transition authority: immediate removals acquire the existing transition guard with the plain busy refusal, queued drains and prepared web workers forward the already-held guard, and queue insertion, prompts and cancellation stay lease-free.
-- Remove automatic full-mod-pack ZIP warmup/rebuilds and the retired `[setup_zip]` filtering settings (old TOML sections are accepted and ignored). Setup no longer offers a manual full-pack download; standalone bootstrap requires matching SPT/BepInEx and installs only the server's Convoy DLLs before in-game synchronization.
-- Make Linux and Windows bootstrap scripts Convoy-only installers, including offline ZIPs. Preserve launcher settings and transactional backups; launch SPT afterward, approve Convoy's in-game sync and restart if requested. Script generation refuses unavailable Convoy builds.
-- Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
 
 ### Fixed
 
 - Update genuinely owned private headless plugins and patchers from current published bytes without recreating the client. Replacement requires the old file's exact creation proof and full-content SHA-256; operator edits and verification-only copies remain conflicts. Stage and verify the new file before atomic replacement, committing its new ownership before the verification receipt.
 - Refuse stopped-client preparation and Start when a previously verified, unowned plugin or patcher survives removal of its publication; preserve the private file and prior evidence rather than deleting or adopting it.
 - Roll back Convoy group imports as one database transaction if any group or membership assignment fails, leaving the import pending for retry.
+
+## [0.7.0] - 2026-12-06
+
+### Breaking
+
+- Replace setup and invite `mods.zip` downloads with `/quma/setup/convoy.zip` and `/quma/join/convoy.zip`. Downloads contain only the enabled installed Convoy build's two tracked DLLs, not the full client mod pack, and fail closed if either DLL is unavailable or unsafe.
+
+### Added
+
+- Log startup verification of SQLite MAIN/SHM locks and the parked validation descriptor count; report missing locks without aborting the service.
+- Add `quma headless prepare <client> [--check] [--full]` to inspect or prepare a stopped client's private mod payload and bundle cache.
+
+### Changed
+
+- Document public HTTPS notifier routing and the metadata rewrite settings needed to advertise the correct endpoint.
+- Remove automatic full-mod-pack ZIP warmup/rebuilds and the retired `[setup_zip]` filtering settings (old TOML sections are accepted and ignored). Setup no longer offers a manual full-pack download; standalone bootstrap requires matching SPT/BepInEx and installs only the server's Convoy DLLs before in-game synchronization.
+- Make Linux and Windows bootstrap scripts Convoy-only installers, including offline ZIPs. Preserve launcher settings and transactional backups; launch SPT afterward, approve Convoy's in-game sync and restart if requested. Script generation refuses unavailable Convoy builds.
+- Scope the RUSTSEC-2026-0594 audit exception to registry `cookie` 0.16.2: Quartermaster does not use the fork-without-exec process model required for nonce reuse. Keep the finding visible and other versions, sources, and advisories blocked unless separately excepted.
+
+### Fixed
+
+- Isolate each headless client's X server and bound client shutdown so one client's display lifecycle does not take down its peers.
 - Prepare published client plugins, patchers, tracked direct Managed dependencies with recorded canonical XXH3-128/size matches, missing configuration defaults, and verified bundle-cache files before headless configuration or game startup. Additive preparation and fresh-create preserve client configuration, profiles, Wine state, and exclusion ownership; explicit full overlay/Wine-prefix rebuilds remain destructive. Stale, pending, malformed, or mismatched Managed evidence now blocks start instead of seeding unverified DLLs or booting a partial client.
 - Accept Podman's omitted pre-boot game-overlay binding only for the exact owned creation request, without relaxing ordinary stopped-client inspection.
 - Preserve headless client definitions and non-form settings when saving settings with a blank or absent deprecated install-directory field.
