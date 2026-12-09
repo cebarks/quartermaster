@@ -190,6 +190,10 @@ struct ManifestServer {
 }
 impl ManifestServer {
     fn new() -> Self {
+        Self::with_body("[]")
+    }
+
+    fn with_body(body: &'static str) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -243,7 +247,7 @@ impl ManifestServer {
                 let allowed = line == "GET /singleplayer/bundles HTTP/1.1";
                 recorded.lock().unwrap().push(line);
                 let (status, body) = if allowed {
-                    (200, "[]")
+                    (200, body)
                 } else {
                     (500, "unexpected API/control call")
                 };
@@ -272,6 +276,16 @@ impl Fixture {
         server: &Server,
         config: Option<&Path>,
         env_config: Option<&Path>,
+    ) -> std::process::Output {
+        self.run_prepare_with_mode(server, config, env_config, false)
+    }
+
+    fn run_prepare_with_mode(
+        &self,
+        server: &Server,
+        config: Option<&Path>,
+        env_config: Option<&Path>,
+        full: bool,
     ) -> std::process::Output {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quma"));
         // Child-only isolation: inherited endpoint/config overrides must not escape
@@ -303,9 +317,11 @@ impl Fixture {
         if let Some(config) = env_config {
             cmd.env("QUMA_CONFIG", config);
         }
-        cmd.args(["headless", "prepare", "1", "--check"])
-            .output()
-            .unwrap()
+        cmd.args(["headless", "prepare", "1", "--check"]);
+        if full {
+            cmd.arg("--full");
+        }
+        cmd.output().unwrap()
     }
 
     fn assert_prepare_read_only(
@@ -340,6 +356,50 @@ impl Fixture {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-print"));
         assert!(!self.dirs.root.join("headless-policy").exists());
     }
+}
+
+#[test]
+fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::with_body(include_str!(
+        "fixtures/spt/bundle-manifest-real-contract.json"
+    ));
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    for name in [
+        "leaf.bundle",
+        "assets/example.bundle",
+        "other/example.bundle",
+    ] {
+        let source = f
+            .dirs
+            .mod_overlay()
+            .join("SPT_Runtime/user/mods/BundleProbe/bundles")
+            .join(name);
+        let destination = f
+            .dirs
+            .headless_upper(1)
+            .join("SPT_Runtime/user/cache/bundles/352441C2")
+            .join(name);
+        for path in [source, destination] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"abc").unwrap();
+        }
+    }
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    f.assert_prepare_read_only(&server, &manifest, &before, &output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pending"], 0);
+    assert_eq!(report["conflicting"], serde_json::json!([]));
+    assert!(report["completed"].as_u64().unwrap() >= 3);
 }
 
 #[test]

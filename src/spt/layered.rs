@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -6,7 +6,12 @@ use anyhow::{bail, Result};
 
 use crate::dirs::QumaDirs;
 
-use super::scoped::ScopedDir;
+use super::scoped::{PublicationIdentity, ScopedDir};
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_METADATA_CANDIDATES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
 
 /// Scoped reads from the installation's overlay view, without mounting it.
 pub(crate) struct LayeredFiles {
@@ -15,8 +20,8 @@ pub(crate) struct LayeredFiles {
 }
 
 impl LayeredFiles {
-    /// Enumerate candidates across layers; resolve their actual visibility
-    /// through the same capability-backed read used to copy the bytes.
+    /// Readable visibility oracle retained for metadata-classification parity tests.
+    #[cfg(test)]
     pub(crate) fn visible_files(&self, root: &Path) -> Result<Vec<std::path::PathBuf>> {
         let mut candidates = BTreeSet::new();
         for (_, scope) in &self.scopes {
@@ -34,6 +39,62 @@ impl LayeredFiles {
             }
         }
         Ok(files)
+    }
+
+    /// Discover visible client paths without obtaining readable payload handles.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn visible_metadata_files(
+        &self,
+        root: &Path,
+    ) -> Result<BTreeMap<std::path::PathBuf, (usize, PublicationIdentity)>> {
+        let mut candidates = BTreeSet::new();
+        let mut contributed = Vec::new();
+        for (_, scope) in &self.scopes {
+            let mut paths = BTreeSet::new();
+            collect_candidates(scope, root, &mut paths)?;
+            candidates.extend(paths.iter().cloned());
+            contributed.push((scope, paths));
+        }
+        #[cfg(test)]
+        AFTER_METADATA_CANDIDATES.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let mut files = BTreeMap::new();
+        for path in candidates {
+            for (layer, scope) in &self.scopes {
+                match scope.overlay_file_metadata(&path) {
+                    Ok(Some(identity)) => {
+                        files.insert(path.clone(), (*layer, identity));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) if is_not_found(&e) || is_not_directory(&e) => {
+                        if scope.blocks_lower_layer(&path)? {
+                            break;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for (scope, paths) in contributed {
+            for path in paths {
+                if !scope.entry_type(&path)?.is_some_and(|kind| kind.is_file()) {
+                    bail!("published namespace changed after candidate collection");
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn visible_metadata_files(
+        &self,
+        _: &Path,
+    ) -> Result<BTreeMap<std::path::PathBuf, (usize, PublicationIdentity)>> {
+        bail!("metadata-only publication discovery requires Linux")
     }
 
     pub(crate) fn open(dirs: &QumaDirs) -> Result<Self> {
@@ -169,7 +230,7 @@ fn collect_candidates(
             #[cfg(target_os = "linux")]
             Some(_) if scope.is_native_whiteout(&child)? => (),
             Some(_) => bail!("unsupported published entry: {}", child.display()),
-            None => (),
+            None => bail!("published namespace changed during candidate classification"),
         }
     }
     Ok(())
@@ -274,6 +335,125 @@ mod native_whiteout_tests {
     }
 
     #[test]
+    fn metadata_discovery_refuses_disappearing_contributed_candidate() {
+        with_preserved_failure(|root| {
+            let lower = root.join("lower");
+            let upper = root.join("upper");
+            let relative = Path::new("BepInEx/plugins");
+            std::fs::create_dir_all(lower.join(relative))?;
+            std::fs::create_dir_all(&upper)?;
+            let file = lower.join(relative).join("disappearing.dll");
+            std::fs::write(&file, b"publication")?;
+            AFTER_METADATA_CANDIDATES.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::remove_file(file).unwrap();
+                }))
+            });
+            let error = layers(&lower, &upper)?
+                .visible_metadata_files(relative)
+                .unwrap_err();
+            ensure!(
+                format!("{error:#}").contains("namespace changed"),
+                "{error:#}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn metadata_whiteout_marker_change_during_classification_is_refused() {
+        with_preserved_failure(|root| {
+            let path = root.join("hidden.dll");
+            std::fs::write(&path, b"")?;
+            let file = File::open(&path)?;
+            // SAFETY: live fixture descriptor, constant attribute and one-byte value.
+            ensure!(
+                unsafe {
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        c"user.overlay.whiteout".as_ptr(),
+                        b"y".as_ptr().cast(),
+                        1,
+                        0,
+                    )
+                } == 0
+            );
+            let scope = ScopedDir::open(root)?;
+            super::super::scoped::AFTER_METADATA_WHITEOUT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    // SAFETY: the captured fixture descriptor remains live.
+                    assert_eq!(
+                        unsafe {
+                            libc::fremovexattr(file.as_raw_fd(), c"user.overlay.whiteout".as_ptr())
+                        },
+                        0
+                    );
+                }))
+            });
+            let error = scope
+                .overlay_file_metadata(Path::new("hidden.dll"))
+                .expect_err("changed whiteout marker must be refused");
+            ensure!(
+                format!("{error:#}").contains("changed during metadata classification"),
+                "{error:#}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn metadata_discovery_matches_readable_visibility_for_xattr_whiteouts() {
+        with_preserved_failure(|root| {
+            let lower = root.join("lower");
+            let upper = root.join("upper");
+            let relative = Path::new("BepInEx/plugins");
+            for base in [&lower, &upper] {
+                std::fs::create_dir_all(base.join(relative))?;
+            }
+            for name in ["hidden.dll", "fuse-hidden.dll", "marked-live.dll"] {
+                std::fs::write(lower.join(relative).join(name), b"lower")?;
+            }
+            for (name, attr, bytes) in [
+                ("hidden.dll", c"user.overlay.whiteout", b"".as_slice()),
+                (
+                    "fuse-hidden.dll",
+                    c"user.fuseoverlayfs.whiteout",
+                    b"".as_slice(),
+                ),
+                (
+                    "marked-live.dll",
+                    c"user.overlay.whiteout",
+                    b"live".as_slice(),
+                ),
+            ] {
+                let path = upper.join(relative).join(name);
+                std::fs::write(&path, bytes)?;
+                let file = File::open(&path)?;
+                // SAFETY: the live fixture descriptor and static C attribute are valid.
+                let result = unsafe {
+                    libc::fsetxattr(file.as_raw_fd(), attr.as_ptr(), b"y".as_ptr().cast(), 1, 0)
+                };
+                if result != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            let view = layers(&lower, &upper)?;
+            let metadata = view.visible_metadata_files(relative)?;
+            let readable = view.visible_files(relative)?;
+            let paths: Vec<_> = metadata.keys().cloned().collect();
+            ensure!(
+                paths == vec![relative.join("marked-live.dll")],
+                "metadata={metadata:?}"
+            );
+            ensure!(
+                paths == readable,
+                "metadata={metadata:?} readable={readable:?}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
     fn native_zero_whiteout_hides_lower_plugin_but_keeps_live_files() {
         with_preserved_failure(|root| {
             let lower = root.join("lower");
@@ -285,7 +465,13 @@ mod native_whiteout_tests {
             std::fs::write(lower.join(relative).join("Deleted.dll"), b"lower secret")?;
             std::fs::write(lower.join(relative).join("Live.dll"), b"live")?;
             zero_device_whiteout(&upper.join(relative), c"Deleted.dll")?;
-            let visible = layers(&lower, &upper)?.visible_files(relative)?;
+            let view = layers(&lower, &upper)?;
+            let metadata: Vec<_> = view.visible_metadata_files(relative)?.into_keys().collect();
+            let visible = view.visible_files(relative)?;
+            ensure!(
+                metadata == visible,
+                "metadata/readable native whiteout mismatch"
+            );
             ensure!(
                 visible == vec![relative.join("Live.dll")],
                 "unexpected visible files: {visible:?}"
@@ -308,7 +494,13 @@ mod native_whiteout_tests {
             )?;
             std::fs::write(lower.join(relative).join("Live.dll"), b"live")?;
             zero_device_whiteout(&upper.join(relative), c"Deleted")?;
-            let visible = layers(&lower, &upper)?.visible_files(relative)?;
+            let view = layers(&lower, &upper)?;
+            let metadata: Vec<_> = view.visible_metadata_files(relative)?.into_keys().collect();
+            let visible = view.visible_files(relative)?;
+            ensure!(
+                metadata == visible,
+                "metadata/readable native ancestor mismatch"
+            );
             ensure!(
                 visible == vec![relative.join("Live.dll")],
                 "unexpected visible files: {visible:?}"

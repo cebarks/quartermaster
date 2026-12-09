@@ -9,6 +9,8 @@ direct `EscapeFromTarkov_Data/Managed/*.dll`, missing default configuration and
 bundle bytes, then copies missing entries to the client's private upper using
 verified same-filesystem placement. Bundle cache paths include the upstream CRC;
 invalid paths, duplicates, missing files or CRC/size mismatches block the start.
+The SPT manifest names a mod directory and a relative bundle filename; nested
+filenames remain nested in both the source and CRC-scoped cache destination.
 Both current `SPT_Runtime/` and legacy `SPT/` server trees are supported; an
 installation with both server marker sets is ambiguous and refused.
 
@@ -28,6 +30,15 @@ permission to delete or replace unowned bytes. The exclusion policy and its
 generation/journal ownership are checked before any seed; excluded, hidden,
 pending, retired and quarantined entries cannot be resurrected by preparation.
 Re-inclusion still belongs to the exclusion reconciler.
+
+Native reconciliation treats successful normal unmount and daemon quiescence as
+separate completion conditions. After unmount succeeds, it waits up to five
+seconds for the existing process probe to stop observing a FUSE daemon using that
+private upper. It does not signal matching processes or use lazy unmount. A
+daemon still observed at the deadline or an unexpected process-probe error
+refuses and retains the temporary native work for diagnosis; a subsequent operation still refuses active
+daemons. This is an observed completion check, not an atomic snapshot against
+arbitrary same-account process or namespace changes.
 
 An unchanged stopped client checks bound file identity/size/times and two bounded
 content windows (first and last 4 KiB) rather than rehashing every destination;
@@ -83,7 +94,11 @@ quma --quma-dir /path/to/quma headless prepare 1 --full
 
 The on-demand `--check` reports pending and conflicting paths for a strictly
 identified running or stopped client without creating a lock, receipt or policy
-state. It loads and verifies published inventory on request, then rechecks the
+state. Completion is assessed in the client's private upper: a matching file
+present only in a shared lower layer can still be reported as pending and must
+be copied into the private upper during an authorized stopped preparation. Check
+available capacity before applying large pending inventories. The diagnostic
+loads and verifies published inventory on request, then rechecks the
 container/backing and parsed exclusion journal plus directory-attached generation
 proofs before reporting success (including the stopped-client path). Concurrent
 semantic journal changes at the final inspection refuse a stale report. Ordinary

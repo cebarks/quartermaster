@@ -25,8 +25,9 @@ use std::{
     },
 };
 
-const VALID: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/LayerProbe/bundles/layer.bundle\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088,\"Size\":15}]";
-const MISSING_SIZE: &str = "[{\"ModPath\":\"SPT_Runtime/user/mods/LayerProbe/bundles/layer.bundle\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088}]";
+const VALID: &str = "[{\"ModPath\":\"user/mods/LayerProbe\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088,\"Size\":15}]";
+const MISSING_SIZE: &str =
+    "[{\"ModPath\":\"user/mods/LayerProbe\",\"FileName\":\"layer.bundle\",\"Crc\":3548996088}]";
 const INVENTORY: &str = "75fa10f9179569063629f4ce29020bf1b39e34ac204b97f77762c77ec7278a69";
 const OUTPUT: [(&str, &str, &str); 7] = [
     (
@@ -170,6 +171,90 @@ fn seed(d: &QumaDirs) {
     let marker = d.spt_server.join("SPT_Runtime/SPT.Server.deps.json");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(marker, b"{}").unwrap();
+}
+
+const NESTED_SOURCE: &str = "SPT_Runtime/user/mods/Example/bundles/assets/example.bundle";
+const NESTED_DESTINATION: &str = "SPT_Runtime/user/cache/bundles/A57B32FD/assets/example.bundle";
+const NESTED_MANIFEST: &str = r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6}]"#;
+
+const NESTED_PLUGIN: &str = "BepInEx/plugins/NestedProbe.dll";
+
+fn materialization_token(file: &std::fs::File) -> String {
+    use std::os::fd::AsRawFd;
+    let mut token = [0u8; 128];
+    // SAFETY: live fixture descriptor and writable buffer; the attribute name is static.
+    let length = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"user.quma.materialization.v1".as_ptr(),
+            token.as_mut_ptr().cast(),
+            token.len(),
+        )
+    };
+    assert_eq!(length, 67, "missing file-attached creation token");
+    std::str::from_utf8(&token[..length as usize])
+        .unwrap()
+        .into()
+}
+
+pub(super) fn assert_nested_request_time(d: &QumaDirs, owned_update: Option<bool>) {
+    let upper = d.headless_upper(1);
+    let path = upper.join(NESTED_DESTINATION);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes, b"bundle");
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(d.root.join("headless-policy/client-1/preparation.json")).unwrap(),
+    )
+    .unwrap();
+    let metadata = std::fs::metadata(&upper).unwrap();
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(receipt["upper_dev"], metadata.dev());
+    assert_eq!(receipt["upper_ino"], metadata.ino());
+    assert_eq!(
+        receipt["files"][NESTED_DESTINATION]["digest"],
+        format!("{:x}", sha2::Sha256::digest(&bytes))
+    );
+    assert_eq!(receipt["files"][NESTED_DESTINATION]["size"], 6);
+    assert_eq!(
+        receipt["files"].as_object().unwrap().len(),
+        if owned_update.is_some() { 2 } else { 1 }
+    );
+    let journal: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
+    )
+    .unwrap();
+    let Some(updated) = owned_update else {
+        assert_eq!(journal["version"], 3);
+        return;
+    };
+    assert_eq!(journal["version"], 4);
+    assert_eq!(journal["materializations"]["version"], 1);
+    let files = journal["materializations"]["files"].as_object().unwrap();
+    assert_eq!(
+        files.len(),
+        1,
+        "bundle cache must not acquire plugin ownership"
+    );
+    let expected = if updated {
+        b"second-plugin".as_slice()
+    } else {
+        b"first-plugin".as_slice()
+    };
+    let file = std::fs::File::open(upper.join(NESTED_PLUGIN)).unwrap();
+    assert_eq!(std::fs::read(upper.join(NESTED_PLUGIN)).unwrap(), expected);
+    let metadata = file.metadata().unwrap();
+    let hash = format!("{:x}", sha2::Sha256::digest(expected));
+    let proof = &files[NESTED_PLUGIN];
+    assert_eq!(proof["dev"], metadata.dev());
+    assert_eq!(proof["ino"], metadata.ino());
+    assert_eq!(proof["size"], expected.len());
+    assert_eq!(proof["sha256"], hash);
+    assert_eq!(receipt["files"][NESTED_PLUGIN]["digest"], hash);
+    assert_eq!(receipt["files"][NESTED_PLUGIN]["size"], expected.len());
+    assert_eq!(metadata.nlink(), 1);
+    assert_eq!(proof["token"], materialization_token(&file));
+    assert!(crate::server_transition::TransitionGuard::try_acquire(d).is_err());
+    assert!(PolicyOperationGuard::acquire(d, 1).is_err());
 }
 
 pub(super) fn assert_request_time(d: &QumaDirs) {
@@ -802,10 +887,22 @@ pub(crate) fn assert_owned_request_time(dirs: &QumaDirs, case: &str) {
 pub(crate) fn assert_trace(case: &str, lines: &[String]) {
     let starts = lines.iter().filter(|s| s.contains("/start")).count();
     let stops = lines.iter().filter(|s| s.contains("/stop")).count();
-    assert_eq!(starts, 1, "start count {lines:?}");
+    assert_eq!(
+        starts,
+        if case == "diagnostic-publication-nested-owned" {
+            2
+        } else {
+            1
+        },
+        "start count {lines:?}"
+    );
     assert_eq!(
         stops,
-        usize::from(case.ends_with("missing-size")),
+        if case == "diagnostic-publication-nested-owned" {
+            2
+        } else {
+            usize::from(case.ends_with("missing-size") || case == "diagnostic-publication-nested")
+        },
         "stop count {lines:?}"
     );
     assert!(
@@ -816,6 +913,108 @@ pub(crate) fn assert_trace(case: &str, lines: &[String]) {
                 || s == "POST /containers/fika-headless-1/stop?t=1 HTTP/1.1"),
         "unexpected Docker call {lines:?}"
     );
+}
+
+pub(crate) async fn run_nested_publication_case(f: Fixture, owned: bool) {
+    let mut server = OwnedManifest::start();
+    let result = std::panic::AssertUnwindSafe(async {
+        *server.body.lock().unwrap() = NESTED_MANIFEST;
+        let mut config = crate::config::Config::default();
+        config.server_host = Some("127.0.0.1".into());
+        config.server_port = Some(server.port);
+        config.save(&f.dirs.config_path()).unwrap();
+        for root in [f.dirs.runtime_upper(), f.dirs.root.join("queue")] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        for (name, bytes) in PRESERVED {
+            let path = preserved_path(&f.dirs, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
+        let source = f.dirs.mod_overlay().join(NESTED_SOURCE);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, b"bundle").unwrap();
+        if owned {
+            let plugin = f.dirs.mod_overlay().join(NESTED_PLUGIN);
+            std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+            std::fs::write(plugin, b"first-plugin").unwrap();
+        }
+        let marker = f.dirs.spt_server.join("SPT_Runtime/SPT.Server.deps.json");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, b"{}").unwrap();
+        let guard = super::preparation_guard(&f.dirs, 1).unwrap();
+        lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+            .await
+            .unwrap();
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        let bundle_identity = std::fs::metadata(f.dirs.headless_upper(1).join(NESTED_DESTINATION)).unwrap();
+        let guard = super::preparation_guard(&f.dirs, 1).unwrap();
+        guard.validate(&f.dirs, 1).unwrap();
+        f.manager.stop("fika-headless-1").await.unwrap();
+        drop(guard);
+        if owned {
+            let old_plugin = std::fs::metadata(f.dirs.headless_upper(1).join(NESTED_PLUGIN)).unwrap();
+            std::fs::write(f.dirs.mod_overlay().join(NESTED_PLUGIN), b"second-plugin").unwrap();
+            let guard = super::preparation_guard(&f.dirs, 1).unwrap();
+            lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await.unwrap();
+            assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+            let current = std::fs::metadata(f.dirs.headless_upper(1).join(NESTED_PLUGIN)).unwrap();
+            assert_ne!((old_plugin.dev(), old_plugin.ino()), (current.dev(), current.ino()));
+            let bundle = std::fs::metadata(f.dirs.headless_upper(1).join(NESTED_DESTINATION)).unwrap();
+            assert_eq!((bundle.dev(), bundle.ino()), (bundle_identity.dev(), bundle_identity.ino()));
+            let guard = super::preparation_guard(&f.dirs, 1).unwrap();
+            f.manager.stop("fika-headless-1").await.unwrap();
+            drop(guard);
+            std::fs::write(f.dirs.mod_overlay().join(NESTED_PLUGIN), b"third-plugin").unwrap();
+        }
+        let plugin_identity = || {
+            let file = std::fs::File::open(f.dirs.headless_upper(1).join(NESTED_PLUGIN)).unwrap();
+            let metadata = file.metadata().unwrap();
+            (metadata.dev(), metadata.ino(), metadata.nlink(), materialization_token(&file))
+        };
+        let private_identity = if owned { Some(plugin_identity()) } else { None };
+        for body in [
+            r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6},{"ModPath":"user/mods/../bad","FileName":"late.bundle","Crc":2776314621,"Size":6}]"#,
+            r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6},{"ModPath":"user/mods/Example","FileName":"late/../bad.bundle","Crc":2776314621,"Size":6}]"#,
+        ] {
+            *server.body.lock().unwrap() = body;
+            let before = protected_snapshot(&f.dirs);
+            let prior_trace = trace(&f.dirs);
+            let prior_requests = server.requests.load(Ordering::SeqCst);
+            let receipt_path = f.dirs.root.join("headless-policy/client-1/preparation.json");
+            let prior_receipt = std::fs::read(&receipt_path).unwrap();
+            let guard = super::preparation_guard(&f.dirs, 1).unwrap();
+            let error = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
+                .await.expect_err("late invalid manifest must not start");
+            assert!(format!("{error:#}").contains("unsafe or inconsistent SPT bundle path"), "{error:#}");
+            assert_eq!(server.requests.load(Ordering::SeqCst), prior_requests + 1);
+            assert_eq!(std::fs::read(receipt_path).unwrap(), prior_receipt);
+            assert_eq!(protected_snapshot(&f.dirs), before);
+            if let Some(expected) = &private_identity {
+                assert_eq!(&plugin_identity(), expected);
+            }
+            let bundle = std::fs::metadata(f.dirs.headless_upper(1).join(NESTED_DESTINATION)).unwrap();
+            assert_eq!((bundle.dev(), bundle.ino()), (bundle_identity.dev(), bundle_identity.ino()));
+            let after_trace = trace(&f.dirs);
+            assert!(after_trace[prior_trace.len()..].iter().all(|line| line == "GET /containers/fika-headless-1/json HTTP/1.1"));
+        }
+        assert_eq!(
+            trace(&f.dirs)
+                .iter()
+                .filter(|line| line.contains("/start"))
+                .count(),
+            if owned { 2 } else { 1 }
+        );
+    })
+    .catch_unwind()
+    .await;
+    let join = server.stop_join();
+    assert!(join.is_ok());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_err());
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 pub(crate) async fn run_publication_case(f: Fixture, negative: bool) {

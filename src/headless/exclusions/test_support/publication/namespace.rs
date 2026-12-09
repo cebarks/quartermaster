@@ -265,8 +265,9 @@ use std::{
     sync::atomic::Ordering,
 };
 
-const CURRENT_BODY: &str = "[{\"Crc\":3548996088,\"FileName\":\"layer.bundle\",\"ModPath\":\"SPT_Runtime/user/mods/LayerProbe/bundles/layer.bundle\",\"Size\":15}]";
-const LEGACY_BODY: &str = "[{\"Crc\":3548996088,\"FileName\":\"layer.bundle\",\"ModPath\":\"SPT/user/mods/LayerProbe/bundles/layer.bundle\",\"Size\":15}]";
+const CURRENT_BODY: &str = "[{\"Crc\":3548996088,\"FileName\":\"layer.bundle\",\"ModPath\":\"user/mods/LayerProbe\",\"Size\":15}]";
+const LEGACY_BODY: &str = CURRENT_BODY;
+const WRONG_ROOT_BODY: &str = "[{\"Crc\":3548996088,\"FileName\":\"layer.bundle\",\"ModPath\":\"user/cache/LayerProbe\",\"Size\":15}]";
 const CURRENT_ID: &str = "75fa10f9179569063629f4ce29020bf1b39e34ac204b97f77762c77ec7278a69";
 const LEGACY_ID: &str = "f7b071727dc72884e947c88da6c20340b3b4e17bf0f60e27bd76fd47bf856b94";
 const MUTATION_INITIAL: &str = "7c30a2f67ab6b95ac06d18c13eb5a15840d7234df4a727e3726c21be32381953";
@@ -304,7 +305,7 @@ const CASES: [Case; 16] = [
         phase: "layout",
     },
     Case {
-        id: "legacy-baseline-current-manifest",
+        id: "legacy-baseline-wrong-root-manifest",
         kind: "refusal",
         context: "unsafe or inconsistent SPT bundle path",
         phase: "inventory_semantics",
@@ -414,11 +415,11 @@ pub(crate) fn run_namespace_matrix(test_name: &'static str) {
     }
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(CURRENT_BODY.as_bytes())),
-        "d0202ee9bb74b0e58cfddc1291dccac1a6bfe37fa4ac4877b963c52fe5b727f8"
+        "75816a429916f4ee70733a95b3d1e5d037d85ec46e07556795d8a598fc172d23"
     );
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(LEGACY_BODY.as_bytes())),
-        "5e04495f104a92ea47fc23046561faabb84fe7181e0a63fd0ebed88595cdc61c"
+        "75816a429916f4ee70733a95b3d1e5d037d85ec46e07556795d8a598fc172d23"
     );
     let mut completed = BTreeSet::new();
     for spec in CASES {
@@ -672,7 +673,7 @@ async fn run_case(f: super::super::Fixture, spec: Case) {
                     std::fs::write(current, b"{}").unwrap();
                 }
             }
-            "legacy-baseline-current-manifest" => *server.body.lock().unwrap() = CURRENT_BODY,
+            "legacy-baseline-wrong-root-manifest" => *server.body.lock().unwrap() = WRONG_ROOT_BODY,
             "plugin-contained-symlink" | "patcher-contained-symlink" | "config-default-contained-symlink" | "excluded-plugin-contained-alias" => {
                 let leaf = match id {
                     "patcher-contained-symlink" => "BepInEx/patchers/LayerProbe.dll",
@@ -807,7 +808,7 @@ async fn run_case(f: super::super::Fixture, spec: Case) {
         let served = server.served.lock().unwrap().clone();
         assert_eq!(served.len(), 2, "case={id} HTTPS response observation incomplete");
         let baseline_body = if legacy(id) { LEGACY_BODY } else { CURRENT_BODY };
-        let second_body = if id == "legacy-baseline-current-manifest" { CURRENT_BODY } else { baseline_body };
+        let second_body = if id == "legacy-baseline-wrong-root-manifest" { WRONG_ROOT_BODY } else { baseline_body };
         assert_eq!(served[0], (format!("{:x}", sha2::Sha256::digest(baseline_body.as_bytes())), baseline_body.len()));
         assert_eq!(served[1], (format!("{:x}", sha2::Sha256::digest(second_body.as_bytes())), second_body.len()));
         if spec.kind == "positive" {

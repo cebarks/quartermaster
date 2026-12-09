@@ -22,10 +22,10 @@ use std::{
     time::Duration,
 };
 
-const SOURCE: &str = "SPT_Runtime/user/mods/Example/bundles/example.bundle";
-const DESTINATION: &str = "SPT_Runtime/user/cache/bundles/A57B32FD/example.bundle";
+const SOURCE: &str = "SPT_Runtime/user/mods/Example/bundles/assets/example.bundle";
+const DESTINATION: &str = "SPT_Runtime/user/cache/bundles/A57B32FD/assets/example.bundle";
 const PAYLOAD: &[u8] = b"bundle";
-const MANIFEST: &str = r#"[{"ModPath":"SPT_Runtime/user/mods/Example/bundles/example.bundle","FileName":"example.bundle","Crc":2776314621,"Size":6}]"#;
+const MANIFEST: &str = r#"[{"ModPath":"user/mods/Example","FileName":"assets/example.bundle","Crc":2776314621,"Size":6}]"#;
 
 // These declarations are made before any lifecycle call, not learned from a receipt.
 fn expected_inventory() -> String {

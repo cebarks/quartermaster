@@ -4,6 +4,8 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
 ### Added
 
 - Record genuine creation provenance for privately prepared headless payloads: the policy journal advances to version 4 with a nested materializations record binding each created file's device, inode, size, SHA-256 and a file-attached `user.quma.materialization.v1` token captured from the actual created descriptor. Pre-existing matching bytes stay verification-only and are refused rather than adopted; missing, altered or unrecorded proof refuses preparation and start without repair, replacement or journal writes.
@@ -17,6 +19,9 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Accept the SPT bundle manifest's mod-directory `ModPath` and nested relative `FileName` during headless preparation, while rejecting unsafe paths and destination conflicts before reading bundle payloads.
+- Wait for observed FUSE daemon quiescence after native unmount before reporting completion or removing temporary work. A five-second deadline or unexpected process-probe error refuses cleanup and retains work; live-daemon refusal remains enforced for subsequent reconciliation.
+- Update the locked `serde_json` dependency to 1.0.157 to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 - Update genuinely owned private headless plugins and patchers from current published bytes without recreating the client. Replacement requires the old file's exact creation proof and full-content SHA-256; operator edits and verification-only copies remain conflicts. Stage and verify the new file before atomic replacement, committing its new ownership before the verification receipt.
 - Refuse stopped-client preparation and Start when a previously verified, unowned plugin or patcher survives removal of its publication; preserve the private file and prior evidence rather than deleting or adopting it.
 - Roll back Convoy group imports as one database transaction if any group or membership assignment fails, leaving the import pending for retry.

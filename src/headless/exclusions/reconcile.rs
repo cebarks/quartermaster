@@ -496,6 +496,54 @@ fn destroy_private_overlay_with(
     save(&state, &j)
 }
 
+fn fuse_daemon_busy(upper: &Path) -> Result<bool> {
+    // FUSE mountinfo omits backing directories. Keep this refusal predicate
+    // shared with teardown: an unmount acknowledgement is not daemon exit.
+    for proc in std::fs::read_dir("/proc")? {
+        let proc = proc?;
+        if !proc
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let cmd = match std::fs::read(proc.path().join("cmdline")) {
+            Ok(cmd) => cmd,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let text = String::from_utf8_lossy(&cmd);
+        if text.contains("fuse-overlayfs")
+            && text.contains(&format!("upperdir={}", upper.display()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn wait_for_fuse_daemon_exit(upper: &Path) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !fuse_daemon_busy(upper)? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("native FUSE daemon did not exit after unmount");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
     // A retry of a partially removed generation may have lost either directory.
     let resolve = |p: PathBuf| -> Result<PathBuf> {
@@ -524,36 +572,8 @@ fn refuse_busy(dirs: &QumaDirs, client: u32) -> Result<()> {
             bail!("private overlay is mounted/busy");
         }
     }
-    // FUSE mountinfo does not expose backing directories. Its daemon command
-    // line does; inspect visible daemons as well as kernel overlay mount options.
-    for proc in std::fs::read_dir("/proc")? {
-        let proc = proc?;
-        if !proc
-            .file_name()
-            .to_string_lossy()
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-        {
-            continue;
-        }
-        let cmd = match std::fs::read(proc.path().join("cmdline")) {
-            Ok(cmd) => cmd,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) || e.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                continue
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let text = String::from_utf8_lossy(&cmd);
-        if text.contains("fuse-overlayfs")
-            && text.contains(&format!("upperdir={}", upper.display()))
-        {
-            bail!("private overlay has an active FUSE daemon");
-        }
+    if fuse_daemon_busy(&upper)? {
+        bail!("private overlay has an active FUSE daemon");
     }
     // Never open or clear Podman's kernel work/work (often mode 000).
     // Refuse known volatile state rather than attempting recovery of its workdir.
@@ -975,6 +995,7 @@ pub fn check_private_overlay(
 }
 struct Mounted {
     path: PathBuf,
+    upper: PathBuf,
     temp: Option<tempfile::TempDir>,
     active: bool,
 }
@@ -1012,6 +1033,7 @@ impl Mounted {
         }
         Ok(Self {
             path,
+            upper: dirs.headless_upper(client),
             temp: Some(temp),
             active: true,
         })
@@ -1027,7 +1049,15 @@ impl Mounted {
                 .output()?;
             if o.status.success() {
                 self.active = false;
-                return Ok(());
+                let quiescence = wait_for_fuse_daemon_exit(&self.upper);
+                if quiescence.is_err() {
+                    // Detached is not quiescent. Retain backing work on timeout
+                    // or unreadable evidence; never signal an observed daemon.
+                    if let Some(temp) = self.temp.take() {
+                        let _ = temp.keep();
+                    }
+                }
+                return quiescence;
             }
             let error = String::from_utf8_lossy(&o.stderr);
             if !error.contains("Device or resource busy") || attempt == 99 {
