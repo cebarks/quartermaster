@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
 };
 
 const PREFIX: &str = "diagnostic-publication-ownership-";
@@ -124,7 +124,12 @@ fn stale_marker_observation_sensitivity() {
     println!("OWNERSHIP_OBSERVER_SENSITIVITY missing duplicate root client phase mode guard cached7/destination216 rejected");
 }
 
-fn held(d: &QumaDirs, guard: &Arc<PolicyOperationGuard>, id: &str, phase: &str) {
+fn held(
+    d: &QumaDirs,
+    guard: &crate::headless::exclusions::PreparationGuard,
+    id: &str,
+    phase: &str,
+) {
     guard.validate(d, 1).unwrap();
     let busy = PolicyOperationGuard::acquire(d, 1).expect_err("contender acquired held guard");
     assert!(busy.to_string().contains("busy"));
@@ -149,11 +154,13 @@ fn receipt(d: &QumaDirs) -> std::path::PathBuf {
     d.root.join("headless-policy/client-1/preparation.json")
 }
 fn seed_private(d: &QumaDirs, id: &str) {
+    let baseline = CASES.iter().find(|case| case.0 == id).unwrap().1;
     for (name, bytes, _) in OUTPUT {
         if id == "matching-unowned-never-adds-path-authority" && name != OUTPUT[2].0 {
             continue;
         }
-        if id != "differing-unowned-plugin-no-overwrite"
+        if !baseline
+            && id != "differing-unowned-plugin-no-overwrite"
             && id != "existing-custom-published-default-preserved"
             && id != "matching-unowned-never-adds-path-authority"
         {
@@ -181,7 +188,7 @@ async fn run_case(f: Fixture, id: &str) {
         config.server_port = Some(server.port);
         config.save(&f.dirs.config_path()).unwrap();
         let spt = crate::spt::server::SptClient::new("127.0.0.1", server.port).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         held(&f.dirs, &guard, id, "before-setup");
         seed(&f.dirs);
         let queued = f.dirs.root.join("queue/queued.txt");
@@ -191,7 +198,7 @@ async fn run_case(f: Fixture, id: &str) {
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         let baseline = CASES.iter().find(|c| c.0 == id).unwrap().1;
         let positive = CASES.iter().find(|c| c.0 == id).unwrap().2;
-        if !baseline { seed_private(&f.dirs, id); }
+        seed_private(&f.dirs, id);
         let initial_inode = if id == "matching-unowned-never-adds-path-authority" || id == "differing-unowned-plugin-no-overwrite" {
             Some(std::fs::metadata(f.dirs.headless_upper(1).join(OUTPUT[2].0)).unwrap().ino())
         } else if id == "existing-custom-published-default-preserved" {
@@ -251,7 +258,9 @@ async fn run_case(f: Fixture, id: &str) {
         assert!(delta.iter().all(|s| s == "GET /containers/fika-headless-1/json HTTP/1.1" || s == "POST /containers/fika-headless-1/start HTTP/1.1"));
         assert_eq!(delta.iter().filter(|s| s.contains("/start")).count(), usize::from(positive));
         assert_eq!(source_ids(&f.dirs), roots_before, "shared publication root replaced");
-        assert_eq!(std::fs::read(f.dirs.root.join("headless-policy/client-1/journal.json")).unwrap(), prior_journal, "path authority changed");
+        let journal_left: serde_json::Value = serde_json::from_slice(&std::fs::read(f.dirs.root.join("headless-policy/client-1/journal.json")).unwrap()).unwrap();
+        let journal_right: serde_json::Value = serde_json::from_slice(&prior_journal).unwrap();
+        assert_eq!(journal_left["entries"], journal_right["entries"], "path authority changed");
         for (p, dev, ino, mode, bytes) in &preserved {
             let m = std::fs::symlink_metadata(p).unwrap();
             assert_eq!((m.dev(), m.ino(), m.mode()), (*dev, *ino, *mode), "protected identity {p:?}");
@@ -311,7 +320,7 @@ pub(crate) fn assert_request_time(d: &QumaDirs, case: &str, second: bool) {
         &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(journal["version"], 3);
+    assert!(matches!(journal["version"].as_u64(), Some(3 | 4)));
     assert!(
         journal["entries"].as_object().unwrap().is_empty(),
         "matching unowned bytes adopted path authority"

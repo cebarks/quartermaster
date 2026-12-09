@@ -521,14 +521,79 @@ async fn await_fika_config(
     }
 }
 
-/// Patch `Game.ini` to control EFT's CPU affinity behaviour.
+/// Seed effective settings into the private upper before applying affinity.
+fn apply_private_affinity(
+    install_dir: &Path,
+    upper_root: &Path,
+    physical_cores_only: bool,
+) -> Result<()> {
+    use crate::spt::scoped::ScopedDir;
+    use std::sync::atomic::AtomicU64;
+
+    let relative = Path::new("SPT/user/sptSettings/Game.ini");
+    let upper = ScopedDir::open(upper_root)?;
+    let mask = relative.with_file_name(".wh.Game.ini");
+    match upper.entry_type(&mask)? {
+        Some(kind) if kind.is_file() => return Ok(()),
+        #[cfg(target_os = "linux")]
+        Some(_) if upper.is_native_whiteout(&mask)? => return Ok(()),
+        _ => {}
+    }
+    match upper.entry_type(relative)? {
+        #[cfg(target_os = "linux")]
+        Some(_) if upper.is_native_whiteout(relative)? => return Ok(()),
+        Some(_) => return write_game_ini_affinity(upper_root, physical_cores_only),
+        None => {}
+    }
+    if !install_dir.try_exists()? {
+        return Ok(());
+    }
+    let base = ScopedDir::open(install_dir)?;
+    if base.entry_type(relative)?.is_none() {
+        return Ok(());
+    }
+    let mut source = base.read_file(relative)?;
+    let parent = relative.parent().context("Game.ini has no parent")?;
+    upper.require_unaliased_directories(parent)?;
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut target) = loop {
+        let next = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".quma-affinity-{}-{next}", std::process::id()));
+        match upper.create_new_file(&path) {
+            Ok(file) => break (path, file),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let seed = (|| -> Result<()> {
+        std::io::copy(&mut source, &mut target)?;
+        target.sync_all()?;
+        upper.publish_new_file(&temporary, relative)
+    })();
+    if seed.is_err() {
+        let _ = upper.remove_file(&temporary);
+    }
+    seed?;
+    write_game_ini_affinity(upper_root, physical_cores_only)
+}
+
+/// Patch a private root's `Game.ini` to control EFT's CPU affinity behaviour.
 ///
 /// EFT's `SetAffinityToLogicalCores` is confusingly named:
 /// `true` = restrict to physical cores only, `false` = use all cores.
 /// We map `physical_cores_only` directly to this value.
 fn write_game_ini_affinity(install_dir: &Path, physical_cores_only: bool) -> Result<()> {
-    let ini_path = install_dir.join("SPT/user/sptSettings/Game.ini");
-    if !ini_path.exists() {
+    use std::io::Read;
+
+    let relative = Path::new("SPT/user/sptSettings/Game.ini");
+    let ini_path = install_dir.join(relative);
+    if !install_dir.try_exists()? {
         debug!(
             "Game.ini not found at {}, skipping affinity write",
             ini_path.display()
@@ -536,17 +601,42 @@ fn write_game_ini_affinity(install_dir: &Path, physical_cores_only: bool) -> Res
         return Ok(());
     }
 
-    let content = std::fs::read_to_string(&ini_path)
+    let scope = crate::spt::scoped::ScopedDir::open(install_dir)?;
+    match scope.entry_type(relative)? {
+        None => {
+            debug!(
+                "Game.ini not found at {}, skipping affinity write",
+                ini_path.display()
+            );
+            return Ok(());
+        }
+        Some(kind) if !kind.is_file() => {
+            bail!(
+                "refusing affinity write to nonregular {}",
+                ini_path.display()
+            );
+        }
+        Some(_) => {}
+    }
+
+    let mut content = String::new();
+    scope
+        .read_file(relative)?
+        .read_to_string(&mut content)
         .with_context(|| format!("failed to read {}", ini_path.display()))?;
 
     let mut value: serde_json::Value = serde_json::from_str(&content)
         .with_context(|| format!("failed to parse {} as JSON", ini_path.display()))?;
+    if value["SetAffinityToLogicalCores"].as_bool() == Some(physical_cores_only) {
+        return Ok(());
+    }
 
     value["SetAffinityToLogicalCores"] = serde_json::Value::Bool(physical_cores_only);
 
     let updated = serde_json::to_string_pretty(&value)
         .with_context(|| format!("failed to serialize {}", ini_path.display()))?;
-    std::fs::write(&ini_path, &updated)
+    scope
+        .replace_file(relative, updated.as_bytes())
         .with_context(|| format!("failed to write {}", ini_path.display()))?;
 
     debug!(
@@ -566,7 +656,7 @@ pub fn setup_client_overlay(
     install_dir: &Path,
     overlay_dir: &Path,
     index: u32,
-    physical_cores_only: bool,
+    _physical_cores_only: bool, // Affinity is applied only during guarded private preparation.
 ) -> Result<()> {
     let upper_dir = overlay_dir.join("upper");
     let work_dir = overlay_dir.join("work");
@@ -591,11 +681,6 @@ pub fn setup_client_overlay(
 
     // Stub GPU DLLs into upper layer
     stub_gpu_dlls(install_dir, &upper_dir)?;
-
-    // Game.ini is shared (not per-client overlay), so only patch once.
-    if index == 1 {
-        write_game_ini_affinity(install_dir, physical_cores_only)?;
-    }
 
     debug!(
         "Set up overlay for client {index} at {}",
@@ -782,8 +867,17 @@ pub fn find_name_conflicts(
 ///
 /// The `converging` flag is an Arc<AtomicBool> that prevents concurrent convergence
 /// operations and signals to the supervisor that state is in flux.
-#[allow(deprecated)]
 pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
+    let transition = crate::server_transition::acquire(ctx.dirs).await?;
+    converge_locked(ctx, transition).await
+}
+
+#[allow(deprecated)]
+pub(crate) async fn converge_locked(
+    ctx: &ConvergeContext<'_>,
+    transition: Arc<crate::server_transition::TransitionGuard>,
+) -> Result<()> {
+    transition.validate(ctx.dirs)?;
     // Set converging flag (atomic compare-exchange for race-free check-and-set)
     if ctx
         .converging
@@ -798,6 +892,18 @@ pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
     for (offset, guard) in policy_guards.iter().enumerate() {
         crate::headless::exclusions::resume_overlay_retirement(ctx.dirs, offset as u32 + 1, guard)?;
     }
+    let policy_guards = policy_guards
+        .into_iter()
+        .enumerate()
+        .map(|(offset, policy)| {
+            crate::headless::exclusions::PreparationGuard::from_held(
+                ctx.dirs,
+                offset as u32 + 1,
+                transition.clone(),
+                policy,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let container_mgr = ctx.container_mgr;
     let headless_config = ctx.headless_config;
@@ -1094,7 +1200,7 @@ async fn await_server_ready(spt_client: &SptClient, timeout_secs: u64) -> bool {
 async fn restart_running_clients(
     ctx: &ConvergeContext<'_>,
     count: u32,
-    guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
+    guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
     let container_mgr = ctx.container_mgr;
     let futs: Vec<_> = (1..=count)
@@ -1176,7 +1282,7 @@ async fn ensure_clients(
     ntsync_available: bool,
     topology: &NumaTopology,
     fika_version: Option<&str>,
-    guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
+    guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
     info!("Ensuring clients: {current_count} → {desired_count}");
 
@@ -1266,7 +1372,7 @@ async fn remove_excess_clients(
     ctx: &ConvergeContext<'_>,
     current_count: u32,
     desired_count: u32,
-    guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
+    guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
     info!("Removing excess clients: {current_count} → {desired_count}");
 
@@ -1288,7 +1394,7 @@ async fn remove_excess_clients(
         crate::headless::exclusions::destroy_private_overlay(
             ctx.dirs,
             i,
-            &guards[(i - 1) as usize],
+            guards[(i - 1) as usize].policy(),
         )
         .with_context(|| format!("failed to clean overlay for removed client {i}"))?;
         info!("Cleaned overlay directory for client {i}");
@@ -1419,7 +1525,7 @@ async fn create_client_container(
     ntsync_available: bool,
     topology: &NumaTopology,
     fika_version: Option<&str>,
-    guard: Arc<crate::headless::exclusions::PolicyOperationGuard>,
+    guard: crate::headless::exclusions::PreparationGuard,
 ) -> Result<()> {
     guard.validate(ctx.dirs, index)?;
     let profile_id = profile_id
@@ -1442,6 +1548,11 @@ async fn create_client_container(
 
     let upper_dir = overlay_dir.join("upper");
     let work_dir = overlay_dir.join("work");
+    apply_private_affinity(
+        &dirs.headless_base,
+        &upper_dir,
+        headless_config.physical_cores_only,
+    )?;
 
     // Workdir must be empty before overlayfs mount — clean it here,
     // not in setup_client_overlay, because the overlay update loop in
@@ -1632,7 +1743,7 @@ pub(crate) mod tests {
         config: &crate::config::Config,
         hc: &crate::config::HeadlessConfig,
         spt: &crate::spt::server::SptClient,
-        guard: std::sync::Arc<crate::headless::exclusions::PolicyOperationGuard>,
+        guard: crate::headless::exclusions::PreparationGuard,
     ) -> anyhow::Result<()> {
         let forge = crate::forge::client::ForgeClient::new()?;
         let flag = Default::default();
@@ -1662,7 +1773,7 @@ pub(crate) mod tests {
         f: &crate::headless::exclusions::test_support::Fixture,
         config: &crate::config::Config,
         hc: &crate::config::HeadlessConfig,
-        guard: std::sync::Arc<crate::headless::exclusions::PolicyOperationGuard>,
+        guard: crate::headless::exclusions::PreparationGuard,
     ) -> anyhow::Result<()> {
         let spt = crate::spt::server::SptClient::new(
             config.server_host.as_deref().unwrap(),
@@ -1786,10 +1897,41 @@ pub(crate) mod tests {
                 path.display()
             );
         }
-        assert_eq!(
-            std::fs::read(state.join("journal.json")).unwrap(),
-            baseline.journal
-        );
+        let journal = std::fs::read(state.join("journal.json")).unwrap();
+        if large_present {
+            // The baseline predates this one genuine creation, not its ownership peers.
+            let key = "BepInEx/plugins/A-large.dll";
+            let expected: serde_json::Value = serde_json::from_slice(&baseline.journal).unwrap();
+            assert!(expected["materializations"]["files"].get(key).is_none());
+            let mut current: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+            let record = current["materializations"]["files"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .expect("placed large plugin has no ownership record");
+            let owned: crate::headless::provisioning::OwnedMaterialization =
+                serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(record, serde_json::to_value(&owned).unwrap());
+            assert!(owned.valid(), "invalid large-plugin ownership record");
+            owned
+                .verify_full(
+                    &crate::spt::scoped::ScopedDir::open(&upper).unwrap(),
+                    std::path::Path::new(key),
+                )
+                .unwrap();
+            assert_eq!(
+                current, expected,
+                "journal delta exceeds large-plugin ownership"
+            );
+            // Compact journal encoding and the following Example.dll entry are fixed
+            // by this fixture. Remove only the validated entry, retaining all other bytes.
+            let entry = format!("\"{key}\":{},", serde_json::to_string(&owned).unwrap());
+            let journal = std::str::from_utf8(&journal).unwrap();
+            assert_eq!(journal.matches(&entry).count(), 1);
+            assert_eq!(journal.replacen(&entry, "", 1).as_bytes(), baseline.journal);
+        } else {
+            assert_eq!(journal, baseline.journal);
+        }
         let receipt = std::fs::read(state.join("preparation.json")).unwrap();
         if current_receipt {
             assert_ne!(
@@ -1846,12 +1988,16 @@ pub(crate) mod tests {
                         container_mgr: &f.manager, headless_config: &hc, config: &config,
                         dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
                     };
-                    let guards = crate::headless::exclusions::lifecycle::acquire_all(&f.dirs).unwrap();
                     let scaling = std::env::var("QUMA_TASK2_CASE").unwrap() == "generation-scale";
+                    let transition = crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
+                    let guards = crate::headless::exclusions::lifecycle::acquire_all(&f.dirs).unwrap();
+                    let preparation_guards = guards.iter().enumerate().map(|(offset, policy)| {
+                        crate::headless::exclusions::PreparationGuard::from_held(&f.dirs, offset as u32 + 1, transition.clone(), policy.clone()).unwrap()
+                    }).collect::<Vec<_>>();
                     if scaling {
                         // Deliberately no server Fika config: this bounds the test
                         // after real excess-client teardown, before server access.
-                        assert!(super::remove_excess_clients(&ctx, 1, 0, &guards).await.is_err());
+                        assert!(super::remove_excess_clients(&ctx, 1, 0, &preparation_guards).await.is_err());
                         assert!(!f.dirs.headless_overlay(1).exists());
                     } else {
                         super::remove_all_managed_containers(&f.manager, &f.dirs, &guards).await.unwrap();
@@ -1862,7 +2008,7 @@ pub(crate) mod tests {
                     std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
                     std::fs::write(cfg, "[Network]\nUDPPort = 0\n").unwrap();
                     super::create_client_container(&ctx, 1, Some("profile".into()), false,
-                        &crate::numa::NumaTopology::empty(), None, guards[0].clone()).await.unwrap();
+                        &crate::numa::NumaTopology::empty(), None, preparation_guards[0].clone()).await.unwrap();
                     let after: serde_json::Value = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
                     if !scaling {
                         assert_eq!(after["generation"], before["generation"]);
@@ -1875,9 +2021,7 @@ pub(crate) mod tests {
 
     #[test]
     fn destroyed_overlay_generation_can_prepare_reused_index() {
-        use crate::headless::exclusions::{
-            reconcile_private_overlay, PolicyOperationGuard, PolicySnapshot,
-        };
+        use crate::headless::exclusions::{reconcile_private_overlay, PolicySnapshot};
         let temp = tempfile::tempdir().unwrap();
         let dirs = crate::dirs::QumaDirs::from_root(temp.path().to_owned());
         let relative = "BepInEx/plugins/Excluded.dll";
@@ -1905,7 +2049,7 @@ pub(crate) mod tests {
         let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"published"));
         db.insert_file(id, relative, Some(&hash), Some(9)).unwrap();
         let policy = PolicySnapshot::load(&db).unwrap();
-        let guard = PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&dirs, 1).unwrap();
         reconcile_private_overlay(&dirs, &policy, 1, &guard).unwrap();
         let journal = dirs.root.join("headless-policy/client-1/journal.json");
         let populated: serde_json::Value =
@@ -1920,7 +2064,7 @@ pub(crate) mod tests {
             .join(relative)
             .join(&hash)
             .is_file());
-        crate::headless::exclusions::destroy_private_overlay(&dirs, 1, &guard).unwrap();
+        crate::headless::exclusions::destroy_private_overlay(&dirs, 1, guard.policy()).unwrap();
         std::fs::create_dir_all(dirs.headless_upper(1)).unwrap();
         std::fs::create_dir_all(dirs.headless_work(1)).unwrap();
         reconcile_private_overlay(&dirs, &policy, 1, &guard)
@@ -1956,8 +2100,22 @@ pub(crate) mod tests {
                         converging: &flag,
                         db: &f.db,
                     };
-                    let guards =
-                        crate::headless::exclusions::lifecycle::acquire_all(&f.dirs).unwrap();
+                    let transition =
+                        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
+                    let guards = crate::headless::exclusions::lifecycle::acquire_all(&f.dirs)
+                        .unwrap()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(offset, policy)| {
+                            crate::headless::exclusions::PreparationGuard::from_held(
+                                &f.dirs,
+                                offset as u32 + 1,
+                                transition.clone(),
+                                policy,
+                            )
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
                     let result = super::restart_running_clients(&ctx, 1, &guards).await;
                     if invalid {
                         assert!(result.is_err());
@@ -1998,7 +2156,7 @@ pub(crate) mod tests {
                     let forge = crate::forge::client::ForgeClient::new().unwrap();
                     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db};
-                    let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs,1).unwrap();
+                    let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs,1).unwrap();
                     let topology=crate::numa::NumaTopology::empty();
                     let mut future = Box::pin(super::create_client_container(&ctx,1,Some("profile".into()),false,&topology,None,guard));
                     if case=="cancel" {
@@ -2046,7 +2204,7 @@ pub(crate) mod tests {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
                 };
-                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 super::create_client_container(&ctx, 1, Some("profile".into()), false,
                     &crate::numa::NumaTopology::empty(), None, guard).await.unwrap();
             },
@@ -2080,7 +2238,9 @@ pub(crate) mod tests {
                 std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
                 std::fs::write(&wine, b"wine").unwrap();
                 let (entered, release) = copy_probe::arm(false);
-                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard =
+                    crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                        .unwrap();
                 let mut future = Box::pin(crate::headless::exclusions::lifecycle::start_locked(
                     &f.manager, &f.dirs, &spt, &f.db, 1, guard,
                 ));
@@ -2091,19 +2251,11 @@ pub(crate) mod tests {
                     result = &mut future => panic!("start returned before copy latch: {result:?}"),
                     result = arrived => result.unwrap(),
                 };
-                let temporary = std::fs::read_dir(upper.join("BepInEx/plugins"))
-                    .ok()
-                    .and_then(|entries| {
-                        entries
-                            .filter_map(Result::ok)
-                            .map(|entry| entry.path())
-                            .find(|path| {
-                                path.file_name()
-                                    .unwrap()
-                                    .to_string_lossy()
-                                    .starts_with(".quma-preparation-")
-                            })
-                    });
+                let temporary =
+                    crate::headless::exclusions::test_support::preparation_temporary_with_size(
+                        &upper,
+                        Some(64 * 1024),
+                    );
                 let temporary_size =
                     temporary.and_then(|path| std::fs::metadata(path).ok().map(|m| m.len()));
                 let before = std::fs::read_to_string(f.dirs.root.join("docker-requests.log"))
@@ -2145,7 +2297,9 @@ pub(crate) mod tests {
                 assert_eq!(std::fs::read(&profile).unwrap(), b"profile");
                 assert_eq!(std::fs::read(&wine).unwrap(), b"wine");
                 assert_eq!(server.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard =
+                    crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                        .unwrap();
                 crate::headless::exclusions::lifecycle::start_locked(
                     &f.manager, &f.dirs, &spt, &f.db, 1, guard,
                 )
@@ -2199,7 +2353,9 @@ pub(crate) mod tests {
                     .unwrap();
                     let plugin = f.dirs.headless_upper(1).join("BepInEx/plugins/Example.dll");
                     std::fs::write(&plugin, b"edited").unwrap();
-                    let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                    let guard =
+                        crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                            .unwrap();
                     let conflict =
                         lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
                             .await
@@ -2220,7 +2376,9 @@ pub(crate) mod tests {
                     let placed = f.dirs.headless_upper(1).join("BepInEx/plugins/A-large.dll");
                     let inode =
                         std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&placed).unwrap());
-                    let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                    let guard =
+                        crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                            .unwrap();
                     lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
                         .await
                         .unwrap();
@@ -2273,7 +2431,9 @@ pub(crate) mod tests {
                 let source = f.dirs.mod_overlay().join("BepInEx/plugins/A-large.dll");
                 let bytes = std::fs::read(&source).unwrap();
                 std::fs::remove_file(&source).unwrap();
-                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard =
+                    crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                        .unwrap();
                 let policy = lifecycle::current_policy(&f.db).unwrap();
                 crate::headless::exclusions::runtime::prepare_stopped_client(
                     &f.manager, &f.dirs, &spt, policy, 1, guard,
@@ -2293,7 +2453,9 @@ pub(crate) mod tests {
                 assert_guard_preserved(&f.dirs, &baseline, false, false, false, false);
                 std::fs::write(&source, &bytes).unwrap();
                 let (entered, release) = copy_probe::arm(true);
-                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard =
+                    crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                        .unwrap();
                 let mut future = Box::pin(lifecycle::start_locked(
                     &f.manager, &f.dirs, &spt, &f.db, 1, guard,
                 ));
@@ -2305,16 +2467,11 @@ pub(crate) mod tests {
                     result = arrival => result.unwrap(),
                 };
                 let final_file = f.dirs.headless_upper(1).join("BepInEx/plugins/A-large.dll");
-                let temporary = std::fs::read_dir(final_file.parent().unwrap())
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .starts_with(".quma-preparation-")
-                    });
+                let temporary =
+                    crate::headless::exclusions::test_support::preparation_temporary_with_size(
+                        &f.dirs.headless_upper(1),
+                        Some(64 * 1024),
+                    );
                 let partial_size =
                     temporary.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
                 let final_before = final_file.exists();
@@ -2331,7 +2488,7 @@ pub(crate) mod tests {
                     std::fs::read(state.join("preparation.json")).unwrap(),
                     prior
                 );
-                assert!(!std::fs::read_dir(final_file.parent().unwrap())
+                assert!(!std::fs::read_dir(f.dirs.headless_upper(1))
                     .unwrap()
                     .any(|e| e
                         .unwrap()
@@ -2340,7 +2497,9 @@ pub(crate) mod tests {
                         .starts_with(".quma-preparation-")));
                 assert_guard_preserved(&f.dirs, &baseline, false, false, false, false);
                 std::fs::create_dir(state.join("preparation.next")).unwrap();
-                let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard =
+                    crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1)
+                        .unwrap();
                 let failure = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard)
                     .await
                     .unwrap_err();
@@ -2404,7 +2563,7 @@ pub(crate) mod tests {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
                 };
-                let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 assert!(super::create_client_container(&ctx, 1, Some("profile".into()), false,
                     &crate::numa::NumaTopology::empty(), None, guard).await.is_err());
                 assert_eq!(std::fs::read(journal).unwrap(), before);
@@ -2457,7 +2616,7 @@ pub(crate) mod tests {
                             container_mgr: &f.manager, headless_config: &hc, config: &config,
                             dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
                         };
-                        let guard = crate::headless::exclusions::lifecycle::acquire(&f.dirs, 1).unwrap();
+                        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                         super::create_client_container(&ctx, 1, Some("profile".into()), false,
                             &crate::numa::NumaTopology::empty(), None, guard).await.unwrap();
                         let requests = http.received_requests().await.unwrap();
@@ -2986,6 +3145,299 @@ pub(crate) mod tests {
         let (cpus1, mems1) = resolve_numa_cpuset(&h, 1, &topo).unwrap();
         assert_eq!(cpus1, Some("8-15".to_string()));
         assert_eq!(mems1, None);
+    }
+
+    #[test]
+    fn owned_materializations_overlay_setup_preserves_shared_affinity() {
+        // Break caught: ordinary overlay setup changes the shared installation's Game.ini.
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(tmp.path().to_owned());
+        let shared = dirs.headless_base.join("SPT/user/sptSettings/Game.ini");
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        let original =
+            br#"{"SetAffinityToLogicalCores":false,"FieldOfView":61,"Nested":{"keep":7}}"#;
+        std::fs::write(&shared, original).unwrap();
+        setup_client_overlay(&dirs.headless_base, &dirs.headless_overlay(1), 1, true).unwrap();
+        assert_eq!(
+            std::fs::read(shared).unwrap(),
+            original,
+            "overlay setup wrote affinity through shared base"
+        );
+    }
+
+    #[test]
+    fn owned_materializations_private_affinity_maps_both_booleans_and_preserves_sentinels() {
+        // Break caught: private JSON writes invert the requested flag or alter other clients/base/settings.
+        // Existing helper API accepts a root. Point it at a real private upper;
+        // guarded convergence-root routing remains a separate deferred acceptance case.
+        for (requested, initial) in [(true, false), (false, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dirs = crate::dirs::QumaDirs::from_root(tmp.path().to_owned());
+            let upper = dirs.headless_upper(1);
+            let game = upper.join("SPT/user/sptSettings/Game.ini");
+            std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+            std::fs::write(&game, format!(r#"{{"SetAffinityToLogicalCores":{initial},"FieldOfView":61,"Nested":{{"keep":7}}}}"#)).unwrap();
+            let sentinels = [
+                (
+                    dirs.headless_base.join("SPT/user/sptSettings/Game.ini"),
+                    b"shared base bytes".as_slice(),
+                ),
+                (
+                    dirs.headless_upper(2).join("SPT/user/sptSettings/Game.ini"),
+                    b"second client bytes".as_slice(),
+                ),
+                (
+                    upper.join("BepInEx/config/personal.cfg"),
+                    b"private config".as_slice(),
+                ),
+                (
+                    upper.join("user/profiles/profile.json"),
+                    b"private profile".as_slice(),
+                ),
+                (
+                    dirs.headless_wine_prefix(1).join("user.reg"),
+                    b"private Wine".as_slice(),
+                ),
+            ];
+            for (path, bytes) in &sentinels {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            write_game_ini_affinity(&upper, requested).unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(game).unwrap()).unwrap();
+            assert_eq!(value["SetAffinityToLogicalCores"], requested);
+            assert_eq!(value["FieldOfView"], 61);
+            assert_eq!(value["Nested"], serde_json::json!({"keep":7}));
+            for (path, bytes) in sentinels {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_materializations_private_affinity_unchanged_keeps_exact_file() {
+        // Break caught: an unchanged setting is unnecessarily rewritten/reformatted.
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("SPT/user/sptSettings/Game.ini");
+        std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+        let original = b"{\"SetAffinityToLogicalCores\":true, \"FieldOfView\":61}\n";
+        std::fs::write(&game, original).unwrap();
+        let before = std::fs::metadata(&game).unwrap();
+        write_game_ini_affinity(tmp.path(), true).unwrap();
+        let after = std::fs::metadata(&game).unwrap();
+        assert_eq!(
+            std::fs::read(game).unwrap(),
+            original,
+            "unchanged private setting rewritten"
+        );
+        assert_eq!(
+            (
+                after.dev(),
+                after.ino(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            ),
+            (
+                before.dev(),
+                before.ino(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec()
+            )
+        );
+    }
+
+    #[test]
+    fn owned_materializations_private_affinity_malformed_refuses_without_writes() {
+        // Break caught: malformed operator JSON is replaced with generated defaults.
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("SPT/user/sptSettings/Game.ini");
+        std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+        let original = b"{operator malformed JSON";
+        std::fs::write(&game, original).unwrap();
+        assert!(write_game_ini_affinity(tmp.path(), true).is_err());
+        assert_eq!(std::fs::read(game).unwrap(), original);
+    }
+
+    #[test]
+    fn owned_materializations_private_affinity_missing_or_masked_stays_absent() {
+        // Break caught: private affinity seeds a missing/masked settings file.
+        for masked in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parent = tmp.path().join("SPT/user/sptSettings");
+            std::fs::create_dir_all(&parent).unwrap();
+            if masked {
+                std::fs::write(parent.join(".wh.Game.ini"), b"").unwrap();
+            }
+            write_game_ini_affinity(tmp.path(), true).unwrap();
+            assert!(!parent.join("Game.ini").exists());
+            if masked {
+                assert_eq!(std::fs::read(parent.join(".wh.Game.ini")).unwrap(), b"");
+            }
+            assert_eq!(
+                std::fs::read_dir(parent).unwrap().count(),
+                usize::from(masked)
+            );
+        }
+    }
+
+    #[test]
+    fn owned_materializations_private_affinity_alias_refuses_shared_write() {
+        // Break caught: the private settings helper follows a symlink into shared base.
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(tmp.path().to_owned());
+        let shared = dirs.headless_base.join("SPT/user/sptSettings/Game.ini");
+        let private = dirs.headless_upper(1).join("SPT/user/sptSettings/Game.ini");
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        let original = br#"{"SetAffinityToLogicalCores":false,"FieldOfView":61}"#;
+        std::fs::write(&shared, original).unwrap();
+        std::os::unix::fs::symlink(&shared, &private).unwrap();
+        let result = write_game_ini_affinity(&dirs.headless_upper(1), true);
+        assert!(
+            result.is_err(),
+            "private affinity followed a shared settings alias"
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), original);
+        assert_eq!(std::fs::read_link(private).unwrap(), shared);
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_applies_configured_value() {
+        // Break caught: absent private settings silently inherit the base affinity.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        let relative = "SPT/user/sptSettings/Game.ini";
+        let shared = base.join(relative);
+        let private = upper.join(relative);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let original =
+            b"{\"SetAffinityToLogicalCores\":false,\"FieldOfView\":61,\"Nested\":{\"keep\":7}}\n";
+        std::fs::write(&shared, original).unwrap();
+
+        apply_private_affinity(&base, &upper, true).unwrap();
+
+        assert!(private.is_file(), "effective base settings were not seeded");
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(private).unwrap()).unwrap();
+        assert_eq!(value["SetAffinityToLogicalCores"], true);
+        assert_eq!(value["FieldOfView"], 61);
+        assert_eq!(value["Nested"], serde_json::json!({"keep":7}));
+        assert_eq!(std::fs::read(shared).unwrap(), original);
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_masked_stays_absent() {
+        // Break caught: base seeding resurrects an explicitly masked setting.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        let relative = "SPT/user/sptSettings/Game.ini";
+        let shared = base.join(relative);
+        let private = upper.join(relative);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        let original = b"{\"SetAffinityToLogicalCores\":false}\n";
+        std::fs::write(&shared, original).unwrap();
+        let mask = private.with_file_name(".wh.Game.ini");
+        std::fs::write(&mask, b"operator mask").unwrap();
+
+        apply_private_affinity(&base, &upper, true).unwrap();
+
+        assert!(!private.exists());
+        assert_eq!(std::fs::read(mask).unwrap(), b"operator mask");
+        assert_eq!(std::fs::read(shared).unwrap(), original);
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_absent_base_stays_absent() {
+        // Break caught: seeding synthesizes settings when neither layer has them.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+
+        apply_private_affinity(&base, &upper, true).unwrap();
+
+        assert!(!upper.join("SPT/user/sptSettings/Game.ini").exists());
+        assert!(!base.join("SPT/user/sptSettings/Game.ini").exists());
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_private_existing_delegates() {
+        // Break caught: effective-settings seeding overwrites an equal private file.
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        let relative = "SPT/user/sptSettings/Game.ini";
+        let shared = base.join(relative);
+        let private = upper.join(relative);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        std::fs::write(&shared, b"{malformed unused base").unwrap();
+        let original = b"{\"SetAffinityToLogicalCores\":true, \"FieldOfView\":61}\n";
+        std::fs::write(&private, original).unwrap();
+        let before = std::fs::metadata(&private).unwrap();
+
+        apply_private_affinity(&base, &upper, true).unwrap();
+
+        let after = std::fs::metadata(&private).unwrap();
+        assert_eq!(std::fs::read(private).unwrap(), original);
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(std::fs::read(shared).unwrap(), b"{malformed unused base");
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_malformed_base_refuses() {
+        // Break caught: absent private settings bypass malformed effective JSON.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        let relative = "SPT/user/sptSettings/Game.ini";
+        let shared = base.join(relative);
+        let private = upper.join(relative);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let original = b"{operator malformed JSON";
+        std::fs::write(&shared, original).unwrap();
+
+        assert!(apply_private_affinity(&base, &upper, true).is_err());
+
+        assert_eq!(std::fs::read(shared).unwrap(), original);
+        // Seeding precedes parsing: a refused private copy may retain exact base bytes.
+        if private.exists() {
+            assert_eq!(std::fs::read(private).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn owned_materializations_fresh_seed_equal_base_keeps_exact_bytes() {
+        // Break caught: equal inherited settings are reformatted during copy-up.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let upper = tmp.path().join("upper");
+        let relative = "SPT/user/sptSettings/Game.ini";
+        let shared = base.join(relative);
+        let private = upper.join(relative);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let original = b"{ \"SetAffinityToLogicalCores\" : true, \"FieldOfView\" : 61 }\r\n";
+        std::fs::write(&shared, original).unwrap();
+
+        apply_private_affinity(&base, &upper, true).unwrap();
+
+        assert_eq!(std::fs::read(private).unwrap(), original);
+        assert_eq!(std::fs::read(shared).unwrap(), original);
     }
 
     #[test]

@@ -144,10 +144,10 @@ async fn run_case(f: super::super::Fixture, case: manifest::CaseSpec) {
         assert_policy(&f.dirs);
         println!("FILTERED_POLICY id={} path={} excluded=true xxh3_128={} size=10 source_sha256={} lower_absent=true upper_absent=true", case.id, TARGET, TRACKED_HASH, SOURCE_SHA256);
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let guard = PolicyOperationGuard::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         drop(guard);
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await.unwrap();
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
         assert_filtered_request_time(&f.dirs);
@@ -156,7 +156,7 @@ async fn run_case(f: super::super::Fixture, case: manifest::CaseSpec) {
         assert_eq!(baseline.iter().filter(|s| s.contains("/start")).count(), 1);
         assert_eq!(baseline.iter().filter(|s| s.contains("/stop")).count(), 0);
         let receipt = std::fs::read(f.dirs.root.join("headless-policy/client-1/preparation.json")).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         guard.validate(&f.dirs, 1).unwrap();
         f.manager.stop("fika-headless-1").await.unwrap();
         assert!(!f.manager.is_running("fika-headless-1").await.unwrap(), "owned client not stopped");

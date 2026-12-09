@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::Mutex;
 
-use super::{runtime, PolicyOperationGuard, PolicySnapshot};
+use super::{runtime, PolicyOperationGuard, PolicySnapshot, PreparationGuard};
 use crate::{container::ContainerManager, db::Database, dirs::QumaDirs};
 
 pub(crate) fn acquire(dirs: &QumaDirs, client: u32) -> Result<Arc<PolicyOperationGuard>> {
@@ -31,7 +31,7 @@ pub(crate) async fn start_locked(
     spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<()> {
     let policy = current_policy(db)?;
     runtime::prepare_stopped_client(manager, dirs, spt, policy, client, guard.clone()).await?;
@@ -45,7 +45,7 @@ pub(crate) async fn restart_locked(
     spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<()> {
     guard.validate(dirs, client)?;
     let name = format!("fika-headless-{client}");

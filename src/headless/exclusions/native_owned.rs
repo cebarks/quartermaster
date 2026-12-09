@@ -846,7 +846,7 @@ fn mount_absent(root: &Path) -> Result<bool> {
 fn retain_custody(
     root: &Path,
     reason: &str,
-    _guard: &Arc<super::super::PolicyOperationGuard>,
+    _guard: &super::super::PreparationGuard,
     _root_handle: &File,
     _storage_handle: &Option<File>,
 ) -> ! {
@@ -894,7 +894,9 @@ fn inner(root: &Path, case: NativeCase) -> Result<()> {
     ] {
         std::fs::create_dir_all(dir)?;
     }
-    let guard = Arc::new(super::super::PolicyOperationGuard::acquire(&dirs, 1)?);
+    let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs)?;
+    let policy = Arc::new(super::super::PolicyOperationGuard::acquire(&dirs, 1)?);
+    let guard = super::super::PreparationGuard::from_held(&dirs, 1, transition, policy)?;
     let receipt = Arc::new(parking_lot::Mutex::new(None));
     let initial = Arc::new(parking_lot::Mutex::new(None));
     let mut service: Option<Service> = None;
@@ -1177,7 +1179,7 @@ fn initial_exact_id_404_requires_name_404() {
 async fn remove_exact(
     root: &Path,
     dirs: &QumaDirs,
-    guard: &Arc<super::super::PolicyOperationGuard>,
+    guard: &super::super::PreparationGuard,
     manager: &ContainerManager,
     receipt: &Arc<parking_lot::Mutex<Option<String>>>,
     parent: &ParentNamespaces,
@@ -1373,7 +1375,7 @@ async fn consumer(
     dirs: &QumaDirs,
     manager: &ContainerManager,
     image: &str,
-    guard: &Arc<super::super::PolicyOperationGuard>,
+    guard: &super::super::PreparationGuard,
     receipt: &Arc<parking_lot::Mutex<Option<String>>>,
     case: NativeCase,
 ) -> Result<Option<RefusalProof>> {
@@ -1616,7 +1618,7 @@ async fn prove_pre_cleanup_refusal(
     dirs: &QumaDirs,
     manager: &ContainerManager,
     receipt: &Arc<parking_lot::Mutex<Option<String>>>,
-    guard: &Arc<super::super::PolicyOperationGuard>,
+    guard: &super::super::PreparationGuard,
     error: &anyhow::Error,
     fika_cfg: &Path,
     wine_dir: &Path,
@@ -1775,10 +1777,18 @@ fn pinned_socket_refuses_replacement_close_and_wrong_peer() {
         "foreign listener not reachable by mutable path"
     );
     pin.validate_peer(pid).unwrap(); // held inode still reaches original listener
+                                     // Parallel fork-based fixtures can temporarily inherit the listener FD.
+                                     // Shutdown makes the endpoint unavailable even while an inherited FD lives.
+    assert_eq!(
+        unsafe { libc::shutdown(original_listener.as_raw_fd(), libc::SHUT_RDWR) },
+        0,
+        "shutdown original listener: {}",
+        std::io::Error::last_os_error()
+    );
     drop(original_listener);
     assert!(
         pin.validate_peer(pid).is_err(),
-        "closed original redirected to foreign listener"
+        "unavailable original redirected to foreign listener"
     );
     pin.file = File::open(dir.path()).unwrap();
     assert!(

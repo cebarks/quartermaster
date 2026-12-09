@@ -50,7 +50,9 @@ fn uninstall_svm_after_mounted_edit_preserves_settings_without_detecting_install
     drop(manager);
     drop(mounted);
 
-    remove_mod_by_id(&db, &dirs, &Config::default(), id).unwrap();
+    let transition =
+        spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+    remove_mod_by_id(&transition, &db, &dirs, &Config::default(), id).unwrap();
     assert!(db.get_mod(id).unwrap().is_none());
     assert!(!package.join("ServerValueModifier.dll").exists());
     assert_eq!(

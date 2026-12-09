@@ -2,9 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use super::{PolicyOperationGuard, PolicySnapshot, ReconcileReport};
+use super::{PolicySnapshot, PreparationGuard, ReconcileReport};
 use crate::{container::ContainerManager, dirs::QumaDirs};
 use anyhow::{bail, Context, Result};
 use bollard::models::ContainerInspectResponse;
@@ -335,7 +334,7 @@ pub async fn reconcile_stopped_exclusions(
     dirs: &QumaDirs,
     policy: PolicySnapshot,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<ReconcileReport> {
     guard.validate(dirs, client)?;
     let before = inspect_stopped_client(manager, dirs, client).await?;
@@ -358,7 +357,7 @@ pub async fn reconcile_stopped_exclusions(
     Ok(report)
 }
 
-/// Caller retains the Arc guard through any subsequent start. This never acquires
+/// Caller retains the complete guard through any subsequent start. This never acquires
 /// recursively. Snapshot loading must finish before calling this async boundary.
 /// Any error MUST prevent start, even if an earlier journal action was applied.
 pub async fn prepare_stopped_client(
@@ -367,7 +366,7 @@ pub async fn prepare_stopped_client(
     spt: &crate::spt::server::SptClient,
     policy: PolicySnapshot,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<ReconcileReport> {
     prepare_stopped_client_with_mode(
         manager,
@@ -387,21 +386,33 @@ pub async fn prepare_stopped_client_with_mode(
     spt: &crate::spt::server::SptClient,
     policy: PolicySnapshot,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
     mode: crate::headless::provisioning::VerificationMode,
 ) -> Result<ReconcileReport> {
     guard.validate(dirs, client)?;
     let before = inspect_stopped_client(manager, dirs, client).await?;
     guard.validate(dirs, client)?;
-    let inventory = crate::headless::provisioning::load_inventory(dirs, spt, &policy).await?;
+    let inventory = crate::headless::provisioning::load_inventory_for_preparation(
+        dirs,
+        spt,
+        &policy,
+        guard.clone(),
+    )
+    .await?;
     guard.validate(dirs, client)?;
     let owned = dirs.clone();
     let held = guard.clone();
     let report = tokio::task::spawn_blocking(move || {
-        crate::headless::provisioning::prepare_private_client(
+        #[cfg(test)]
+        let _completed = crate::headless::provisioning::worker_probe::track(
+            crate::headless::provisioning::worker_probe::Phase::Commit,
+        );
+        #[cfg(test)]
+        crate::headless::provisioning::preparation_probe::before_apply(&inventory)?;
+        crate::headless::provisioning::prepare_for_reconciliation(
             &owned, &policy, client, &held, &inventory, mode,
         )?;
-        super::reconcile_private_overlay(&owned, &policy, client, &held)
+        super::reconcile::reconcile_private_overlay(&owned, &policy, client, &held)
     })
     .await??;
     guard.validate(dirs, client)?;
@@ -447,7 +458,7 @@ pub async fn check_preparation_stopped(
 pub(crate) struct CreatedClient {
     stopped: StoppedClient,
     binds: Vec<String>,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 }
 
 #[cfg(test)]
@@ -640,7 +651,7 @@ pub(crate) async fn create_owned_client(
     dirs: &QumaDirs,
     client: u32,
     opts: crate::container::CreateContainerOpts,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<CreatedClient> {
     guard.validate(dirs, client)?;
     let backing = vec![
@@ -803,13 +814,18 @@ async fn prepare_created_client_body(
         bail!("owned creation context changed");
     }
 
-    let inventory =
-        crate::headless::provisioning::load_inventory_from_client(dirs, spt, &policy).await?;
+    let inventory = crate::headless::provisioning::load_inventory_from_client_for_preparation(
+        dirs,
+        spt,
+        &policy,
+        created.guard.clone(),
+    )
+    .await?;
     created.guard.validate(dirs, client)?;
     let owned = dirs.clone();
     let held = created.guard.clone();
     tokio::task::spawn_blocking(move || {
-        crate::headless::provisioning::prepare_private_client(
+        crate::headless::provisioning::prepare_for_reconciliation(
             &owned,
             &policy,
             client,
@@ -817,7 +833,7 @@ async fn prepare_created_client_body(
             &inventory,
             crate::headless::provisioning::VerificationMode::Cached,
         )?;
-        super::reconcile_private_overlay(&owned, &policy, client, &held)
+        super::reconcile::reconcile_private_overlay(&owned, &policy, client, &held)
     })
     .await??;
     created.guard.validate(dirs, client)?;
@@ -870,6 +886,12 @@ pub async fn check_preparation_client(
 mod tests {
     use serde_json::json;
 
+    fn preparation_guard(dirs: &crate::dirs::QumaDirs) -> super::PreparationGuard {
+        let transition = crate::server_transition::TransitionGuard::try_acquire(dirs).unwrap();
+        let policy = super::super::lifecycle::acquire(dirs, 1).unwrap();
+        super::PreparationGuard::from_held(dirs, 1, transition, policy).unwrap()
+    }
+
     #[test]
     fn publication_namespace_and_layout_matrix_guards_ordinary_starts() {
         super::super::test_support::run_namespace_matrix(
@@ -905,7 +927,16 @@ mod tests {
         super::super::test_support::run(
             "headless::exclusions::runtime::tests::publication_nested_bundle_is_ready_before_ordinary_start",
             "diagnostic-publication-nested",
-            |f| async move { super::super::test_support::run_nested_publication_case(f).await },
+            |f| async move { super::super::test_support::run_nested_publication_case(f, false).await },
+        );
+    }
+
+    #[test]
+    fn publication_nested_bundle_preserves_owned_plugin_updates_before_start() {
+        super::super::test_support::run(
+            "headless::exclusions::runtime::tests::publication_nested_bundle_preserves_owned_plugin_updates_before_start",
+            "diagnostic-publication-nested-owned",
+            |f| async move { super::super::test_support::run_nested_publication_case(f, true).await },
         );
     }
 
@@ -1519,7 +1550,7 @@ mod tests {
         let created = super::CreatedClient {
             stopped,
             binds,
-            guard: std::sync::Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1).unwrap()),
+            guard: preparation_guard(&dirs),
         };
         (tmp, dirs, created, serde_json::to_string(&info).unwrap())
     }
@@ -1634,7 +1665,7 @@ mod tests {
             .mount(&spt)
             .await;
         let spt_client = crate::spt::server::SptClient::for_test_url(&spt.uri()).unwrap();
-        let guard = std::sync::Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1).unwrap());
+        let guard = preparation_guard(&dirs);
         let first = super::create_owned_client(
             &manager,
             &dirs,
@@ -2225,7 +2256,7 @@ mod tests {
     #[test]
     fn owned_creation_guard_refuses_replaced_lock_before_preparation() {
         let (_tmp, dirs, _info) = fixture();
-        let guard = super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
+        let guard = super::super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
         guard.validate(&dirs, 1).unwrap();
         let lock = dirs.root.join("headless-policy/client-1.lock");
         std::fs::rename(&lock, lock.with_extension("old")).unwrap();

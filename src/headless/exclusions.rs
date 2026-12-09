@@ -2,22 +2,28 @@
 
 pub(crate) mod lifecycle;
 #[cfg(test)]
+mod materialization_tests;
+#[cfg(test)]
 mod native_tests;
 mod reconcile;
 pub mod runtime;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub(crate) use reconcile::destroy_private_overlay;
-pub(crate) use reconcile::provisioning_preflight;
-pub(crate) use reconcile::resume_overlay_retirement;
+pub(crate) use reconcile::{
+    apply_materializations, create_materialization_token, destroy_private_overlay,
+    materialization_owner, materialization_owners, plan_materializations, provisioning_preflight,
+    provisioning_recovery_preflight, read_materialization_token, recover_materializations,
+    resume_overlay_retirement, valid_materialization_token, MaterializationPlan,
+};
 pub use reconcile::{check_private_overlay, reconcile_private_overlay, ReconcileReport};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
-use crate::db::Database;
+use crate::{db::Database, dirs::QumaDirs, server_transition::TransitionGuard};
 
 /// Nonrecursive cross-process operation lock. Hold through preparation AND start.
 /// The installation namespace must not be renamed/unlinked by out-of-band writers
@@ -163,6 +169,44 @@ impl PolicyOperationGuard {
         private_metadata(&named_state, true)?;
         private_metadata(&named_file, true)?;
         Ok(())
+    }
+}
+
+/// Complete preparation authority, retaining the installation lease before the
+/// client policy lease. Construction only validates already-held authority.
+#[derive(Debug, Clone)]
+pub struct PreparationGuard {
+    transition: Arc<TransitionGuard>,
+    policy: Arc<PolicyOperationGuard>,
+}
+
+impl PreparationGuard {
+    pub(crate) fn from_held(
+        dirs: &QumaDirs,
+        client: u32,
+        transition: Arc<TransitionGuard>,
+        policy: Arc<PolicyOperationGuard>,
+    ) -> Result<Self> {
+        let guard = Self { transition, policy };
+        guard.validate(dirs, client)?;
+        Ok(guard)
+    }
+
+    pub fn validate(&self, dirs: &QumaDirs, client: u32) -> Result<()> {
+        self.transition().validate(dirs)?;
+        self.policy().validate(dirs, client)
+    }
+
+    pub fn client(&self) -> u32 {
+        self.policy.client
+    }
+
+    pub fn transition(&self) -> &Arc<TransitionGuard> {
+        &self.transition
+    }
+
+    pub fn policy(&self) -> &Arc<PolicyOperationGuard> {
+        &self.policy
     }
 }
 
