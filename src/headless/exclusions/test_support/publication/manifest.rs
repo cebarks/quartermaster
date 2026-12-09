@@ -1,6 +1,6 @@
 //! Raw, independently pinned manifest bodies at the complete/no-op start boundary.
 use super::{assert_request_time, protected_snapshot, seed, trace, OwnedManifest, VALID};
-use crate::headless::exclusions::{lifecycle, PolicyOperationGuard, PolicySnapshot};
+use crate::headless::exclusions::{lifecycle, PolicySnapshot};
 use futures_util::FutureExt;
 use sha2::Digest;
 use std::{collections::BTreeSet, sync::atomic::Ordering};
@@ -148,10 +148,10 @@ async fn run_case(f: super::super::Fixture, case: CaseSpec) {
         std::fs::write(queued, b"queued sentinel\n").unwrap();
         assert!(!f.dirs.root.join("headless-policy/client-1/preparation.json").exists());
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let guard = PolicyOperationGuard::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         drop(guard);
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await.unwrap();
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
         assert_request_time(&f.dirs);
@@ -160,7 +160,7 @@ async fn run_case(f: super::super::Fixture, case: CaseSpec) {
         assert_eq!(baseline.iter().filter(|s| s.contains("/stop")).count(), 0);
         let receipt = std::fs::read(f.dirs.root.join("headless-policy/client-1/preparation.json")).unwrap();
         assert!(!receipt.is_empty());
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         guard.validate(&f.dirs, 1).unwrap();
         f.manager.stop("fika-headless-1").await.unwrap();
         guard.validate(&f.dirs, 1).unwrap();
@@ -173,7 +173,7 @@ async fn run_case(f: super::super::Fixture, case: CaseSpec) {
         assert_eq!(prior_requests, 1);
         println!("MANIFEST_BASELINE id={} https_port={} https_requests={} receipt_sha256={:x} receipt_bytes={} protected_paths={} root_ids={:?} docker_trace={prior:?}",
             case.id, server.port, prior_requests, sha2::Sha256::digest(&receipt), receipt.len(), before.0.len(), before.1);
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         let result = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await;
         let after = trace(&f.dirs);
         assert_eq!(server.requests.load(Ordering::SeqCst), prior_requests + 1, "case={} not refetched", case.id);

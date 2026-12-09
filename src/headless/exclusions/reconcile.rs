@@ -1,14 +1,38 @@
 //! Reversible private overlay edits. The caller MUST keep the managed client stopped
 //! under the operation guard through reconciliation and start. Mount detection is
 //! an additional refusal gate, not a substitute for container lifecycle inspection.
+mod materializations;
+mod preparation_batch;
 mod proof;
-use super::{PolicyOperationGuard, PolicySnapshot};
+use super::{PolicyOperationGuard, PolicySnapshot, PreparationGuard};
 use crate::{
     dirs::QumaDirs,
+    headless::provisioning::{materializable, MaterializationConflict, OwnedMaterialization},
     spt::scoped::{relative_path, ScopedDir},
 };
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+pub(crate) use materializations::{
+    apply_materializations, materialization_owner, materialization_owners, plan_materializations,
+    MaterializationPlan,
+};
+pub(crate) use preparation_batch::{provisioning_recovery_preflight, recover_materializations};
+
+/// Validation-only test boundary: no filesystem access or mutation authority.
+#[cfg(test)]
+pub(crate) fn validate_pending_record_only(bytes: &[u8]) -> Result<()> {
+    let journal: Journal = serde_json::from_slice(bytes)?;
+    preparation_batch::validate_record(
+        &journal,
+        journal
+            .preparation_batch
+            .as_ref()
+            .context("missing test intent")?,
+    )
+}
+pub(crate) use proof::{
+    create_materialization_token, read_materialization_token, valid as valid_materialization_token,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -35,7 +59,7 @@ struct Identity {
     dev: u64,
     ino: u64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Entry {
     // Intent is durable before deletion. Original backups are never restoration sources.
     phase: String,
@@ -54,6 +78,15 @@ struct Journal {
     // Durable teardown intent; preparation refuses until teardown finishes.
     #[serde(default)]
     retiring: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    materializations: Option<Materializations>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation_batch: Option<preparation_batch::PreparationBatch>,
+}
+#[derive(Serialize, Deserialize)]
+struct Materializations {
+    version: u32,
+    files: BTreeMap<PathBuf, OwnedMaterialization>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Generation {
@@ -207,7 +240,7 @@ fn load(root: &Scope, client: u32) -> Result<Journal> {
     match root.data(&p)? {
         Some(b) => {
             let j: Journal = serde_json::from_slice(&b)?;
-            if !matches!(j.version, 1..=3)
+            if !matches!(j.version, 1..=4)
                 || (j.version == 1 && (j.generation.is_some() || j.retiring.is_some()))
             {
                 bail!("unsupported policy journal");
@@ -221,7 +254,7 @@ fn load(root: &Scope, client: u32) -> Result<Journal> {
             {
                 bail!("legacy policy ownership lacks durable generation proof");
             }
-            if j.version == 3
+            if j.version >= 3
                 && j.generation.as_ref().is_some_and(|g| {
                     !g.overlay_proof.as_deref().is_some_and(proof::valid)
                         || !g.upper_proof.as_deref().is_some_and(proof::valid)
@@ -240,6 +273,29 @@ fn load(root: &Scope, client: u32) -> Result<Journal> {
                         .is_some_and(|id| j.generation.as_ref().is_none_or(|g| &g.overlay != id)))
             {
                 bail!("inconsistent policy generation metadata");
+            }
+            if j.version == 4 {
+                let record = j
+                    .materializations
+                    .as_ref()
+                    .context("missing private materialization record")?;
+                if record.version != 1 || (!record.files.is_empty() && j.generation.is_none()) {
+                    bail!("inconsistent private materialization record");
+                }
+                for (path, owned) in &record.files {
+                    if relative_path(path.to_str().context("non UTF8 materialization path")?)?
+                        != *path
+                        || !materializable(path)
+                        || !owned.valid()
+                    {
+                        bail!("malformed private materialization record");
+                    }
+                }
+            } else if j.materializations.is_some() {
+                bail!("legacy journal cannot grant materialization ownership");
+            }
+            if let Some(batch) = &j.preparation_batch {
+                preparation_batch::validate_record(&j, batch)?;
             }
             Ok(j)
         }
@@ -261,9 +317,22 @@ fn save(state: &Scope, j: &Journal) -> Result<()> {
         state.data(tmp)?.context("invalid journal temporary file")?;
         state.dir.remove_file(tmp)?;
     }
-    state.write_new(tmp, &serde_json::to_vec(j)?)?;
+    {
+        #[cfg(test)]
+        super::materialization_tests::native_batch::persistence::serializing(&state.dir);
+        let bytes = serde_json::to_vec(j)?;
+        #[cfg(test)]
+        super::materialization_tests::native_batch::persistence::serialized(
+            &state.dir,
+            bytes.len(),
+        );
+        state.write_new(tmp, &bytes)?;
+    }
     state.dir.rename(tmp, &state.dir, "journal.json")?;
-    state.sync()
+    state.sync()?;
+    #[cfg(test)]
+    super::materialization_tests::native_batch::persistence::durable(&state.dir);
+    Ok(())
 }
 
 /// Destroy only an explicitly selected, stopped/removed client's durable overlay.
@@ -314,6 +383,9 @@ fn destroy_private_overlay_with(
     root.validate(relative)?;
     let named = root.identity(relative)?;
     let mut j = load(&root, client)?;
+    if j.preparation_batch.is_some() {
+        bail!("private preparation batch incomplete; recover before overlay teardown");
+    }
     if let Some(pending) = &j.retiring {
         if named.as_ref().is_some_and(|id| id != pending) {
             bail!("retiring overlay namespace changed");
@@ -337,7 +409,7 @@ fn destroy_private_overlay_with(
         } else {
             current
         });
-        j.version = 3;
+        j.version = j.version.max(3);
     } else {
         if j.generation.is_some() || j.entries.values().any(|e| e.phase != "retired") {
             bail!("owned overlay disappeared without retirement intent");
@@ -387,7 +459,7 @@ fn destroy_private_overlay_with(
         let evidence = PathBuf::from(format!("retired/journal-{}.json", hash(&bytes)));
         state.backup(&evidence, &bytes)?;
         j.retiring = named.clone();
-        j.version = 3;
+        j.version = j.version.max(3);
         save(&state, &j)?;
     }
     guard.validate(dirs, client)?;
@@ -418,6 +490,9 @@ fn destroy_private_overlay_with(
     }
     j.generation = None;
     j.retiring = None;
+    if let Some(record) = &mut j.materializations {
+        record.files.clear();
+    }
     save(&state, &j)
 }
 
@@ -541,6 +616,27 @@ fn restoration_destination(
     Ok(destination)
 }
 fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journal, Vec<Action>)> {
+    plan_inner(dirs, policy, client, false, false, &[])
+}
+
+/// Validate the planned Install activation under the rules it will persist.
+/// The projection is memory-only: refusal leaves legacy recovery authority intact.
+fn plan_install_activation(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+) -> Result<(Journal, Vec<Action>)> {
+    plan_inner(dirs, policy, client, false, true, &[])
+}
+
+fn plan_inner(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    allow_pending: bool,
+    activate_installs: bool,
+    inventory_paths: &[PathBuf],
+) -> Result<(Journal, Vec<Action>)> {
     if client == 0 {
         bail!("headless client indices start at 1");
     }
@@ -569,13 +665,44 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
     let lower = Scope::open(&dirs.headless_base)?;
     Scope::open(&dirs.headless_work(client))?;
     refuse_busy(dirs, client)?;
-    let j = load(&root, client)?;
+    let mut j = load(&root, client)?;
+    if j.preparation_batch.is_some() && !allow_pending {
+        bail!("private preparation batch incomplete; guarded recovery required");
+    }
+    if allow_pending {
+        preparation_batch::project_pending_native(dirs, client, &mut j)?;
+    }
     if j.retiring.is_some() {
         bail!("overlay generation retirement incomplete; retry authorized teardown");
     }
     let current = generation(dirs, client)?;
     if j.generation.as_ref().is_some_and(|old| old != &current) {
         bail!("policy overlay generation changed without authorized retirement");
+    }
+    if activate_installs {
+        j.version = 4;
+        j.materializations.get_or_insert_with(|| Materializations {
+            version: 1,
+            files: BTreeMap::new(),
+        });
+    }
+    if let Some(record) = &j.materializations {
+        let mut owners = record
+            .files
+            .keys()
+            .chain(j.entries.keys())
+            .collect::<Vec<_>>();
+        owners.sort();
+        if owners.windows(2).any(|pair| pair[1].starts_with(pair[0])) {
+            bail!("competing private materialization/exclusion authority");
+        }
+        // Check every owned path, including publications no longer inventoried.
+        // This is a pure prerequisite, before receipts, proof initialization or saves.
+        for (path, owned) in &record.files {
+            if !preparation_batch::verify_pending_replacement(&j, &upper, path)? {
+                owned.verify(&upper.scoped, path)?;
+            }
+        }
     }
     let mut paths = policy
         .files
@@ -683,15 +810,38 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
         } else {
             kind = "preserve-included";
         }
+        if j.version == 4
+            && (kind == "recover-included"
+                || (kind == "recover-hidden"
+                    && (id.is_none() || owned.and_then(|e| e.mask.as_ref()) != id.as_ref())))
+        {
+            bail!("v4 native outcome lacks exact durable completion proof");
+        }
         if kind == "restore-current" {
             let temporary = restore_temp(&path);
             upper.validate(&temporary)?;
             lower.validate(&temporary)?;
             if lower.identity(&temporary)?.is_some()
                 || (upper.identity(&temporary)?.is_some()
-                    && !owned.is_some_and(|e| e.phase == "restore-intent"))
+                    && (j.version == 4 || !owned.is_some_and(|e| e.phase == "restore-intent")))
             {
                 bail!("restoration temporary path conflict");
+            }
+        }
+        if matches!(
+            kind,
+            "hide" | "restore-current" | "recover-hidden" | "recover-included"
+        ) {
+            if j.materializations
+                .as_ref()
+                .is_some_and(|r| r.files.contains_key(&path))
+            {
+                bail!("private ownership handoff requires separate exclusion planning");
+            }
+            if up.is_some()
+                && read_materialization_token(&upper.scoped.read_file(&path)?)?.is_some()
+            {
+                bail!("native exclusion cannot consume unrecorded materialization proof");
             }
         }
         let backup = state_path(client).join("quarantine").join(&path);
@@ -713,22 +863,62 @@ fn plan(dirs: &QumaDirs, policy: &PolicySnapshot, client: u32) -> Result<(Journa
             destination,
         });
     }
+    preparation_batch::preflight_exclusions(dirs, policy, client, &j, &actions, inventory_paths)?;
     Ok((j, actions))
 }
 /// Read-only prerequisite before private seeding; never adopt old journal entries.
-pub(crate) fn provisioning_preflight(
+pub(crate) fn provisioning_preflight<'a>(
     dirs: &QumaDirs,
     policy: &PolicySnapshot,
     client: u32,
+    inventory_paths: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<std::collections::BTreeSet<PathBuf>> {
-    let (journal, _) = plan(dirs, policy, client)?;
-    Ok(policy
+    let inventory_paths = inventory_paths.cloned().collect::<Vec<_>>();
+    let (journal, _) = plan_inner(dirs, policy, client, false, false, &inventory_paths)?;
+    provisioning_paths(dirs, policy, client, inventory_paths.iter(), &journal)
+}
+
+fn provisioning_paths<'a>(
+    dirs: &QumaDirs,
+    policy: &PolicySnapshot,
+    client: u32,
+    inventory_paths: impl Iterator<Item = &'a PathBuf>,
+    journal: &Journal,
+) -> Result<std::collections::BTreeSet<PathBuf>> {
+    let protected = policy
         .files
         .iter()
         .filter(|(_, f)| f.excluded)
         .map(|(p, _)| p.clone())
         .chain(journal.entries.keys().cloned())
-        .collect())
+        .collect::<std::collections::BTreeSet<_>>();
+    let upper = ScopedDir::open(&dirs.headless_upper(client))?;
+    // Reject orphan tokens before the copier can write any other inventory item.
+    for path in inventory_paths.filter(|p| materializable(p) && !protected.contains(*p)) {
+        upper.require_unaliased_directories(path)?;
+        match upper.read_file(path) {
+            Ok(file) => {
+                if read_materialization_token(&file)
+                    .with_context(|| MaterializationConflict(path.clone()))?
+                    .is_some()
+                    && !journal
+                        .materializations
+                        .as_ref()
+                        .is_some_and(|record| record.files.contains_key(path))
+                {
+                    return Err(anyhow::anyhow!(
+                        "private materialization token has no creation record"
+                    ))
+                    .with_context(|| MaterializationConflict(path.clone()));
+                }
+            }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(protected)
 }
 
 fn published(dirs: &QumaDirs, path: &Path, p: &super::PolicyFile) -> Result<Vec<u8>> {
@@ -864,10 +1054,12 @@ pub fn reconcile_private_overlay(
     dirs: &QumaDirs,
     policy: &PolicySnapshot,
     client: u32,
-    guard: &PolicyOperationGuard,
+    guard: &PreparationGuard,
 ) -> Result<ReconcileReport> {
     guard.validate(dirs, client)?;
+    preparation_batch::recover_exclusions(dirs, policy, client, guard)?;
     let (mut j, actions) = plan(dirs, policy, client)?;
+    let upper = Scope::open(&dirs.headless_upper(client))?;
     let root = Scope::open(&dirs.root)?;
     let rel = state_path(client);
     root.validate(&rel)?;
@@ -880,13 +1072,23 @@ pub fn reconcile_private_overlay(
     root.sync()?;
     let state_abs = dirs.root.join(&rel);
     let state = Scope::open(&state_abs)?;
-    let upper = Scope::open(&dirs.headless_upper(client))?;
     // Only an unbound journal can initialize proof; never repair owned metadata.
-    j.version = 3;
+    let needs_binding = j.version < 3 || j.generation.is_none();
+    j.version = j.version.max(3);
     if j.generation.is_none() {
         j.generation = Some(proof::initialize_generation(dirs, client)?);
     }
-    save(&state, &j)?;
+    let native_changes = actions.iter().any(|a| {
+        matches!(
+            a.kind,
+            "hide" | "restore-current" | "recover-hidden" | "recover-included"
+        )
+    });
+    // V4 native intent binds a fresh generation in its first bounded save;
+    // do not add a fourth full snapshot after an authorized overlay retirement.
+    if needs_binding && (j.version != 4 || !native_changes) {
+        save(&state, &j)?;
+    }
     // Validate the entire plan (including backup paths) before any destructive action.
     for a in &actions {
         state.validate(&Path::new("quarantine").join(&a.path))?;
@@ -899,6 +1101,10 @@ pub fn reconcile_private_overlay(
                 }
             }
         }
+    }
+    if j.version == 4 {
+        preparation_batch::commit_exclusions(dirs, policy, client, guard, j, &actions)?;
+        return Ok(report(client, false, &actions));
     }
     for a in &actions {
         if matches!(a.kind, "recover-hidden" | "recover-included") {
@@ -942,6 +1148,11 @@ pub fn reconcile_private_overlay(
                     bail!("quarantine verification failed");
                 }
             }
+            // The durable hide intent transfers authority to the existing
+            // exclusion journal; a later native mask cannot retain file proof.
+            if let Some(record) = &mut j.materializations {
+                record.files.remove(&a.path);
+            }
             j.entries.insert(
                 a.path.clone(),
                 Entry {
@@ -961,54 +1172,7 @@ pub fn reconcile_private_overlay(
             e.restored_hash = a.bytes.as_ref().map(|b| hash(b));
         }
         save(&state, &j)?;
-        let mut mount = Mounted::new(dirs, client, &state_abs)?;
-        let view = Scope::open(&mount.path)?;
-        if a.kind == "hide" {
-            let visible = view.data(&a.path)?;
-            if visible.as_ref() != a.bytes.as_ref() {
-                bail!("merged payload changed before unlink");
-            }
-            view.validate(&a.path)?;
-            view.dir.remove_file(&a.path)?;
-            if let Some(parent) = a.path.parent() {
-                view.dir.open_dir(parent)?.open(".")?.sync_all()?;
-            }
-        } else {
-            view.validate(&a.path)?;
-            if let Some(parent) = a.path.parent() {
-                view.dir.create_dir_all(parent)?;
-            }
-            // Verify the explicitly authorized merged destination, not merely
-            // physical upper bytes: a verified lower may legitimately be visible.
-            let visible = view.data(&a.path)?;
-            if visible != a.destination {
-                bail!("restore destination changed");
-            }
-            let payload = a.bytes.as_deref().context("missing restoration bytes")?;
-            let temporary = restore_temp(&a.path);
-            view.validate(&temporary)?;
-            if view.identity(&temporary)?.is_some() {
-                // This name was reserved in the durable restore intent. A partial
-                // previous write is safe to discard, never a user target.
-                view.dir.remove_file(&temporary)?;
-            }
-            view.write_new(&temporary, payload)?;
-            view.dir.rename(&temporary, &view.dir, &a.path)?;
-            if let Some(parent) = a.path.parent() {
-                view.dir.open_dir(parent)?.open(".")?.sync_all()?;
-            }
-        }
-        drop(view);
-        mount.unmount()?;
-        // Verify native semantics across a completely new mount.
-        let mut verify = Mounted::new(dirs, client, &state_abs)?;
-        let observed = Scope::open(&verify.path)?.data(&a.path)?;
-        if (a.kind == "hide" && observed.is_some())
-            || (a.kind == "restore-current" && observed != a.bytes)
-        {
-            bail!("remount visibility verification failed");
-        }
-        verify.unmount()?;
+        apply_native_action(dirs, client, &state_abs, a, false)?;
         let e = j.entries.get_mut(&a.path).context("lost journal entry")?;
         e.phase = if a.kind == "hide" {
             "hidden"
@@ -1024,6 +1188,59 @@ pub fn reconcile_private_overlay(
         save(&state, &j)?;
     }
     Ok(report(client, false, &actions))
+}
+
+/// Ordinary native unlink/rename and fresh-mount verification, shared by the
+/// legacy journal path and the bounded v4 driver. V4 never discards a temporary
+/// name merely because an earlier intent reserved its spelling.
+fn apply_native_action(
+    dirs: &QumaDirs,
+    client: u32,
+    state: &Path,
+    a: &Action,
+    strict_temporary: bool,
+) -> Result<()> {
+    let mut mount = Mounted::new(dirs, client, state)?;
+    let view = Scope::open(&mount.path)?;
+    if a.kind == "hide" {
+        if view.data(&a.path)?.as_ref() != a.bytes.as_ref() {
+            bail!("merged payload changed before unlink");
+        }
+        view.validate(&a.path)?;
+        view.dir.remove_file(&a.path)?;
+    } else {
+        view.validate(&a.path)?;
+        if let Some(parent) = a.path.parent() {
+            view.dir.create_dir_all(parent)?;
+        }
+        if view.data(&a.path)? != a.destination {
+            bail!("restore destination changed");
+        }
+        let payload = a.bytes.as_deref().context("missing restoration bytes")?;
+        let temporary = restore_temp(&a.path);
+        view.validate(&temporary)?;
+        if view.identity(&temporary)?.is_some() {
+            if strict_temporary {
+                bail!("unproven restoration temporary");
+            }
+            view.dir.remove_file(&temporary)?;
+        }
+        view.write_new(&temporary, payload)?;
+        view.dir.rename(&temporary, &view.dir, &a.path)?;
+    }
+    if let Some(parent) = a.path.parent() {
+        view.dir.open_dir(parent)?.open(".")?.sync_all()?;
+    }
+    drop(view);
+    mount.unmount()?;
+    let mut verify = Mounted::new(dirs, client, state)?;
+    let observed = Scope::open(&verify.path)?.data(&a.path)?;
+    if (a.kind == "hide" && observed.is_some())
+        || (a.kind == "restore-current" && observed != a.bytes)
+    {
+        bail!("remount visibility verification failed");
+    }
+    verify.unmount()
 }
 
 #[cfg(test)]

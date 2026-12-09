@@ -99,6 +99,10 @@ impl PreparedUpdate {
     pub(crate) fn svm(&self) -> Option<&Svm> {
         self.svm.as_ref()
     }
+
+    pub(crate) fn transition_guard(&self) -> &TransitionGuard {
+        &self.guard
+    }
 }
 
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.

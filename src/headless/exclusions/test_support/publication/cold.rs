@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
 };
 
 const PREFIX: &str = "cold-publication-";
@@ -108,7 +108,7 @@ pub(crate) fn held(d: &QumaDirs, phase: &str) {
     );
     println!("COLD_GUARD phase={phase} typed=WouldBlock");
 }
-fn held_original(d: &QumaDirs, guard: &Arc<PolicyOperationGuard>, phase: &str) {
+fn held_original(d: &QumaDirs, guard: &crate::headless::exclusions::PreparationGuard, phase: &str) {
     guard.validate(d, 1).unwrap();
     held(d, phase);
 }
@@ -546,7 +546,7 @@ async fn run_case(f: Fixture, id: &str) {
             (p, m.dev(), m.ino(), m.mode(), baseline)
         }).collect();
         let config_bytes = std::fs::read(f.dirs.config_path()).unwrap();
-        let guard = Arc::new(PolicyOperationGuard::acquire(&f.dirs, 1).unwrap());
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         held_original(&f.dirs, &guard, "before-create");
         if id == "owned-cold-first-manifest-invalid" {
             *server.body.lock().unwrap() = super::MISSING_SIZE;

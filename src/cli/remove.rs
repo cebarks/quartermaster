@@ -78,7 +78,8 @@ pub async fn run(
                 "Removing {} only (--yes flag, skipping dependents).",
                 installed.name
             );
-            remove_single_mod(&installed, ctx)?;
+            let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+            remove_single_mod(&transition, &installed, ctx)?;
         } else {
             println!("\nOptions:");
             println!(
@@ -99,14 +100,16 @@ pub async fn run(
 
             match input.trim() {
                 "1" => {
-                    remove_single_mod(&installed, ctx)?;
+                    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+                    remove_single_mod(&transition, &installed, ctx)?;
                 }
                 "2" => {
+                    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
                     // Remove in reverse order (leaves before roots)
                     for dep in all_dependents.iter().rev() {
-                        remove_single_mod(dep, ctx)?;
+                        remove_single_mod(&transition, dep, ctx)?;
                     }
-                    remove_single_mod(&installed, ctx)?;
+                    remove_single_mod(&transition, &installed, ctx)?;
                 }
                 _ => {
                     println!("Cancelled.");
@@ -122,7 +125,8 @@ pub async fn run(
                 return Ok(());
             }
         }
-        remove_single_mod(&installed, ctx)?;
+        let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+        remove_single_mod(&transition, &installed, ctx)?;
     }
 
     println!("{} removed successfully.", installed.name);
@@ -143,10 +147,14 @@ pub fn collect_all_reverse_deps(mod_db_id: i64, ctx: &CliContext) -> Result<Vec<
     crate::ops::collect_all_reverse_deps(&ctx.db, mod_db_id)
 }
 
-pub fn remove_single_mod(installed: &InstalledMod, ctx: &CliContext) -> Result<()> {
+pub fn remove_single_mod(
+    transition: &crate::server_transition::TransitionGuard,
+    installed: &InstalledMod,
+    ctx: &CliContext,
+) -> Result<()> {
     let file_count = ctx.db.get_files_for_mod(installed.id)?.len();
 
-    crate::ops::remove_mod_by_id(&ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_mod_by_id(transition, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -202,7 +210,8 @@ async fn run_addon_remove(addon_ref: &str, force: bool, yes: bool, ctx: &CliCont
         }
     }
 
-    remove_single_addon(&installed, ctx)?;
+    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+    remove_single_addon(&transition, &installed, ctx)?;
     println!("{} removed successfully.", installed.name);
     Ok(())
 }
@@ -216,12 +225,13 @@ fn format_addon_remove_prompt(addon_name: &str, file_count: usize) -> String {
 }
 
 fn remove_single_addon(
+    transition: &crate::server_transition::TransitionGuard,
     installed: &crate::db::addons::InstalledAddon,
     ctx: &CliContext,
 ) -> Result<()> {
     let file_count = ctx.db.get_files_for_addon(installed.id)?.len();
 
-    crate::ops::remove_addon_by_id(&ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_addon_by_id(transition, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -367,7 +377,8 @@ mod tests {
             .unwrap();
 
         let installed = ctx.db.get_mod_by_forge_id(100).unwrap().unwrap();
-        remove_single_mod(&installed, &ctx).unwrap();
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&ctx.dirs).unwrap();
+        remove_single_mod(&transition, &installed, &ctx).unwrap();
 
         // File should be gone
         assert!(!mod_dir.join("package.json").exists());
@@ -413,7 +424,8 @@ mod tests {
             .unwrap();
 
         // Removing C directly should succeed (SET NULL on depends_on_mod_id keeps the dep row)
-        remove_single_mod(&ctx.db.get_mod(mod_c).unwrap().unwrap(), &ctx).unwrap();
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&ctx.dirs).unwrap();
+        remove_single_mod(&transition, &ctx.db.get_mod(mod_c).unwrap().unwrap(), &ctx).unwrap();
 
         assert!(ctx.db.get_mod(mod_c).unwrap().is_none());
         // B still exists and its dependency row persists with depends_on_mod_id=NULL

@@ -2602,7 +2602,9 @@ fn nh1_legacy_fixture_case(case: &str) {
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 rt.block_on(async {
                     let manager = ContainerManager::new(1)?;
-                    let guard = Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1)?);
+                    let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs)?;
+                    let policy = Arc::new(super::PolicyOperationGuard::acquire(&dirs, 1)?);
+                    let guard = super::PreparationGuard::from_held(&dirs, 1, transition, policy)?;
                     let opts = CreateContainerOpts {
                         name: "fika-headless-1".into(),
                         image: "fake:local".into(),

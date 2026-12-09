@@ -187,7 +187,10 @@ fn assert_request_time_with_filter(d: &QumaDirs, filtered: bool, cold_udp: Optio
         &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(journal["version"], 3, "missing owned journal v3");
+    assert!(
+        matches!(journal["version"].as_u64(), Some(3 | 4)),
+        "missing owned journal v3"
+    );
     let receipt_bytes = std::fs::read(d.root.join("headless-policy/client-1/preparation.json"))
         .expect("missing current receipt at /start");
     let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
@@ -610,6 +613,192 @@ fn trace(d: &QumaDirs) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+/// New preparation-only/refusal cases must not inherit the old one-Start oracle.
+/// Positive lifecycle cases declare their own exact counts too.
+pub(crate) fn assert_owned_trace(case: &str, lines: &[String]) {
+    let (starts, stops, inspects) = match case {
+        "diagnostic-publication-owned-placement" | "diagnostic-publication-owned-v2-equal" => {
+            (0, 0, 2)
+        }
+        "diagnostic-publication-owned-pending-conflict"
+        | "diagnostic-publication-owned-overlap-record" => {
+            let inspects = if case == "diagnostic-publication-owned-pending-conflict" {
+                4
+            } else {
+                3
+            };
+            assert_eq!(
+                lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["GET /containers/fika-headless-1/json HTTP/1.1"; inspects],
+                "{case} exact baseline/interruption/refusal trace: {lines:?}"
+            );
+            (0, 0, inspects)
+        }
+        "diagnostic-publication-owned-native-hardlink-activation" => {
+            assert_eq!(
+                lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["GET /containers/fika-headless-1/json HTTP/1.1"; 3],
+                "{case} exact empty-v3 preparation/native-prerequisite refusal trace: {lines:?}"
+            );
+            (0, 0, 3)
+        }
+        "diagnostic-publication-owned-native-restoration-namespace" => {
+            assert_eq!(
+                lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["GET /containers/fika-headless-1/json HTTP/1.1"; 5],
+                "{case} exact v4 preparation/native hide/restoration namespace refusal trace: {lines:?}"
+            );
+            (0, 0, 5)
+        }
+        "diagnostic-publication-owned-native-batch-bound" => {
+            assert_eq!(
+                lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["GET /containers/fika-headless-1/json HTTP/1.1"; 14],
+                "{case} exact preparation/six native reconciliation trace: {lines:?}"
+            );
+            (0, 0, 14)
+        }
+        "diagnostic-publication-owned-update" | "diagnostic-publication-owned-obsolete-genuine" => {
+            (0, 0, 4)
+        }
+        "diagnostic-publication-owned-update-start" => (1, 0, 4),
+        "diagnostic-publication-owned-receipt-retry" => {
+            let mut expected = vec!["GET /containers/fika-headless-1/json HTTP/1.1"; 5];
+            expected.push("POST /containers/fika-headless-1/start HTTP/1.1");
+            assert_eq!(
+                lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                expected,
+                "{case} baseline/fault/retry request order: {lines:?}"
+            );
+            (1, 0, 5)
+        }
+        "diagnostic-publication-owned-unrelated-start" => (1, 0, 2),
+        "diagnostic-publication-owned-seed-cache" => (0, 0, 6),
+        "diagnostic-publication-owned-cancelled-inventory"
+        | "diagnostic-publication-owned-cancelled-commit" => (0, 0, 1),
+        "diagnostic-publication-owned-detached-caller-control" => (1, 0, 2),
+        "diagnostic-publication-owned-publisher-remove-lease" => (0, 0, 1),
+        "diagnostic-publication-owned-publisher-private-running" => (1, 0, 4),
+        "diagnostic-publication-owned-source-mutation"
+        | "diagnostic-publication-owned-source-confinement" => (0, 0, 3),
+        "diagnostic-publication-owned-v2-obsolete"
+        | "diagnostic-publication-owned-v2-obsolete-hardlink"
+        | "diagnostic-publication-owned-v2-obsolete-orphan-token"
+        | "diagnostic-publication-owned-v2-changed"
+        | "diagnostic-publication-owned-modified-copy"
+        | "diagnostic-publication-owned-missing-token"
+        | "diagnostic-publication-owned-changed-token"
+        | "diagnostic-publication-owned-missing-record"
+        | "diagnostic-publication-owned-missing-entry"
+        | "diagnostic-publication-owned-missing-generation"
+        | "diagnostic-publication-owned-changed-generation"
+        | "diagnostic-publication-owned-replaced-upper" => (0, 0, 3),
+        _ => panic!("undeclared owned-materialization child: {case}"),
+    };
+    assert_eq!(
+        lines.iter().filter(|s| s.contains("/start")).count(),
+        starts,
+        "{case} start count: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|s| s.contains("/stop")).count(),
+        stops,
+        "{case} stop count: {lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|s| s.as_str() == "GET /containers/fika-headless-1/json HTTP/1.1")
+            .count(),
+        inspects,
+        "{case} inspect count: {lines:?}"
+    );
+    assert_eq!(
+        lines.len(),
+        starts + stops + inspects,
+        "{case} unexpected lifecycle requests: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|s| s == "GET /containers/fika-headless-1/json HTTP/1.1"
+                || (starts == 1 && s == "POST /containers/fika-headless-1/start HTTP/1.1")),
+        "{case} unexpected Docker call: {lines:?}"
+    );
+}
+
+pub(crate) fn assert_owned_request_time(dirs: &QumaDirs, case: &str) {
+    if case == "diagnostic-publication-owned-publisher-private-running" {
+        const REL: &str = "BepInEx/plugins/PublicationLifecycle.dll";
+        assert!(
+            crate::server_transition::TransitionGuard::try_acquire(dirs).is_err(),
+            "ordinary private-copy Start released real T"
+        );
+        assert!(
+            PolicyOperationGuard::acquire(dirs, 1).is_err(),
+            "ordinary private-copy Start released real P"
+        );
+        assert_eq!(
+            std::fs::read(dirs.headless_upper(1).join(REL)).unwrap(),
+            b"revision-one"
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dirs.root.join("headless-policy/client-1/preparation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["version"], 2);
+        assert!(
+            receipt["files"][REL].is_object(),
+            "ordinary Start preceded private-copy verification"
+        );
+        return;
+    }
+    if case == "diagnostic-publication-owned-detached-caller-control" {
+        assert!(
+            crate::server_transition::TransitionGuard::try_acquire(dirs).is_err(),
+            "negative control did not retain actual T through Start"
+        );
+        assert!(
+            PolicyOperationGuard::acquire(dirs, 1).is_err(),
+            "negative control did not retain actual P through Start"
+        );
+        return;
+    }
+    // Unexpected Starts in refusal cases must reach the real lifecycle caller's
+    // assertion, not turn RED into a fixture-oracle/thread failure.
+    if !matches!(
+        case,
+        "diagnostic-publication-owned-update-start"
+            | "diagnostic-publication-owned-unrelated-start"
+    ) {
+        return;
+    }
+    assert!(
+        crate::server_transition::TransitionGuard::try_acquire(dirs).is_err(),
+        "Start released source authority"
+    );
+    assert!(
+        PolicyOperationGuard::acquire(dirs, 1).is_err(),
+        "Start released client authority"
+    );
+    if case == "diagnostic-publication-owned-update-start" {
+        const REL: &str = "BepInEx/plugins/PublicationLifecycle.dll";
+        assert_eq!(
+            std::fs::read(dirs.headless_upper(1).join(REL)).unwrap(),
+            b"revision-two"
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dirs.root.join("headless-policy/client-1/preparation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["version"], 2);
+        assert!(
+            receipt["files"][REL].is_object(),
+            "Start preceded current verification"
+        );
+    }
+}
+
 pub(crate) fn assert_trace(case: &str, lines: &[String]) {
     let starts = lines.iter().filter(|s| s.contains("/start")).count();
     let stops = lines.iter().filter(|s| s.contains("/stop")).count();
@@ -644,17 +833,17 @@ pub(crate) async fn run_publication_case(f: Fixture, negative: bool) {
         assert!(!f.dirs.root.join("headless-policy/client-1/preparation.json").exists());
         assert!(!f.dirs.headless_upper(1).join(OUTPUT[0].0).exists());
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let guard = PolicyOperationGuard::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         drop(guard);
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await.unwrap();
         assert_eq!(server.requests.load(Ordering::SeqCst),1);
         assert_request_time(&f.dirs);
         let baseline_trace = trace(&f.dirs);
         assert_eq!(baseline_trace.iter().filter(|s| s.contains("/start")).count(), 1);
         if negative {
-            let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+            let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
             guard.validate(&f.dirs,1).unwrap();
             f.manager.stop("fika-headless-1").await.unwrap();
             drop(guard);
@@ -665,7 +854,7 @@ pub(crate) async fn run_publication_case(f: Fixture, negative: bool) {
             let prior_requests = server.requests.load(Ordering::SeqCst);
             assert_eq!(prior_requests, 1);
             assert_eq!(prior_trace.iter().filter(|s| s.contains("/stop")).count(),1);
-            let guard = lifecycle::acquire(&f.dirs,1).unwrap();
+            let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs,1).unwrap();
             let error = lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, guard).await.expect_err("missing Size started");
             assert!(format!("{error:#}").contains("invalid SPT bundle manifest"), "wrong error: {error:#}");
             assert_eq!(server.requests.load(Ordering::SeqCst), prior_requests + 1, "malformed request not observed");

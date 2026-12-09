@@ -4,6 +4,23 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Record genuine creation provenance for privately prepared headless payloads: the policy journal advances to version 4 with a nested materializations record binding each created file's device, inode, size, SHA-256 and a file-attached `user.quma.materialization.v1` token captured from the actual created descriptor. Pre-existing matching bytes stay verification-only and are refused rather than adopted; missing, altered or unrecorded proof refuses preparation and start without repair, replacement or journal writes.
+- Recover interrupted private creation after a failed verification-receipt write: durable intent records the exact staged object before publication and ownership commits before the receipt. Retry reuses an already-published created object exactly as recorded; unpublished exact stages are durably marked, discarded and replanned against the current publication, never replayed from obsolete sources.
+- Bound private policy persistence: owned installs persist full journal state at intent and completion (two saves per batch, independent of path count) and native exclusion work at intent, completion and cleanup-clear (three saves), with per-action native outcomes in small durable receipt files under a freshly created, nonce-bound policy-state directory. A native result without exact durable proof stays unproven and refuses instead of being adopted from merged absence.
+
+### Changed
+
+- Apply CPU-affinity settings only to each headless client's private upper during guarded creation: overlay setup no longer patches the shared installation `Game.ini`, an already-equal value leaves the file byte-identical, and a symlinked settings path refuses instead of writing through an alias.
+- Give mod/addon removal and queued-apply drains server transition authority: immediate removals acquire the existing transition guard with the plain busy refusal, queued drains and prepared web workers forward the already-held guard, and queue insertion, prompts and cancellation stay lease-free.
+
+### Fixed
+
+- Update genuinely owned private headless plugins and patchers from current published bytes without recreating the client. Replacement requires the old file's exact creation proof and full-content SHA-256; operator edits and verification-only copies remain conflicts. Stage and verify the new file before atomic replacement, committing its new ownership before the verification receipt.
+- Refuse stopped-client preparation and Start when a previously verified, unowned plugin or patcher survives removal of its publication; preserve the private file and prior evidence rather than deleting or adopting it.
+- Roll back Convoy group imports as one database transaction if any group or membership assignment fails, leaving the import pending for retry.
+
 ## [0.7.0] - 2026-12-06
 
 ### Breaking

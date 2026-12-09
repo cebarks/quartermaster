@@ -598,10 +598,16 @@ pub(super) async fn apply_remove(
         // Collect and remove reverse dependencies (same as CLI drain_all)
         let reverse_deps = crate::ops::collect_all_reverse_deps(&db, installed.id)?;
         for dep in reverse_deps.iter().rev() {
-            crate::ops::remove_mod_by_id(&db, &dirs, &config, dep.id)?;
+            crate::ops::remove_mod_by_id(prepared.transition_guard(), &db, &dirs, &config, dep.id)?;
         }
 
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, installed.id)
+        crate::ops::remove_mod_by_id(
+            prepared.transition_guard(),
+            &db,
+            &dirs,
+            &config,
+            installed.id,
+        )
     })
     .await??;
 
@@ -791,7 +797,7 @@ async fn apply_addon_remove(
         let addon = db
             .get_addon_by_forge_id(forge_addon_id)?
             .ok_or_else(|| anyhow::anyhow!("addon not found for forge_id {forge_addon_id}"))?;
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon.id)
+        crate::ops::remove_addon_by_id(prepared.transition_guard(), &db, &dirs, &config, addon.id)
     })
     .await??;
 

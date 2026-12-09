@@ -520,7 +520,7 @@ pub(crate) fn assert_request_time(d: &QumaDirs, scenario: &str) {
         &std::fs::read(d.root.join("headless-policy/client-1/journal.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(journal["version"], 3);
+    assert!(matches!(journal["version"].as_u64(), Some(3 | 4)));
     let mut found = BTreeSet::new();
     fn collect(root: &Path, dir: &Path, found: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -646,14 +646,14 @@ async fn run_case(f: super::super::Fixture, spec: Case) {
             assert_eq!(db.get_files_for_mod(mod_id).unwrap()[0].file_hash.as_deref(), Some("05d9d82d90ff93c314d41d347b58076e"));
         }
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let initial = PolicyOperationGuard::acquire(&f.dirs, 1).unwrap();
+        let initial = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &initial).unwrap();
         drop(initial);
-        lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, lifecycle::acquire(&f.dirs, 1).unwrap()).await.unwrap();
+        lifecycle::start_locked(&f.manager, &f.dirs, &spt, &f.db, 1, crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap()).await.unwrap();
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
         assert_request_time(&f.dirs, &format!("diagnostic-publication-namespace-{id}"));
         let receipt = std::fs::read(f.dirs.root.join("headless-policy/client-1/preparation.json")).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         guard.validate(&f.dirs, 1).unwrap();
         f.manager.stop("fika-headless-1").await.unwrap();
         assert!(!f.manager.is_running("fika-headless-1").await.unwrap());
@@ -774,7 +774,9 @@ async fn run_case(f: super::super::Fixture, spec: Case) {
             let held = guard.clone();
             let task = tokio::spawn(async move { lifecycle::start_locked(&manager, &dirs, &spt, &db, 1, held).await });
             entered.recv_timeout(std::time::Duration::from_secs(8)).expect("actual copy did not reach 64KiB");
-            let temp = f.dirs.headless_upper(1).join(format!("BepInEx/plugins/.quma-preparation-{}-4", std::process::id()));
+            let temp = crate::headless::exclusions::test_support::preparation_temporary(
+                &f.dirs.headless_upper(1),
+            ).expect("paused copy temporary missing");
             assert_eq!(std::fs::metadata(&temp).unwrap().len(), 65536, "copy probe was not at first 64KiB");
             let source = runtime.join("BepInEx/plugins/MutationProbe.dll");
             let mut file = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
@@ -994,7 +996,7 @@ async fn run_descriptor_case(f: super::super::Fixture, case: &'static str, repla
             std::fs::write(path, contents).unwrap();
         }
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         let receipt = f.dirs.root.join("headless-policy/client-1/preparation.json");
         let target = f.dirs.headless_upper(1).join(DESCRIPTOR_PATH);
@@ -1023,9 +1025,9 @@ async fn run_descriptor_case(f: super::super::Fixture, case: &'static str, repla
         let actor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             arrival.expect("actual opened-source copy did not reach first write");
             assert_busy(&f.dirs, case, "at-first-write");
-            let temporary = f.dirs.headless_upper(1).join(format!(
-                "BepInEx/plugins/.quma-preparation-{}-0", std::process::id()
-            ));
+            let temporary = crate::headless::exclusions::test_support::preparation_temporary(
+                &f.dirs.headless_upper(1),
+            ).expect("paused copy temporary missing");
             let prefix = std::fs::read(&temporary).unwrap();
             assert_eq!(prefix.len(), 65536, "not the actual first chunk");
             assert_eq!(prefix, bytes[..65536]);
@@ -1069,10 +1071,10 @@ async fn run_descriptor_case(f: super::super::Fixture, case: &'static str, repla
         assert_eq!(descriptor_sentinels(&f.dirs), sentinels);
         let trace = trace(&f.dirs);
         let starts = trace.iter().filter(|line| line.contains("/start")).count();
-        let temporary = f.dirs.headless_upper(1).join(format!(
-            "BepInEx/plugins/.quma-preparation-{}-0", std::process::id()
-        ));
-        let temp_absent = !temporary.exists();
+        let temporary = crate::headless::exclusions::test_support::preparation_temporary(
+            &f.dirs.headless_upper(1),
+        );
+        let temp_absent = temporary.is_none();
         let target_present = target.exists();
         let receipt_present = receipt.exists();
         let actual = outcome.as_ref().err().map_or_else(
@@ -1163,7 +1165,7 @@ async fn run_missing_root_case(f: super::super::Fixture, case: &'static str, app
             std::fs::write(path, contents).unwrap();
         }
         let policy = PolicySnapshot::load(&f.db.lock()).unwrap();
-        let guard = lifecycle::acquire(&f.dirs, 1).unwrap();
+        let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         let receipt = f.dirs.root.join("headless-policy/client-1/preparation.json");
         let target = f.dirs.headless_upper(1).join(DESCRIPTOR_PATH);
@@ -1194,9 +1196,9 @@ async fn run_missing_root_case(f: super::super::Fixture, case: &'static str, app
             arrival.expect("actual lower-source copy did not reach first write");
             assert_busy(&f.dirs, case, "at-first-write");
             assert_missing_runtime_upper(&runtime);
-            let temporary = f.dirs.headless_upper(1).join(format!(
-                "BepInEx/plugins/.quma-preparation-{}-0", std::process::id()
-            ));
+            let temporary = crate::headless::exclusions::test_support::preparation_temporary(
+                &f.dirs.headless_upper(1),
+            ).expect("paused copy temporary missing");
             let prefix = std::fs::read(&temporary).unwrap();
             assert_eq!(prefix.len(), 65536, "not the actual first chunk");
             assert_eq!(prefix, original[..65536]);
@@ -1253,10 +1255,10 @@ async fn run_missing_root_case(f: super::super::Fixture, case: &'static str, app
         }
         let trace = trace(&f.dirs);
         let starts = trace.iter().filter(|line| line.contains("/start")).count();
-        let temporary = f.dirs.headless_upper(1).join(format!(
-            "BepInEx/plugins/.quma-preparation-{}-0", std::process::id()
-        ));
-        let temporary_absent = !temporary.exists();
+        let temporary = crate::headless::exclusions::test_support::preparation_temporary(
+            &f.dirs.headless_upper(1),
+        );
+        let temporary_absent = temporary.is_none();
         let target_present = target.exists();
         let receipt_present = receipt.exists();
         let actual = outcome.as_ref().err().map_or_else(

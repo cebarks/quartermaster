@@ -2130,13 +2130,18 @@ pub async fn remove_mod(
     let db = state.db.clone();
     let config = state.config_cloned();
 
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
     let state_guard = state.clone();
     tracing::info!(mod_db_id, mod_name = %installed.name, "removing mod");
     web::block(move || {
+        transition.validate(&dirs).map_err(WebError::from)?;
         let _overlay_guard = state_guard.svm.write();
         require_unmounted_overlay(&state_guard)?;
         let db = db.lock();
-        crate::ops::remove_mod_by_id(&db, &dirs, &config, mod_db_id).map_err(WebError::from)
+        crate::ops::remove_mod_by_id(&transition, &db, &dirs, &config, mod_db_id)
+            .map_err(WebError::from)
     })
     .await
     .map_err(WebError::from)??;
@@ -3271,9 +3276,13 @@ pub async fn remove_addon(
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
 
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
     let result = web::block(move || {
+        transition.validate(&dirs)?;
         let db = db2.lock();
-        crate::ops::remove_addon_by_id(&db, &dirs, &config, addon_db_id)
+        crate::ops::remove_addon_by_id(&transition, &db, &dirs, &config, addon_db_id)
     })
     .await
     .map_err(WebError::from)?;

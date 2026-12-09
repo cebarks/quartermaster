@@ -38,6 +38,34 @@ fresh verification. An ordinary preparation failure must be diagnosed and
 corrected before retrying or starting, not bypassed by deleting journals or
 blindly rebuilding the overlay.
 
+A genuinely created private payload also records its creation provenance in the
+client's policy journal: the created file's device, inode, size and SHA-256 plus
+a file-attached random token (`user.quma.materialization.v1`) are captured from
+the actual created descriptor and bound in a nested materializations record.
+Tokens are minted only for genuinely new staged objects placed outside admitted
+payload paths; first placement uses no-replace publication. Pre-existing equal bytes
+remain verification-only: they are never stamped, never adopted when the
+publication later changes, and never authorize replacement. Missing, altered or
+unrecorded proof refuses preparation and start while leaving the journal,
+receipt, tokens and generation byte-identical. On retry, an already-published
+created object is reused exactly as recorded. Unpublished exact stages are
+durably marked, discarded and replanned against the current publication, never
+replayed from obsolete sources. A failed verification-receipt write cannot strand
+creation proof in memory, because ownership commits before the receipt is published.
+
+When published plugin or patcher bytes change, preparation can atomically replace
+an owned private file only after its original creation proof and full-content
+SHA-256 still match. The new file is staged and source-verified before replacement,
+receives its own creation token, and commits its ownership before the new receipt.
+In-place operator edits remain conflicts even when the old inode and token survive.
+Interrupted replacement is conservative: exact new publication can complete
+ownership recovery, while an old destination with an unpublished replacement
+stage refuses and preserves evidence rather than guessing or replaying it.
+A previously verified but unowned plugin or patcher that outlives its publication
+also refuses preparation and Start; an operator must restore its publication or
+resolve the private leftover. Configuration seeds and bundle caches remain
+additive, not synchronized removals.
+
 For failed fresh-client creation, automatic removal is attempted only for the
 provably original, never-started container in its created state after its
 operation guard, exact ID, name, state and backing are validated; removal uses
@@ -85,6 +113,8 @@ Before removal, teardown durably archives the journal and records retirement int
 After successful removal and parent-directory sync, the active journal drops native mask ownership but retains logical path intent and verified historical hashes. Known removed/renamed lower payloads are hidden again in a fresh generation, even when no longer tracked; unknown changed retired payloads still refuse. Current exclusions reapply normally. Re-inclusion uses current verified publications, never quarantine or archived bytes; an unowned mask in the fresh upper is not adopted or removed.
 
 Journal version 3 binds cryptographically random generation labels to the root and upper using the private versioned `user.quma.overlay-generation.v1` extended attribute. Create-only allocation and directory/parent sync precede journal authority and native edits. These labels survive removal of directory children and disappear with their own directory; recycled device/inode numbers alone never authorize deletion. A retry requires the original root proof and, if upper still exists, its original proof. A proven original root with an already-removed upper can finish automatically, as can acknowledgement after the entire root has been removed under durable retirement intent. A replacement root or upper, or missing, malformed or changed proof on a present owned directory, refuses without repairing ownership. Work-directory recreation remains independent.
+
+Version 4 journals additionally carry the nested materializations record. The first genuine creation projects version 4 in memory during whole-set preflight and persists it with the normal intent save; there is no second ownership store and no downgrade path, so readers that do not understand version 4 refuse rather than discard the record. Keep the updated daemon/CLI together once version-4 state exists. Whole-set preflight covers installation destinations, native exclusion destinations, deterministic restoration temporary names, ownership/history paths and policy-state metadata before any publication, envelope upgrade or save, so a conflicting path refuses before mutation. Owned-install batches persist full journal state at intent and completion; native exclusion batches add a cleanup-clear save, with per-action outcomes recorded as small receipt files under a freshly created nonce-bound directory in private policy state. A native result without exact durable proof is unproven: evidence is preserved and the client refuses, never adopting merged absence or replaying obsolete sources.
 
 The backing filesystem must support durable directory user xattrs. Unsupported metadata operations fail closed; there is no inode-only fallback. Interrupted initialization can resume while the journal is still unbound and no native ownership has been granted, retaining valid existing labels and creating only missing labels. Once bound, labels are never silently replaced or regenerated. `--check` only reads proof and never allocates labels, upgrades journals or creates state.
 
