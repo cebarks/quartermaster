@@ -43,7 +43,7 @@ client's policy journal: the created file's device, inode, size and SHA-256 plus
 a file-attached random token (`user.quma.materialization.v1`) are captured from
 the actual created descriptor and bound in a nested materializations record.
 Tokens are minted only for genuinely new staged objects placed outside admitted
-payload paths and published with no-replace semantics. Pre-existing equal bytes
+payload paths; first placement uses no-replace publication. Pre-existing equal bytes
 remain verification-only: they are never stamped, never adopted when the
 publication later changes, and never authorize replacement. Missing, altered or
 unrecorded proof refuses preparation and start while leaving the journal,
@@ -52,6 +52,19 @@ created object is reused exactly as recorded. Unpublished exact stages are
 durably marked, discarded and replanned against the current publication, never
 replayed from obsolete sources. A failed verification-receipt write cannot strand
 creation proof in memory, because ownership commits before the receipt is published.
+
+When published plugin or patcher bytes change, preparation can atomically replace
+an owned private file only after its original creation proof and full-content
+SHA-256 still match. The new file is staged and source-verified before replacement,
+receives its own creation token, and commits its ownership before the new receipt.
+In-place operator edits remain conflicts even when the old inode and token survive.
+Interrupted replacement is conservative: exact new publication can complete
+ownership recovery, while an old destination with an unpublished replacement
+stage refuses and preserves evidence rather than guessing or replaying it.
+A previously verified but unowned plugin or patcher that outlives its publication
+also refuses preparation and Start; an operator must restore its publication or
+resolve the private leftover. Configuration seeds and bundle caches remain
+additive, not synchronized removals.
 
 For failed fresh-client creation, automatic removal is attempted only for the
 provably original, never-started container in its created state after its

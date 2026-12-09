@@ -1048,6 +1048,70 @@ pub(crate) fn stage_owned_materialization(
     Ok((stage, new))
 }
 
+/// Verification never grants cleanup authority, but a previously verified unowned
+/// DLL must not silently outlive its publication. This prerequisite only reads.
+fn refuse_obsolete_verification_only_files(
+    dirs: &QumaDirs,
+    client: u32,
+    receipt: Option<&Receipt>,
+    inventory: &PreparationInventory,
+    protected: &BTreeSet<PathBuf>,
+    recovery_paths: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let Some(receipt) = receipt else {
+        return Ok(());
+    };
+    let upper = ScopedDir::open(&dirs.headless_upper(client))?;
+    let owners = crate::headless::exclusions::materialization_owners(dirs, client)?;
+    for path in receipt.files.keys() {
+        // Config seeds/cache stay additive; exclusions and pending destinations
+        // remain the reconciler's responsibility, never the receipt's authority.
+        if !materializable(path)
+            || inventory.files.contains_key(path)
+            || protected.contains(path)
+            || recovery_paths.contains(path)
+        {
+            continue;
+        }
+        let existing = upper.entry_type(path).and_then(|kind| match kind {
+            Some(kind) if kind.is_file() => {
+                upper.require_unaliased_directories(path)?;
+                upper.read_overlay_file(path)
+            }
+            _ => Ok(None),
+        });
+        let file = match existing {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                }) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(owned) = owners.get(path) {
+            owned
+                .verify_full(&upper, path)
+                .with_context(|| MaterializationConflict(path.clone()))?;
+            continue;
+        }
+        // Neither an alias nor an attached token grants creation authority.
+        drop(file);
+        return Err(anyhow::anyhow!(
+            "obsolete verification-only private file {} is no longer published; restore the publication or remove the private copy before starting",
+            path.display()
+        ))
+        .with_context(|| MaterializationConflict(path.clone()));
+    }
+    Ok(())
+}
+
 fn evaluate(
     dirs: &QumaDirs,
     policy: &PolicySnapshot,
@@ -1091,9 +1155,20 @@ fn evaluate(
             && r.upper_ino == metadata.ino()
             && r.inventory == inventory.identity
     });
+    // Removal changes inventory identity, so this must use the entire prior
+    // receipt, not just the evidence admitted by the cached-verification filter.
+    refuse_obsolete_verification_only_files(
+        dirs,
+        client,
+        receipt.as_ref(),
+        inventory,
+        &protected,
+        &recovery_paths,
+    )?;
     let layers = LayeredFiles::open(dirs)?;
     let mut verified = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut replacements = BTreeMap::new();
     let mut recovery_sources = Vec::new();
     for (dest, published) in &inventory.files {
         if protected.contains(dest) {
@@ -1135,6 +1210,21 @@ fn evaluate(
                 if !is_default
                     && (digests.sha256 != published.digest || digests.size != published.size)
                 {
+                    if capture_materializations && materializable(dest) {
+                        if let Some(old) =
+                            crate::headless::exclusions::materialization_owner(dirs, client, dest)?
+                        {
+                            old.verify(&upper, dest)?;
+                            // Identity/token survive an in-place operator edit.
+                            // Only the full recorded content authorizes replacement.
+                            if digests.sha256 == old.sha256 && digests.size == old.size {
+                                replacements.insert(dest.clone(), old);
+                                report.pending += 1;
+                                pending.push((dest, published));
+                                continue;
+                            }
+                        }
+                    }
                     report.conflicting.push(dest.clone());
                     continue;
                 }
@@ -1176,7 +1266,12 @@ fn evaluate(
         if capture_materializations {
             let plan: crate::headless::exclusions::MaterializationPlan =
                 crate::headless::exclusions::plan_materializations(
-                    dirs, policy, client, inventory, mode,
+                    dirs,
+                    policy,
+                    client,
+                    inventory,
+                    mode,
+                    replacements,
                 )?;
             crate::headless::exclusions::apply_materializations(dirs, client, plan, guard)?;
         }

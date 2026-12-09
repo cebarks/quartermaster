@@ -26,6 +26,9 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Update genuinely owned private headless plugins and patchers from current published bytes without recreating the client. Replacement requires the old file's exact creation proof and full-content SHA-256; operator edits and verification-only copies remain conflicts. Stage and verify the new file before atomic replacement, committing its new ownership before the verification receipt.
+- Refuse stopped-client preparation and Start when a previously verified, unowned plugin or patcher survives removal of its publication; preserve the private file and prior evidence rather than deleting or adopting it.
+- Roll back Convoy group imports as one database transaction if any group or membership assignment fails, leaving the import pending for retry.
 - Prepare published client plugins, patchers, tracked direct Managed dependencies with recorded canonical XXH3-128/size matches, missing configuration defaults, and verified bundle-cache files before headless configuration or game startup. Additive preparation and fresh-create preserve client configuration, profiles, Wine state, and exclusion ownership; explicit full overlay/Wine-prefix rebuilds remain destructive. Stale, pending, malformed, or mismatched Managed evidence now blocks start instead of seeding unverified DLLs or booting a partial client.
 - Accept Podman's omitted pre-boot game-overlay binding only for the exact owned creation request, without relaxing ordinary stopped-client inspection.
 - Preserve headless client definitions and non-form settings when saving settings with a blank or absent deprecated install-directory field.

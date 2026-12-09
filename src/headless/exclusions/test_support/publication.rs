@@ -658,7 +658,9 @@ pub(crate) fn assert_owned_trace(case: &str, lines: &[String]) {
             );
             (0, 0, 14)
         }
-        "diagnostic-publication-owned-update" => (0, 0, 4),
+        "diagnostic-publication-owned-update" | "diagnostic-publication-owned-obsolete-genuine" => {
+            (0, 0, 4)
+        }
         "diagnostic-publication-owned-update-start" => (1, 0, 4),
         "diagnostic-publication-owned-receipt-retry" => {
             let mut expected = vec!["GET /containers/fika-headless-1/json HTTP/1.1"; 5];
@@ -680,6 +682,8 @@ pub(crate) fn assert_owned_trace(case: &str, lines: &[String]) {
         "diagnostic-publication-owned-source-mutation"
         | "diagnostic-publication-owned-source-confinement" => (0, 0, 3),
         "diagnostic-publication-owned-v2-obsolete"
+        | "diagnostic-publication-owned-v2-obsolete-hardlink"
+        | "diagnostic-publication-owned-v2-obsolete-orphan-token"
         | "diagnostic-publication-owned-v2-changed"
         | "diagnostic-publication-owned-modified-copy"
         | "diagnostic-publication-owned-missing-token"

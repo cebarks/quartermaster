@@ -11,9 +11,9 @@ pub mod runtime;
 pub(crate) mod test_support;
 pub(crate) use reconcile::{
     apply_materializations, create_materialization_token, destroy_private_overlay,
-    plan_materializations, provisioning_preflight, provisioning_recovery_preflight,
-    read_materialization_token, recover_materializations, resume_overlay_retirement,
-    valid_materialization_token, MaterializationPlan,
+    materialization_owner, materialization_owners, plan_materializations, provisioning_preflight,
+    provisioning_recovery_preflight, read_materialization_token, recover_materializations,
+    resume_overlay_retirement, valid_materialization_token, MaterializationPlan,
 };
 pub use reconcile::{check_private_overlay, reconcile_private_overlay, ReconcileReport};
 

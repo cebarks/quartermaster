@@ -1777,10 +1777,18 @@ fn pinned_socket_refuses_replacement_close_and_wrong_peer() {
         "foreign listener not reachable by mutable path"
     );
     pin.validate_peer(pid).unwrap(); // held inode still reaches original listener
+                                     // Parallel fork-based fixtures can temporarily inherit the listener FD.
+                                     // Shutdown makes the endpoint unavailable even while an inherited FD lives.
+    assert_eq!(
+        unsafe { libc::shutdown(original_listener.as_raw_fd(), libc::SHUT_RDWR) },
+        0,
+        "shutdown original listener: {}",
+        std::io::Error::last_os_error()
+    );
     drop(original_listener);
     assert!(
         pin.validate_peer(pid).is_err(),
-        "closed original redirected to foreign listener"
+        "unavailable original redirected to foreign listener"
     );
     pin.file = File::open(dir.path()).unwrap();
     assert!(

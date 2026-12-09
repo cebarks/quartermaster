@@ -154,11 +154,13 @@ fn receipt(d: &QumaDirs) -> std::path::PathBuf {
     d.root.join("headless-policy/client-1/preparation.json")
 }
 fn seed_private(d: &QumaDirs, id: &str) {
+    let baseline = CASES.iter().find(|case| case.0 == id).unwrap().1;
     for (name, bytes, _) in OUTPUT {
         if id == "matching-unowned-never-adds-path-authority" && name != OUTPUT[2].0 {
             continue;
         }
-        if id != "differing-unowned-plugin-no-overwrite"
+        if !baseline
+            && id != "differing-unowned-plugin-no-overwrite"
             && id != "existing-custom-published-default-preserved"
             && id != "matching-unowned-never-adds-path-authority"
         {
@@ -196,7 +198,7 @@ async fn run_case(f: Fixture, id: &str) {
         super::super::super::reconcile_private_overlay(&f.dirs, &policy, 1, &guard).unwrap();
         let baseline = CASES.iter().find(|c| c.0 == id).unwrap().1;
         let positive = CASES.iter().find(|c| c.0 == id).unwrap().2;
-        if !baseline { seed_private(&f.dirs, id); }
+        seed_private(&f.dirs, id);
         let initial_inode = if id == "matching-unowned-never-adds-path-authority" || id == "differing-unowned-plugin-no-overwrite" {
             Some(std::fs::metadata(f.dirs.headless_upper(1).join(OUTPUT[2].0)).unwrap().ino())
         } else if id == "existing-custom-published-default-preserved" {
@@ -256,7 +258,9 @@ async fn run_case(f: Fixture, id: &str) {
         assert!(delta.iter().all(|s| s == "GET /containers/fika-headless-1/json HTTP/1.1" || s == "POST /containers/fika-headless-1/start HTTP/1.1"));
         assert_eq!(delta.iter().filter(|s| s.contains("/start")).count(), usize::from(positive));
         assert_eq!(source_ids(&f.dirs), roots_before, "shared publication root replaced");
-        assert_eq!(std::fs::read(f.dirs.root.join("headless-policy/client-1/journal.json")).unwrap(), prior_journal, "path authority changed");
+        let journal_left: serde_json::Value = serde_json::from_slice(&std::fs::read(f.dirs.root.join("headless-policy/client-1/journal.json")).unwrap()).unwrap();
+        let journal_right: serde_json::Value = serde_json::from_slice(&prior_journal).unwrap();
+        assert_eq!(journal_left["entries"], journal_right["entries"], "path authority changed");
         for (p, dev, ino, mode, bytes) in &preserved {
             let m = std::fs::symlink_metadata(p).unwrap();
             assert_eq!((m.dev(), m.ino(), m.mode()), (*dev, *ino, *mode), "protected identity {p:?}");

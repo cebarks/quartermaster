@@ -13,7 +13,8 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
 pub(crate) use materializations::{
-    apply_materializations, plan_materializations, MaterializationPlan,
+    apply_materializations, materialization_owner, materialization_owners, plan_materializations,
+    MaterializationPlan,
 };
 pub(crate) use preparation_batch::{provisioning_recovery_preflight, recover_materializations};
 
@@ -698,7 +699,9 @@ fn plan_inner(
         // Check every owned path, including publications no longer inventoried.
         // This is a pure prerequisite, before receipts, proof initialization or saves.
         for (path, owned) in &record.files {
-            owned.verify(&upper.scoped, path)?;
+            if !preparation_batch::verify_pending_replacement(&j, &upper, path)? {
+                owned.verify(&upper.scoped, path)?;
+            }
         }
     }
     let mut paths = policy

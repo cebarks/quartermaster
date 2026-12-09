@@ -73,7 +73,7 @@ struct Receipt {
 fn native_actions(list: &[PreparationAction]) -> impl Iterator<Item = &NativeAction> {
     list.iter().filter_map(|a| match a {
         PreparationAction::Native(a) => Some(a.as_ref()),
-        PreparationAction::Install(_) => None,
+        PreparationAction::Install(_) | PreparationAction::Replace(_) => None,
     })
 }
 
@@ -354,9 +354,9 @@ fn preflight_namespace(
         .map(|a| upper_path.join(restore_temp(&a.path)))
         .collect::<BTreeSet<_>>();
     if let Some(batch) = &j.preparation_batch {
-        for install in batch.installs() {
-            destinations.insert(upper_path.join(&install.path));
-            destinations.insert(upper_path.join(&install.stage));
+        for (path, stage, _) in batch.placements() {
+            destinations.insert(upper_path.join(path));
+            destinations.insert(upper_path.join(stage));
         }
         for action in actions(batch) {
             destinations.insert(upper_path.join(&action.path));

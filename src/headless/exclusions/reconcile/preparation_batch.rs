@@ -34,9 +34,19 @@ pub(super) struct Install {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct Replace {
+    path: PathBuf,
+    stage: PathBuf,
+    old: OwnedMaterialization,
+    new: OwnedMaterialization,
+    outcome: Outcome,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum PreparationAction {
     Install(Install),
+    Replace(Box<Replace>),
     Native(Box<native::NativeAction>),
 }
 
@@ -54,13 +64,35 @@ impl PreparationBatch {
     fn installs(&self) -> impl Iterator<Item = &Install> {
         self.actions.iter().filter_map(|action| match action {
             PreparationAction::Install(install) => Some(install),
-            PreparationAction::Native(_) => None,
+            PreparationAction::Replace(_) | PreparationAction::Native(_) => None,
         })
     }
 
     fn installs_mut(&mut self) -> impl Iterator<Item = &mut Install> {
         self.actions.iter_mut().filter_map(|action| match action {
             PreparationAction::Install(install) => Some(install),
+            PreparationAction::Replace(_) | PreparationAction::Native(_) => None,
+        })
+    }
+
+    fn replacements(&self) -> impl Iterator<Item = &Replace> {
+        self.actions.iter().filter_map(|action| match action {
+            PreparationAction::Replace(replace) => Some(replace.as_ref()),
+            _ => None,
+        })
+    }
+
+    fn replacements_mut(&mut self) -> impl Iterator<Item = &mut Replace> {
+        self.actions.iter_mut().filter_map(|action| match action {
+            PreparationAction::Replace(replace) => Some(replace.as_mut()),
+            _ => None,
+        })
+    }
+
+    fn placements(&self) -> impl Iterator<Item = (&PathBuf, &PathBuf, &OwnedMaterialization)> {
+        self.actions.iter().filter_map(|action| match action {
+            PreparationAction::Install(i) => Some((&i.path, &i.stage, &i.new)),
+            PreparationAction::Replace(r) => Some((&r.path, &r.stage, &r.new)),
             PreparationAction::Native(_) => None,
         })
     }
@@ -81,7 +113,7 @@ pub(super) fn validate_record(j: &Journal, batch: &PreparationBatch) -> Result<(
     if batch
         .actions
         .iter()
-        .any(|a| !matches!(a, PreparationAction::Install(_)))
+        .any(|a| matches!(a, PreparationAction::Native(_)))
     {
         bail!("native preparation action has no progress namespace");
     }
@@ -113,6 +145,30 @@ pub(super) fn validate_record(j: &Journal, batch: &PreparationBatch) -> Result<(
                 if existing.is_none() => {}
             (Phase::Cleanup, Outcome::Published) if existing == Some(&install.new) => {}
             _ => bail!("inconsistent private preparation batch ownership"),
+        }
+    }
+    for replace in batch.replacements() {
+        let text = replace.path.to_str().context("non UTF8 batch path")?;
+        let stage = replace.stage.to_str().context("non UTF8 batch stage")?;
+        if relative_path(text)? != replace.path
+            || !materializable(&replace.path)
+            || replace.stage.components().count() != 1
+            || relative_path(stage)? != replace.stage
+            || !stage.starts_with(".quma-preparation-")
+            || !replace.old.valid()
+            || !replace.new.valid()
+            || replace.old == replace.new
+            || !paths.insert(&replace.path)
+            || !stages.insert(&replace.stage)
+            || j.entries.contains_key(&replace.path)
+        {
+            bail!("malformed or overlapping private replacement batch");
+        }
+        let existing = record.files.get(&replace.path);
+        match (&batch.phase, &replace.outcome) {
+            (Phase::Intent, Outcome::Pending) if existing == Some(&replace.old) => {}
+            (Phase::Cleanup, Outcome::Published) if existing == Some(&replace.new) => {}
+            _ => bail!("inconsistent private replacement batch ownership"),
         }
     }
     // Path ordering is component-wise, so every ancestor precedes its first
@@ -201,12 +257,46 @@ fn publish(upper: &Scope, install: &Install) -> Result<()> {
     install.new.verify_full(&upper.scoped, &install.path)
 }
 
+/// Atomic replacement unlinks only the fully proven old incarnation; the staged
+/// inode and its token become the destination without writing through old links.
+fn publish_replace(upper: &Scope, replace: &Replace) -> Result<()> {
+    upper.validate(&replace.stage)?;
+    upper.validate(&replace.path)?;
+    replace.new.verify_full(&upper.scoped, &replace.stage)?;
+    replace.old.verify_full(&upper.scoped, &replace.path)?;
+    let stage = CString::new(replace.stage.as_os_str().as_encoded_bytes())?;
+    let destination = CString::new(replace.path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: canonical confined names and live bound directory descriptors,
+    // exactly as for Install, but flags=0 intentionally replaces the old name.
+    if unsafe {
+        libc::renameat2(
+            upper.dir.as_raw_fd(),
+            stage.as_ptr(),
+            upper.dir.as_raw_fd(),
+            destination.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("cannot replace owned private materialization");
+    }
+    sync_parents(upper, &replace.path)?;
+    replace.new.verify_full(&upper.scoped, &replace.path)
+}
+
 pub(super) fn commit_installs(
     dirs: &QumaDirs,
     policy: &PolicySnapshot,
     client: u32,
     guard: &PreparationGuard,
-    staged: &[(PathBuf, PathBuf, OwnedMaterialization)],
+    staged: &[(
+        PathBuf,
+        PathBuf,
+        OwnedMaterialization,
+        Option<OwnedMaterialization>,
+    )],
+    inventory_paths: &[PathBuf],
     confirm_sources: impl Fn() -> Result<()>,
 ) -> Result<()> {
     if staged.is_empty() {
@@ -215,10 +305,14 @@ pub(super) fn commit_installs(
     guard.validate(dirs, client)?;
     // Recheck effective v4 prerequisites before allocating policy state or
     // binding generation proof, even when the loaded journal is still v3.
-    let (mut j, _) = plan_install_activation(dirs, policy, client)?;
+    let (mut j, planned) = plan_install_activation(dirs, policy, client)?;
     let upper = Scope::open(&dirs.headless_upper(client))?;
-    for (path, stage, new) in staged {
-        absent(&upper, path)?;
+    for (path, stage, new, old) in staged {
+        if let Some(old) = old {
+            old.verify_full(&upper.scoped, path)?;
+        } else {
+            absent(&upper, path)?;
+        }
         new.verify_full(&upper.scoped, stage)?;
     }
     confirm_sources()?;
@@ -238,23 +332,34 @@ pub(super) fn commit_installs(
         progress: None,
         actions: staged
             .iter()
-            .map(|(path, stage, new)| {
-                PreparationAction::Install(Install {
-                    path: path.clone(),
-                    stage: stage.clone(),
-                    new: new.clone(),
-                    expected_absent: ExpectedAbsent {
-                        upper: bound.upper.clone(),
-                    },
-                    outcome: Outcome::Pending,
-                })
+            .map(|(path, stage, new, old)| {
+                if let Some(old) = old {
+                    PreparationAction::Replace(Box::new(Replace {
+                        path: path.clone(),
+                        stage: stage.clone(),
+                        old: old.clone(),
+                        new: new.clone(),
+                        outcome: Outcome::Pending,
+                    }))
+                } else {
+                    PreparationAction::Install(Install {
+                        path: path.clone(),
+                        stage: stage.clone(),
+                        new: new.clone(),
+                        expected_absent: ExpectedAbsent {
+                            upper: bound.upper.clone(),
+                        },
+                        outcome: Outcome::Pending,
+                    })
+                }
             })
             .collect(),
     };
     validate_record(&j, &batch)?;
     j.preparation_batch = Some(batch.clone());
-    // Save 1: all exact stage identities/tokens/content and upper absence proofs
-    // are durable before the first destination can acquire a name.
+    native::preflight_exclusions(dirs, policy, client, &j, &planned, inventory_paths)?;
+    // Save 1: all exact stages and prior absence/ownership proofs are durable
+    // before the first destination can acquire its new incarnation.
     upper.sync()?;
     save(&state, &j)?;
     #[cfg(test)]
@@ -268,18 +373,26 @@ pub(super) fn commit_installs(
         absent(&upper, &install.path)?;
         install.new.verify_full(&upper.scoped, &install.stage)?;
     }
-    for install in batch.installs() {
+    for replace in batch.replacements() {
+        replace.old.verify_full(&upper.scoped, &replace.path)?;
+        replace.new.verify_full(&upper.scoped, &replace.stage)?;
+    }
+    for action in &batch.actions {
         guard.validate(dirs, client)?;
         validate_generation(dirs, client, &bound)?;
-        publish(&upper, install)?;
+        match action {
+            PreparationAction::Install(install) => publish(&upper, install)?,
+            PreparationAction::Replace(replace) => publish_replace(&upper, replace)?,
+            PreparationAction::Native(_) => bail!("mixed native placement batch"),
+        }
     }
-    for install in batch.installs() {
-        install.new.verify_full(&upper.scoped, &install.path)?;
+    for (path, _, new) in batch.placements() {
+        new.verify_full(&upper.scoped, path)?;
         j.materializations
             .as_mut()
             .context("lost materializations")?
             .files
-            .insert(install.path.clone(), install.new.clone());
+            .insert(path.clone(), new.clone());
     }
     guard.validate(dirs, client)?;
     validate_generation(dirs, client, &bound)?;
@@ -287,6 +400,37 @@ pub(super) fn commit_installs(
     // Save 2: all stages have been consumed and directory names synced. Receipt
     // publication is later and cannot strand the creation authority in memory.
     save(&state, &j)
+}
+
+/// Recovery never guesses whether an old destination should be replaced. Only
+/// the exact new incarnation proves that the recorded publication took place.
+fn inspect_replacement(upper: &Scope, replace: &Replace, phase: &Phase) -> Result<()> {
+    if !matches!(
+        (phase, &replace.outcome),
+        (Phase::Intent, Outcome::Pending) | (Phase::Cleanup, Outcome::Published)
+    ) {
+        bail!("inconsistent private replacement recovery outcome");
+    }
+    upper.validate(&replace.path)?;
+    upper.validate(&replace.stage)?;
+    replace.new.verify_full(&upper.scoped, &replace.path)?;
+    if upper.identity(&replace.stage)?.is_some() {
+        replace.new.verify_full(&upper.scoped, &replace.stage)?;
+    }
+    Ok(())
+}
+
+/// Let whole-policy preflight inspect a pending new incarnation without checking
+/// it against the old record. The journal is not projected or saved here.
+pub(super) fn verify_pending_replacement(j: &Journal, upper: &Scope, path: &Path) -> Result<bool> {
+    let Some(batch) = &j.preparation_batch else {
+        return Ok(false);
+    };
+    let Some(replace) = batch.replacements().find(|replace| replace.path == path) else {
+        return Ok(false);
+    };
+    inspect_replacement(upper, replace, &batch.phase)?;
+    Ok(true)
 }
 
 fn inspect_materializations(
@@ -333,6 +477,10 @@ fn inspect_materializations(
             _ => bail!("private preparation batch stage/destination proof conflict"),
         }
     }
+    for replace in batch.replacements_mut() {
+        inspect_replacement(&upper, replace, &phase)?;
+        replace.outcome = Outcome::Published;
+    }
     Ok(Some((j, batch)))
 }
 
@@ -362,6 +510,14 @@ pub(crate) fn provisioning_recovery_preflight<'a>(
                 .files
                 .insert(install.path.clone(), install.new.clone());
         }
+    }
+    for replace in batch.replacements() {
+        recovery_paths.insert(replace.path.clone());
+        j.materializations
+            .as_mut()
+            .context("lost materializations")?
+            .files
+            .insert(replace.path.clone(), replace.new.clone());
     }
     let protected = provisioning_paths(dirs, policy, client, inventory_paths.iter(), &j)?;
     Ok((protected, recovery_paths))
@@ -406,7 +562,10 @@ pub(crate) fn recover_materializations(
     let state = state(dirs, client)?;
     guard.validate(dirs, client)?;
     validate_generation(dirs, client, &batch.generation)?;
-    let cleanup = batch.installs().any(|i| i.outcome == Outcome::Discard);
+    let mut cleanup = batch.installs().any(|i| i.outcome == Outcome::Discard);
+    for replace in batch.replacements() {
+        cleanup |= upper.identity(&replace.stage)?.is_some();
+    }
     if batch.phase == Phase::Intent {
         for install in batch.installs() {
             if install.outcome == Outcome::Published {
@@ -418,6 +577,13 @@ pub(crate) fn recover_materializations(
                     .files
                     .insert(install.path.clone(), install.new.clone());
             }
+        }
+        for replace in batch.replacements() {
+            j.materializations
+                .as_mut()
+                .context("lost materializations")?
+                .files
+                .insert(replace.path.clone(), replace.new.clone());
         }
         if cleanup {
             // Recovery never replays unused stages, even for the same revision.
@@ -442,6 +608,16 @@ pub(crate) fn recover_materializations(
             install.new.verify_full(&upper.scoped, &install.path)?;
             sync_parents(&upper, &install.path)?;
         }
+    }
+    for replace in batch.replacements() {
+        guard.validate(dirs, client)?;
+        validate_generation(dirs, client, &batch.generation)?;
+        replace.new.verify_full(&upper.scoped, &replace.path)?;
+        if upper.identity(&replace.stage)?.is_some() {
+            replace.new.verify_full(&upper.scoped, &replace.stage)?;
+            upper.dir.remove_file(&replace.stage)?;
+        }
+        sync_parents(&upper, &replace.path)?;
     }
     upper.sync()?;
     guard.validate(dirs, client)?;

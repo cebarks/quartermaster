@@ -3,6 +3,7 @@
 
 mod batch_preflight;
 pub(super) mod native_batch;
+mod obsolete_proof;
 
 use super::{
     lifecycle, runtime, test_support, PolicyOperationGuard, PolicySnapshot, PreparationGuard,
