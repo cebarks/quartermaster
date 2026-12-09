@@ -31,6 +31,15 @@ generation/journal ownership are checked before any seed; excluded, hidden,
 pending, retired and quarantined entries cannot be resurrected by preparation.
 Re-inclusion still belongs to the exclusion reconciler.
 
+Native reconciliation treats successful normal unmount and daemon quiescence as
+separate completion conditions. After unmount succeeds, it waits up to five
+seconds for the existing process probe to stop observing a FUSE daemon using that
+private upper. It does not signal matching processes or use lazy unmount. A
+daemon still observed at the deadline or an unexpected process-probe error
+refuses and retains the temporary native work for diagnosis; a subsequent operation still refuses active
+daemons. This is an observed completion check, not an atomic snapshot against
+arbitrary same-account process or namespace changes.
+
 An unchanged stopped client checks bound file identity/size/times and two bounded
 content windows (first and last 4 KiB) rather than rehashing every destination;
 `--full` hashes every destination byte. Inventory loading still hashes published

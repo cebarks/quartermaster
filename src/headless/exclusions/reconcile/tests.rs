@@ -1,4 +1,5 @@
 use super::*;
+mod daemon_teardown;
 const REL: &str = "BepInEx/plugins/Excluded.dll";
 
 fn recreate_upper(f: &Fixture) {

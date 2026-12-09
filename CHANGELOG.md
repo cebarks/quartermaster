@@ -20,6 +20,7 @@ All notable changes to Quartermaster will be documented in this file.
 ### Fixed
 
 - Accept the SPT bundle manifest's mod-directory `ModPath` and nested relative `FileName` during headless preparation, while rejecting unsafe paths and destination conflicts before reading bundle payloads.
+- Wait for observed FUSE daemon quiescence after native unmount before reporting completion or removing temporary work. A five-second deadline or unexpected process-probe error refuses cleanup and retains work; live-daemon refusal remains enforced for subsequent reconciliation.
 - Update the locked `serde_json` dependency to 1.0.157 to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 - Update genuinely owned private headless plugins and patchers from current published bytes without recreating the client. Replacement requires the old file's exact creation proof and full-content SHA-256; operator edits and verification-only copies remain conflicts. Stage and verify the new file before atomic replacement, committing its new ownership before the verification receipt.
 - Refuse stopped-client preparation and Start when a previously verified, unowned plugin or patcher survives removal of its publication; preserve the private file and prior evidence rather than deleting or adopting it.
