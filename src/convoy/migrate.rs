@@ -32,34 +32,47 @@ pub fn migrate_modsync_to_convoy(
         return Ok(false);
     }
 
-    let mut migrated = false;
+    let tx = db.begin_transaction()?;
+    let result = (|| -> anyhow::Result<bool> {
+        let mut migrated = false;
 
-    for (slug, group) in &modsync.groups {
-        // Drop disabled groups — their mods become ungrouped (default required)
-        if !group.enabled.unwrap_or(true) {
-            tracing::info!(
-                "dropping disabled modsync group '{}' during convoy migration — \
-                 member mods will be ungrouped (required)",
-                slug
-            );
-            continue;
-        }
-
-        let group_id = db.insert_group(
-            &group.display_name,
-            slug,
-            "required",
-            group.exclude_headless,
-        )?;
-
-        for &forge_id in &group.members {
-            if let Some(m) = db.get_mod_by_forge_id(forge_id)? {
-                db.set_mod_group(m.id, Some(group_id))?;
+        for (slug, group) in &modsync.groups {
+            // Drop disabled groups — their mods become ungrouped (default required)
+            if !group.enabled.unwrap_or(true) {
+                tracing::info!(
+                    "dropping disabled modsync group '{}' during convoy migration — \
+                     member mods will be ungrouped (required)",
+                    slug
+                );
+                continue;
             }
+
+            let group_id = db.insert_group(
+                &group.display_name,
+                slug,
+                "required",
+                group.exclude_headless,
+            )?;
+
+            for &forge_id in &group.members {
+                if let Some(m) = db.get_mod_by_forge_id(forge_id)? {
+                    db.set_mod_group(m.id, Some(group_id))?;
+                }
+            }
+
+            migrated = true;
         }
 
-        migrated = true;
-    }
+        Ok(migrated)
+    })();
+    let migrated = match result {
+        Ok(migrated) => migrated,
+        Err(error) => {
+            drop(tx);
+            return Err(error);
+        }
+    };
+    tx.commit()?;
 
     if migrated {
         tracing::info!("migrated modsync groups to convoy DB tables");
