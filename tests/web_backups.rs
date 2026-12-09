@@ -79,14 +79,28 @@ async fn workbench_management_restore_invalidates_watched_snapshot() {
     .unwrap();
     let before = review(&db, ReviewScope::Protected).unwrap();
     assert!(before.has_executable_items());
-    restore_mod_backup(&db, app.dirs(), &config, backups[1].0).unwrap();
+    restore_mod_backup(
+        &db,
+        app.dirs(),
+        &config,
+        backups[1].0,
+        &spt_quartermaster::server_transition::TransitionGuard::try_acquire(app.dirs()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         review(&db, ReviewScope::Protected).unwrap().digest,
         before.digest,
         "unrelated restore must not invalidate watched targets"
     );
     assert_eq!(std::fs::read(&backups[0].1).unwrap(), b"changed");
-    restore_mod_backup(&db, app.dirs(), &config, backups[0].0).unwrap();
+    restore_mod_backup(
+        &db,
+        app.dirs(),
+        &config,
+        backups[0].0,
+        &spt_quartermaster::server_transition::TransitionGuard::try_acquire(app.dirs()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(std::fs::read(&backups[0].1).unwrap(), b"original");
     assert_eq!(db.get_mod_by_forge_id(981).unwrap().unwrap().version, "1");
     assert_ne!(

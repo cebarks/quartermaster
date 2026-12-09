@@ -127,13 +127,21 @@ pub async fn restore_backup(
         require_permission(&user, Permission::SettingsManage)?;
     }
 
-    // Check server status
+    // Acquire after authorization/confirmation, before the decisive status check.
+    // No DB or SVM lock is held across the external inspection await.
     let config = state.config_cloned();
     let dirs = Arc::clone(&state.dirs);
-    let running =
-        crate::server_detect::is_server_running(&config, &dirs, state.container_mgr.as_deref())
-            .await
-            .unwrap_or(false);
+    let guard = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
+    let running = crate::server_transition::check_running(
+        &guard,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+    )
+    .await
+    .map_err(WebError::from)?;
     if running {
         set_flash(
             &session,
@@ -147,12 +155,16 @@ pub async fn restore_backup(
 
     let is_full = backup_type == "full";
     let db = state.db.clone();
+    let svm = state.svm.clone();
 
     web::block(move || {
+        let _svm = svm.write();
         let db = db.lock();
         match backup_type.as_str() {
-            "mod" => crate::backup::restore_mod_backup(&db, &dirs, &config, backup_db_id)?,
-            "full" => crate::backup::restore_full_backup(&db, &dirs, &config, backup_db_id)?,
+            "mod" => crate::backup::restore_mod_backup(&db, &dirs, &config, backup_db_id, &guard)?,
+            "full" => {
+                crate::backup::restore_full_backup(&db, &dirs, &config, backup_db_id, &guard)?
+            }
             _ => anyhow::bail!("unknown backup type: {backup_type}"),
         }
         Ok::<_, anyhow::Error>(())

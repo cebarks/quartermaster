@@ -390,7 +390,41 @@ pub fn auto_backup_mod(
     }
 }
 
+/// Lock order: installation transition → optional SVM → DB mutex → SQLite writer.
+/// Callers must check stopped state under the same guard before entering here.
+/// The immediate transaction closes the check/write interval against other DB connections;
+/// the transition guard covers cooperative writers across filesystem and async boundaries.
+fn begin_restore<'a>(
+    db: &'a crate::db::Database,
+    dirs: &QumaDirs,
+    guard: &crate::server_transition::TransitionGuard,
+) -> Result<rusqlite::Transaction<'a>> {
+    guard.validate(dirs)?;
+    if !dirs.is_legacy() && dirs.spt_overlay().is_mounted()? {
+        anyhow::bail!(
+            "runtime is mounted; stop the server and explicitly unmount before restoring"
+        );
+    }
+    let tx =
+        rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    let unsettled: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_claims WHERE status IN ('claimed','started','uncertain'))
+         OR EXISTS(SELECT 1 FROM queue_removals WHERE status IN ('reserved','uncertain'))
+         OR EXISTS(SELECT 1 FROM pending_updates)",
+        [],
+        |row| row.get(0),
+    )?;
+    if unsettled {
+        anyhow::bail!(
+            "unsettled installation work; reconcile claims, removals and updates before restoring"
+        );
+    }
+    Ok(tx)
+}
+
 /// Restore a single mod from a mod-type backup.
+/// Requires installation ownership retained after a stopped-state check; refuses
+/// mounted runtimes and unsettled durable work before any filesystem/DB mutation.
 ///
 /// Looks up the backup record, locates the backup files on disk, deletes the
 /// mod's current files (if the mod still exists), copies the backup files back
@@ -403,7 +437,9 @@ pub fn restore_mod_backup(
     dirs: &QumaDirs,
     _config: &crate::config::Config,
     backup_db_id: i64,
+    guard: &crate::server_transition::TransitionGuard,
 ) -> Result<()> {
+    let tx = begin_restore(db, dirs, guard)?;
     let backup = db
         .get_backup(backup_db_id)?
         .ok_or_else(|| anyhow::anyhow!("backup {backup_db_id} not found"))?;
@@ -420,9 +456,6 @@ pub fn restore_mod_backup(
     if !backup_files_dir.exists() {
         anyhow::bail!("backup directory missing: {}", backup_files_dir.display());
     }
-
-    // Wrap all DB mutations in a single transaction
-    let tx = db.begin_transaction()?;
 
     // Find or re-create the mod row
     let mod_db_id = match db.get_mod_by_forge_id(forge_mod_id)? {
@@ -496,6 +529,7 @@ pub fn restore_mod_backup(
 }
 
 /// Restore all mods, profiles, and config from a full backup.
+/// Requires the same stopped-state/ownership contract as `restore_mod_backup`.
 ///
 /// Uses the backup manifest to reconstruct the DB state, including mods that
 /// were removed after the backup was created. Deletes all current mod files,
@@ -507,7 +541,9 @@ pub fn restore_full_backup(
     dirs: &QumaDirs,
     _config: &crate::config::Config,
     backup_db_id: i64,
+    guard: &crate::server_transition::TransitionGuard,
 ) -> Result<()> {
+    let tx = begin_restore(db, dirs, guard)?;
     let _runtime = dirs.server_runtime_dir()?;
     let backup = db
         .get_backup(backup_db_id)?
@@ -521,9 +557,6 @@ pub fn restore_full_backup(
     if !backup_dir.exists() {
         anyhow::bail!("backup directory missing: {}", backup_dir.display());
     }
-
-    // Wrap all DB mutations in a transaction
-    let tx = db.begin_transaction()?;
 
     // Restore mod files
     let mods_dir = backup_dir.join("mods");
@@ -969,7 +1002,14 @@ mod tests {
             0o600
         );
         std::fs::write(&base, "base-after-backup").unwrap();
-        restore_full_backup(&db, &dirs, &crate::config::Config::default(), id).unwrap();
+        restore_full_backup(
+            &db,
+            &dirs,
+            &crate::config::Config::default(),
+            id,
+            &crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap(),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&base).unwrap(), "base-after-backup");
         assert_eq!(
             std::fs::read_to_string(dirs.runtime_upper().join(relative)).unwrap(),
@@ -1015,7 +1055,13 @@ mod tests {
                 )
                 .unwrap();
             }
-            let result = restore_full_backup(&db, &dirs, &config, id);
+            let result = restore_full_backup(
+                &db,
+                &dirs,
+                &config,
+                id,
+                &crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap(),
+            );
             assert_eq!(std::fs::read_to_string(&base).unwrap(), "preserved");
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "preserved");
             assert!(result.is_err());
@@ -1128,7 +1174,14 @@ mod tests {
         db.update_mod(mod_id, 300, "2.0.0").unwrap();
 
         // Restore
-        restore_mod_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_mod_backup(
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+            &crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap(),
+        )
+        .unwrap();
 
         // File should be restored to original content from backup (not the updated "v":"2")
         let content =
@@ -1166,7 +1219,14 @@ mod tests {
         assert!(db.get_mod(mod_id).unwrap().is_none());
 
         // Restore
-        restore_mod_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_mod_backup(
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+            &crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap(),
+        )
+        .unwrap();
 
         assert!(spt_dir
             .path()
@@ -1296,7 +1356,14 @@ mod tests {
         assert!(db.get_mod(mod_b).unwrap().is_none());
 
         // Restore full backup — ModB should come back
-        restore_full_backup(&db, &dirs, &config, backup_db_id).unwrap();
+        restore_full_backup(
+            &db,
+            &dirs,
+            &config,
+            backup_db_id,
+            &crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap(),
+        )
+        .unwrap();
 
         // Both mods should exist
         let restored_a = db.get_mod_by_forge_id(100).unwrap().unwrap();

@@ -116,15 +116,15 @@ pub async fn acquire(dirs: &QumaDirs) -> Result<Arc<TransitionGuard>> {
     tokio::task::spawn_blocking(move || TransitionGuard::try_acquire(&dirs)).await?
 }
 
-pub async fn prepare_update(
-    guard: Arc<TransitionGuard>,
+/// Inspect under installation ownership without starting, stopping or unmounting.
+/// Managed installations require a known container state; inspection errors fail closed.
+pub async fn check_running(
+    guard: &TransitionGuard,
     config: &Config,
     dirs: &QumaDirs,
     container_mgr: Option<&ContainerManager>,
-    svm: Option<Svm>,
-) -> Result<PreparedUpdate> {
+) -> Result<bool> {
     guard.validate(dirs)?;
-    let managed = config.server_container.is_some();
     let running = if let Some(container) = &config.server_container {
         let mgr =
             container_mgr.context("Podman socket not available — cannot inspect managed server")?;
@@ -145,10 +145,21 @@ pub async fn prepare_update(
     } else {
         crate::server_detect::is_server_running(config, dirs, container_mgr).await?
     };
+    Ok(running)
+}
+
+pub async fn prepare_update(
+    guard: Arc<TransitionGuard>,
+    config: &Config,
+    dirs: &QumaDirs,
+    container_mgr: Option<&ContainerManager>,
+    svm: Option<Svm>,
+) -> Result<PreparedUpdate> {
+    let running = check_running(&guard, config, dirs, container_mgr).await?;
     prepare_stopped(
         guard,
         dirs,
-        managed,
+        config.server_container.is_some(),
         running,
         svm,
         |dirs| Ok(!dirs.is_legacy() && dirs.spt_overlay().is_mounted()?),

@@ -24,6 +24,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Exclude CLI and web backup Restore from claimed Apply and other installation transitions. Recheck stopped state after confirmation under installation ownership; refuse mounted runtimes and durable unsettled claims, removals or updates before changing files or records, including when the original process lock has been released.
 - Initialize Logs after the shared layout helpers and all log panels are ready, so native server/headless deep links do not abort initial loading. Retain hidden-tab stream disconnection and bounded log entries; contain management tables, wrap log controls at narrow widths and respect reduced motion in the signed-in shell.
 - Reject superseded installed-library responses before row, sort-field or history changes, including delayed SSE refreshes. Preserve Apply focus only for the same scoped review digest; changed or disappeared confirmation requires deliberate re-review.
 - Attribute individual Forge and URL (including GitHub release URL) staging to the authenticated actor, label infrastructure staging buttons, and avoid duplicating protected removal outcomes as automatic reservation results while retaining standalone reservation history.

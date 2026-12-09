@@ -46,9 +46,22 @@ pub async fn run(
         return Ok(());
     }
 
+    // Human confirmation is outside ownership; the decisive state check is inside it.
+    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    if crate::server_transition::check_running(
+        &guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+    )
+    .await?
+    {
+        anyhow::bail!("Server is running — stop it before restoring a backup.");
+    }
+
     match backup.backup_type.as_str() {
         "mod" => {
-            crate::backup::restore_mod_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id)?;
+            crate::backup::restore_mod_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id, &guard)?;
             println!(
                 "Restored {} to v{}",
                 backup.mod_name.as_deref().unwrap_or("mod"),
@@ -56,7 +69,7 @@ pub async fn run(
             );
         }
         "full" => {
-            crate::backup::restore_full_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id)?;
+            crate::backup::restore_full_backup(&ctx.db, &ctx.dirs, &ctx.config, backup.id, &guard)?;
             println!("Full backup restored. Restart the web server to reload config.");
         }
         other => anyhow::bail!("unknown backup type: {other}"),
