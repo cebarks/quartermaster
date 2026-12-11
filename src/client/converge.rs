@@ -959,13 +959,17 @@ pub(crate) async fn converge_locked(
         );
     }
 
-    let ntsync_available = std::path::Path::new("/dev/ntsync").exists();
+    let ntsync_available = std::path::Path::new(crate::client::ntsync::HOST_PATH).exists();
     if !ntsync_available {
         tracing::warn!(
             "ntsync not available — headless clients will run with degraded performance. \
              Run `sudo modprobe ntsync` or upgrade to kernel 6.14+."
         );
     }
+
+    // Captured once per convergence: existing container mappings are compared against
+    // the device the host actually provides now, not the one recorded at creation.
+    let ntsync_device = crate::client::ntsync::DeviceId::live_ntsync();
 
     let topology = NumaTopology::detect().unwrap_or_else(|e| {
         tracing::warn!("Failed to detect NUMA topology: {e} — proceeding without NUMA pinning");
@@ -1083,8 +1087,8 @@ pub(crate) async fn converge_locked(
         info!("Already at desired count ({desired_count}), checking for overlay updates");
     }
 
-    // Reconcile NUMA pinning on containers that existed before this convergence.
-    // New containers (from scale-up) already have the correct pinning; only
+    // Reconcile persisted container settings on clients that existed before this
+    // convergence. New containers (from scale-up) are created from current config; only
     // pre-existing ones can be stale.
     let pre_existing_count = current_count.min(desired_count);
     for i in 1..=pre_existing_count {
@@ -1111,9 +1115,22 @@ pub(crate) async fn converge_locked(
             .filter(|s| !s.is_empty())
             .cloned();
 
-        if current_cpus == desired_cpus && current_mems == desired_mems {
+        // Podman freezes device mappings when it creates a container, so a reboot can
+        // leave it bound to a device node that is no longer NTSync.
+        let ntsync_drift =
+            crate::client::ntsync::drift(&container_info, headless_config.ntsync, ntsync_device);
+        let numa_drift = current_cpus != desired_cpus || current_mems != desired_mems;
+        if !numa_drift && ntsync_drift.is_none() {
             continue;
         }
+        let reason = match (numa_drift, ntsync_drift.as_ref()) {
+            (true, Some(drift)) => format!(
+                "NUMA pinning changed ({current_cpus:?} → {desired_cpus:?}); NTSync {drift}"
+            ),
+            (true, None) => format!("NUMA pinning changed ({current_cpus:?} → {desired_cpus:?})"),
+            (false, Some(drift)) => format!("NTSync {drift}"),
+            (false, None) => continue,
+        };
 
         let profile_id = container_info
             .config
@@ -1129,19 +1146,17 @@ pub(crate) async fn converge_locked(
         let fika_version = fika_version.as_deref();
         let policy_guard = policy_guards[(i - 1) as usize].clone();
         recreate_assigned_client(profile_id, |profile_id| async move {
-            info!(
-                "Client {i}: NUMA pinning changed ({:?} → {:?}), recreating container",
-                current_cpus, desired_cpus
-            );
+            info!("Client {i}: {reason}, recreating container");
             if container_mgr.is_running(&name).await.unwrap_or(false) {
-                container_mgr.stop(&name).await.with_context(|| {
-                    format!("failed to stop client {i} for NUMA reconciliation")
-                })?;
+                container_mgr
+                    .stop(&name)
+                    .await
+                    .with_context(|| format!("failed to stop client {i} for reconciliation"))?;
             }
             container_mgr
                 .remove_container(&name)
                 .await
-                .with_context(|| format!("failed to remove client {i} for NUMA reconciliation"))?;
+                .with_context(|| format!("failed to remove client {i} for reconciliation"))?;
             create_client_container(
                 ctx,
                 i,
@@ -1514,7 +1529,7 @@ where
 {
     let profile_id = profile_id
         .filter(|profile| !profile.trim().is_empty())
-        .context("missing headless profile assignment for NUMA recreation")?;
+        .context("missing headless profile assignment for container recreation")?;
     recreate(profile_id).await
 }
 
@@ -1608,8 +1623,8 @@ async fn create_client_container(
     let mut devices = vec![];
     if ntsync_available && headless_config.ntsync {
         devices.push(DeviceMapping {
-            path_on_host: Some("/dev/ntsync".to_string()),
-            path_in_container: Some("/dev/ntsync".to_string()),
+            path_on_host: Some(crate::client::ntsync::HOST_PATH.to_string()),
+            path_in_container: Some(crate::client::ntsync::CONTAINER_PATH.to_string()),
             cgroup_permissions: Some("rwm".to_string()),
         });
     }

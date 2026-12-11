@@ -1,4 +1,5 @@
 pub mod converge;
+pub mod ntsync;
 pub mod supervisor;
 
 use crate::spt::headless::EHeadlessStatus;
