@@ -959,7 +959,7 @@ pub(crate) async fn converge_locked(
         );
     }
 
-    let ntsync_available = std::path::Path::new("/dev/ntsync").exists();
+    let ntsync_available = std::path::Path::new(crate::client::ntsync::HOST_PATH).exists();
     if !ntsync_available {
         tracing::warn!(
             "ntsync not available — headless clients will run with degraded performance. \
@@ -1529,7 +1529,7 @@ where
 {
     let profile_id = profile_id
         .filter(|profile| !profile.trim().is_empty())
-        .context("missing headless profile assignment for NUMA recreation")?;
+        .context("missing headless profile assignment for container recreation")?;
     recreate(profile_id).await
 }
 
@@ -1623,8 +1623,8 @@ async fn create_client_container(
     let mut devices = vec![];
     if ntsync_available && headless_config.ntsync {
         devices.push(DeviceMapping {
-            path_on_host: Some("/dev/ntsync".to_string()),
-            path_in_container: Some("/dev/ntsync".to_string()),
+            path_on_host: Some(crate::client::ntsync::HOST_PATH.to_string()),
+            path_in_container: Some(crate::client::ntsync::CONTAINER_PATH.to_string()),
             cgroup_permissions: Some("rwm".to_string()),
         });
     }
