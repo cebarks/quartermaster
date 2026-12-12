@@ -113,6 +113,10 @@ Mod groups marked `exclude_headless` control tracked client files in each manage
 
 ## Managed lifecycle
 
+Under `auto` restart policy, the supervisor watches running clients without restarting them. For an existing stopped client, it waits for SPT’s loaded-mod endpoint (ping alone is insufficient), verifies stopped state and prepares the private overlay before Start. The same watcher handles later exits. Waiting for readiness or a busy lifecycle lock does not spend a restart attempt; a failed preparation or Start does. At `max_restart_attempts`, automatic recovery gives up rather than starting without preparation.
+
+Manual Stop is session-local. If a client must stay stopped across daemon restarts, use `manual` restart policy. `QUMA_HEADLESS_RESTART_POLICY` overrides the TOML setting on load and reload. If a service unit supplies the wrong value, editing only TOML will not remove it: correct the unit setting, reload the service manager configuration and start a new daemon in a suitable maintenance window. The separate SPT server auto-start setting is unchanged.
+
 The daemon prepares exclusions before initial configuration boot, subsequent first boot, explicit start/restart, convergence restarts, clean/crash recovery and eligible Ready-memory restarts. It reads a fresh fallible policy at each safe start. A policy, inspection, preparation or namespace failure prevents that start. Saving groups remains non-disruptive: a running client's loaded plugins are not hot-deleted and no restart is scheduled merely by saving policy.
 
 The same per-client operation guard spans stop, stopped-state preparation and actual start. Blocking native reconciliation retains a guard clone even if its outer future is canceled, and cancellation never authorizes a later start. Scale/delete/rebuild acquire the bounded managed namespace in ascending order before destructive work and fail busy rather than bypassing another operation. Existing manual-stop and raid safety checks still apply. A rebuild is destructive to complete client overlays/Wine prefixes; it is not a substitute for exclusion reconciliation.

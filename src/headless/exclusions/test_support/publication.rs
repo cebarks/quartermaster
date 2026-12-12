@@ -92,7 +92,7 @@ fn preserved_path(d: &QumaDirs, name: &str) -> PathBuf {
         _ => d.headless_upper(1).join(name),
     }
 }
-fn seed(d: &QumaDirs) {
+pub(crate) fn seed(d: &QumaDirs) {
     let base = &d.spt_server;
     let mod_root = d.mod_overlay();
     let runtime = d.runtime_upper();
@@ -424,6 +424,7 @@ fn assert_request_time_with_filter(d: &QumaDirs, filtered: bool, cold_udp: Optio
 // Unlike the diagnostic server, the body is owned and mutable within the child.
 pub(crate) struct OwnedManifest {
     pub(crate) port: u16,
+    pub(crate) unavailable_mod_probes: Arc<AtomicUsize>,
     body: Arc<Mutex<&'static str>>,
     second_body: Arc<Mutex<Option<&'static str>>>,
     requests: Arc<AtomicUsize>,
@@ -436,6 +437,15 @@ impl OwnedManifest {
         Self::start_with_cold_root(None)
     }
     pub(crate) fn start_with_cold_root(cold_root: Option<PathBuf>) -> Self {
+        Self::listen(cold_root, None)
+    }
+    pub(crate) fn start_for_supervisor(ping: Arc<AtomicBool>, mods: Arc<AtomicBool>) -> Self {
+        Self::listen(None, Some((ping, mods)))
+    }
+    fn listen(
+        cold_root: Option<PathBuf>,
+        readiness: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    ) -> Self {
         use rustls::pki_types::PrivatePkcs8KeyDer;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -458,6 +468,27 @@ impl OwnedManifest {
         let (response, count, ending) = (body.clone(), requests.clone(), stop.clone());
         let observed = served.clone();
         let second_response = second_body.clone();
+        let unavailable_mod_probes = Arc::new(AtomicUsize::new(0));
+        let denied = unavailable_mod_probes.clone();
+        let barrier_root = readiness
+            .as_ref()
+            .and_then(|_| std::env::var_os("QUMA_TASK2_ROOT"))
+            .map(PathBuf::from);
+        let barrier = move |phase: &str| {
+            if let Some(root) = &barrier_root {
+                if root.join(format!("hold-{phase}")).exists() {
+                    std::fs::write(root.join(format!("{phase}-held")), b"").unwrap();
+                    let start = std::time::Instant::now();
+                    while !root.join(format!("release-{phase}")).exists() {
+                        assert!(
+                            start.elapsed() < std::time::Duration::from_secs(5),
+                            "{phase} barrier not released"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+        };
         let thread = std::thread::spawn(move || {
             while !ending.load(Ordering::SeqCst) {
                 let (socket, _) = match listener.accept() {
@@ -484,8 +515,31 @@ impl OwnedManifest {
                     }
                     request.extend_from_slice(&buf[..n]);
                 }
+                if let Some((ping, mods)) = &readiness {
+                    let reply = if request.starts_with(b"GET /launcher/v2/ping ") {
+                        Some((ping.load(Ordering::SeqCst), r#"{"Response":"Pong!"}"#))
+                    } else if request.starts_with(b"GET /launcher/v2/mods ") {
+                        barrier("recovery-probe");
+                        let ready = mods.load(Ordering::SeqCst);
+                        if !ready {
+                            denied.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some((ready, r#"{"Response":{}}"#))
+                    } else if request.starts_with(b"GET /fika/headless/get ") {
+                        Some((true, r#"{"headlesses":{}}"#))
+                    } else {
+                        None
+                    };
+                    if let Some((ready, body)) = reply {
+                        let code = if ready { "200 OK" } else { "503 Unavailable" };
+                        write!(stream, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        stream.flush().unwrap();
+                        continue;
+                    }
+                }
                 if request.starts_with(b"GET /singleplayer/bundles ") {
                     let ordinal = count.fetch_add(1, Ordering::SeqCst);
+                    barrier("prestart-manifest");
                     let body = if cold_root
                         .as_ref()
                         .is_some_and(|root| root.join("cold-second-invalid").exists())
@@ -517,6 +571,7 @@ impl OwnedManifest {
         });
         Self {
             port,
+            unavailable_mod_probes,
             body,
             second_body,
             requests,
