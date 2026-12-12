@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,24 +31,6 @@ struct ExitWatcherCtx {
     config: Arc<parking_lot::RwLock<Config>>,
 }
 
-struct RestartingGuard {
-    state: Arc<RwLock<Vec<ClientState>>>,
-    index: u32,
-}
-
-impl Drop for RestartingGuard {
-    fn drop(&mut self) {
-        let state = self.state.clone();
-        let index = self.index;
-        tokio::spawn(async move {
-            let mut state_lock = state.write().await;
-            if let Some(s) = state_lock.iter_mut().find(|s| s.index == index) {
-                s.restarting = false;
-            }
-        });
-    }
-}
-
 pub struct ClientSupervisor {
     container_mgr: ContainerManager,
     dirs: Arc<crate::dirs::QumaDirs>,
@@ -60,6 +42,7 @@ pub struct ClientSupervisor {
     cancel_token: CancellationToken,
     state: Arc<RwLock<Vec<ClientState>>>,
     tick_interval: Duration,
+    startup_pending: RwLock<HashSet<u32>>,
     watcher_handles: Arc<RwLock<HashMap<u32, CancellationToken>>>,
 }
 
@@ -76,6 +59,12 @@ impl ClientSupervisor {
         cancel_token: CancellationToken,
     ) -> Self {
         let state = Arc::new(RwLock::new(Vec::new()));
+        let startup_count = config
+            .read()
+            .headless
+            .as_ref()
+            .filter(|h| h.restart_policy == RestartPolicy::Auto)
+            .map_or(0, HeadlessConfig::client_count);
         Self {
             container_mgr,
             dirs,
@@ -87,6 +76,7 @@ impl ClientSupervisor {
             cancel_token,
             state,
             tick_interval: Duration::from_secs(15),
+            startup_pending: RwLock::new((1..=startup_count).collect()),
             watcher_handles: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -144,6 +134,10 @@ impl ClientSupervisor {
         let headless_config = match self.headless_config() {
             Some(hc) if hc.client_count() > 0 => hc,
             _ => {
+                self.startup_pending.write().await.clear();
+                for token in self.watcher_handles.read().await.values() {
+                    token.cancel();
+                }
                 let mut state_lock = self.state.write().await;
                 state_lock.clear();
                 return Ok(());
@@ -181,11 +175,20 @@ impl ClientSupervisor {
             states.push(state);
         }
 
-        // Merge updated state, preserving restart-owned fields
+        // Resource probes may finish after an exit watcher has already recovered or given up.
+        let mut accepted = Vec::with_capacity(states.len());
         {
             let mut state_lock = self.state.write().await;
-            for new_state in &states {
+            let cfg = self.config.read();
+            let desired = cfg
+                .headless
+                .as_ref()
+                .map_or(0, HeadlessConfig::client_count);
+            for new_state in states.iter().filter(|s| s.index <= desired) {
                 if let Some(existing) = state_lock.iter_mut().find(|s| s.index == new_state.index) {
+                    if !same_recovery_observation(new_state, existing) {
+                        continue;
+                    }
                     // Update fields owned by check_client
                     existing.container_status = new_state.container_status.clone();
                     existing.fika_status = new_state.fika_status.clone();
@@ -201,39 +204,41 @@ impl ClientSupervisor {
                     ) {
                         existing.consecutive_failures = 0;
                     }
-                    // NOTE: consecutive_failures is reset above when container recovers.
-                    // first_seen is owned by exit watchers — do NOT overwrite it here.
+                    accepted.push(existing.clone());
                 } else {
                     // New client, add it
                     state_lock.push(new_state.clone());
+                    accepted.push(new_state.clone());
                 }
             }
             // Remove clients that no longer exist
-            state_lock.retain(|s| states.iter().any(|ns| ns.index == s.index));
+            state_lock.retain(|s| s.index <= desired);
         }
 
         // Cancel watchers for removed clients
         {
-            let mut handles = self.watcher_handles.write().await;
-            handles.retain(|idx, token| {
-                let still_exists = states.iter().any(|s| s.index == *idx);
-                if !still_exists {
+            let handles = self.watcher_handles.read().await;
+            let desired = self
+                .config
+                .read()
+                .headless
+                .as_ref()
+                .map_or(0, HeadlessConfig::client_count);
+            for (idx, token) in handles.iter() {
+                if *idx > desired {
                     token.cancel();
-                }
-                still_exists
-            });
-        }
-
-        // Spawn exit watchers for running containers that don't have one yet
-        for state in &states {
-            if state.container_status == ContainerStatus::Running {
-                let has_watcher = self.watcher_handles.read().await.contains_key(&state.index);
-                if !has_watcher {
-                    self.spawn_exit_watcher(state.index, state.container_name.clone())
-                        .await;
                 }
             }
         }
+
+        // Spawn exit watchers for running containers that don't have one yet
+        for state in &accepted {
+            if state.container_status == ContainerStatus::Running {
+                self.spawn_exit_watcher(state).await;
+            }
+        }
+
+        self.admit_startup_clients(&accepted, server_up).await;
 
         // Proactive memory restart: restart idle clients whose memory exceeds the threshold.
         // Only restarts clients that are Ready (not in a raid) to avoid disrupting players.
@@ -241,7 +246,12 @@ impl ClientSupervisor {
         if threshold > 0 {
             let state_lock = self.state.read().await;
             for s in state_lock.iter() {
-                if s.container_status != ContainerStatus::Running || s.restarting {
+                if !accepted
+                    .iter()
+                    .any(|a| a.index == s.index && same_recovery_observation(a, s))
+                    || s.container_status != ContainerStatus::Running
+                    || s.restarting
+                {
                     continue;
                 }
                 if s.fika_status != Some(crate::spt::headless::EHeadlessStatus::Ready) {
@@ -330,6 +340,37 @@ impl ClientSupervisor {
         }
     }
 
+    async fn admit_startup_clients(&self, accepted: &[ClientState], server_up: bool) {
+        let mut pending = self.startup_pending.write().await;
+        {
+            let cfg = self.config.read();
+            pending.retain(|i| {
+                cfg.headless.as_ref().is_some_and(|h| {
+                    h.restart_policy == RestartPolicy::Auto && *i <= h.client_count()
+                })
+            });
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let ready = server_up && self.spt_client.loaded_server_mods().await.is_ok();
+        for client in accepted {
+            if !pending.contains(&client.index) {
+                continue;
+            }
+            let no_start_needed = client.container_status == ContainerStatus::Running
+                || client.manually_stopped
+                || client.health == ClientHealth::GivenUp;
+            if no_start_needed
+                || (ready
+                    && client.container_status == ContainerStatus::Stopped
+                    && self.spawn_exit_watcher(client).await)
+            {
+                pending.remove(&client.index);
+            }
+        }
+    }
+
     async fn check_client(
         &self,
         index: u32,
@@ -365,31 +406,21 @@ impl ClientSupervisor {
         });
 
         // Check container status
-        let container_running = match self.container_mgr.is_running(&container_name).await {
-            Ok(running) => {
-                state.container_status = if running {
-                    ContainerStatus::Running
-                } else {
-                    ContainerStatus::Stopped
-                };
-                running
-            }
-            Err(_) => {
-                state.container_status = ContainerStatus::Unknown;
-                false
-            }
-        };
+        let inspection = self.container_mgr.inspect(&container_name).await.ok();
+        state.container_status =
+            classify_container_state(inspection.as_ref().and_then(|i| i.state.as_ref()));
+        let container_running = state.container_status == ContainerStatus::Running;
 
         // Get PROFILE_ID from container inspect if running
         let profile_id = if container_running {
-            match self.container_mgr.inspect(&container_name).await {
-                Ok(inspect) => inspect.config.and_then(|c| c.env).and_then(|env| {
+            match inspection {
+                Some(inspect) => inspect.config.and_then(|c| c.env).and_then(|env| {
                     env.iter()
                         .find(|e| e.starts_with("PROFILE_ID="))
                         .and_then(|e| e.strip_prefix("PROFILE_ID="))
                         .map(String::from)
                 }),
-                Err(_) => None,
+                None => None,
             }
         } else {
             None
@@ -474,7 +505,9 @@ impl ClientSupervisor {
         Ok(state)
     }
 
-    async fn spawn_exit_watcher(&self, index: u32, container_name: String) {
+    async fn spawn_exit_watcher(&self, accepted: &ClientState) -> bool {
+        let index = accepted.index;
+        let container_name = accepted.container_name.clone();
         let ctx = ExitWatcherCtx {
             container_mgr: self.container_mgr.clone(),
             dirs: self.dirs.clone(),
@@ -490,18 +523,46 @@ impl ClientSupervisor {
         // (cancel_token) or this specific watcher is replaced/removed.
         let watcher_cancel = ctx.cancel_token.child_token();
 
-        // Register this watcher, cancelling any previous one for the same index
         {
-            let mut handles = ctx.watcher_handles.write().await;
-            if let Some(old) = handles.insert(index, watcher_cancel.clone()) {
-                old.cancel();
+            let states = ctx.state.read().await;
+            if !states.iter().any(|s| {
+                s.index == index
+                    && same_recovery_observation(accepted, s)
+                    && s.container_status == accepted.container_status
+                    && s.health != ClientHealth::GivenUp
+                    && !s.manually_stopped
+            }) {
+                return false;
             }
+            let mut handles = ctx.watcher_handles.write().await;
+            let config = ctx.config.read();
+            if !config.headless.as_ref().is_some_and(|h| {
+                index <= h.client_count()
+                    && (accepted.container_status == ContainerStatus::Running
+                        || h.restart_policy == RestartPolicy::Auto)
+            }) {
+                return false;
+            }
+            let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(index) else {
+                return false;
+            };
+            slot.insert(watcher_cancel.clone());
         }
 
         tokio::spawn(async move {
             exit_watcher_loop(ctx, index, container_name, watcher_cancel).await;
         });
+        true
     }
+}
+
+fn same_recovery_observation(a: &ClientState, b: &ClientState) -> bool {
+    a.restart_count == b.restart_count
+        && a.last_restart == b.last_restart
+        && a.consecutive_failures == b.consecutive_failures
+        && a.first_seen == b.first_seen
+        && a.restarting == b.restarting
+        && a.manually_stopped == b.manually_stopped
 }
 
 async fn exit_watcher_loop(
@@ -514,20 +575,6 @@ async fn exit_watcher_loop(
     let max_retry_delay = Duration::from_secs(30);
 
     loop {
-        // Read restart config fresh each iteration so changes take effect
-        // without restarting the supervisor.
-        let (restart_policy, max_restart_attempts, backoff_cap) = {
-            let cfg = ctx.config.read();
-            match cfg.headless {
-                Some(ref hc) => (
-                    hc.restart_policy.clone(),
-                    hc.max_restart_attempts,
-                    hc.restart_backoff_cap,
-                ),
-                None => (RestartPolicy::Auto, 5, 300),
-            }
-        };
-
         // Watch the container for exit
         let mut stream = ctx.container_mgr.wait_container(&container_name);
 
@@ -578,7 +625,16 @@ async fn exit_watcher_loop(
                     "Exit watcher stream error, retrying in {:?}",
                     retry_delay
                 );
-                tokio::time::sleep(retry_delay).await;
+                #[cfg(test)]
+                startup_tests::hold_wait_error_for_reconfiguration(&ctx.dirs, index).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        ctx.watcher_handles.write().await.remove(&index);
+                        return;
+                    }
+                    _ = tokio::time::sleep(retry_delay) => (),
+                }
                 retry_delay = (retry_delay * 2).min(max_retry_delay);
                 continue;
             }
@@ -604,6 +660,25 @@ async fn exit_watcher_loop(
             );
         }
 
+        // A container can stay running through multiple config reloads. Decide on
+        // its exit using the effective settings now, not when its wait began.
+        let settings = ctx
+            .config
+            .read()
+            .headless
+            .as_ref()
+            .filter(|h| index <= h.client_count())
+            .map(|h| {
+                (
+                    h.restart_policy.clone(),
+                    h.max_restart_attempts,
+                    h.restart_backoff_cap,
+                )
+            });
+        let Some((restart_policy, max_restart_attempts, backoff_cap)) = settings else {
+            ctx.watcher_handles.write().await.remove(&index);
+            return;
+        };
         // Update state with exit info
         let should_restart = {
             let mut state_lock = ctx.state.write().await;
@@ -631,16 +706,6 @@ async fn exit_watcher_loop(
                 false
             }
         };
-
-        if ctx.converging.load(Ordering::Relaxed) {
-            tracing::debug!(
-                container = %container_name,
-                "Skipping exit-watcher restart (convergence in progress)"
-            );
-            // Don't exit the loop — converge will restart the container,
-            // and we need to keep watching for its next exit.
-            continue;
-        }
 
         if !should_restart {
             let reason = {
@@ -682,11 +747,6 @@ async fn exit_watcher_loop(
                 .unwrap_or(0)
         };
 
-        let _guard = RestartingGuard {
-            state: ctx.state.clone(),
-            index,
-        };
-
         // Apply backoff for crash restarts
         if !is_clean_exit && failures > 0 {
             let delay = backoff_duration(failures, backoff_cap);
@@ -698,88 +758,175 @@ async fn exit_watcher_loop(
             );
             tokio::select! {
                 biased;
-                _ = cancel_token.cancelled() => { ctx.watcher_handles.write().await.remove(&index); return; }
+                _ = cancel_token.cancelled() => (),
                 _ = tokio::time::sleep(delay) => (),
             }
         }
 
-        // Start the already-stopped container (don't use restart() —
-        // calling stop() on an exited container errors with 304)
-        let restart = async {
-            let transition = crate::server_transition::acquire(&ctx.dirs).await?;
-            let policy_guard = crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index)?;
-            let guard = crate::headless::exclusions::PreparationGuard::from_held(
-                &ctx.dirs,
-                index,
-                transition,
-                policy_guard,
-            )?;
-            let policy = crate::headless::exclusions::lifecycle::current_policy(&ctx.db)?;
-            let (host, port) = {
-                let config = ctx.config.read();
-                crate::server_detect::resolve_server_addr(&config, &ctx.dirs)
-            };
-            let spt = SptClient::new(&host, port)?;
-            crate::headless::exclusions::runtime::prepare_stopped_client(
-                &ctx.container_mgr,
-                &ctx.dirs,
-                &spt,
-                policy,
-                index,
-                guard.clone(),
-            )
-            .await?;
-            guard.validate(&ctx.dirs, index)?;
-            let states = ctx.state.read().await;
-            let allowed = states.iter().any(|s| {
-                s.index == index && !s.manually_stopped && s.health != ClientHealth::GivenUp
-            });
-            let auto = ctx
-                .config
-                .read()
-                .headless
-                .as_ref()
-                .is_some_and(|h| h.restart_policy == RestartPolicy::Auto);
-            if !allowed
-                || !auto
-                || cancel_token.is_cancelled()
-                || ctx.converging.load(Ordering::Acquire)
-            {
-                anyhow::bail!("headless recovery no longer permitted");
-            }
-            drop(states);
-            ctx.container_mgr.start(&container_name).await
-        };
+        let keep_watching = !cancel_token.is_cancelled()
+            && recover_stopped(&ctx, index, &container_name, &cancel_token, is_clean_exit).await;
+        // Finish this recovery before either retiring the owner or observing another exit.
+        if let Some(client) = ctx
+            .state
+            .write()
+            .await
+            .iter_mut()
+            .find(|s| s.index == index)
+        {
+            client.restarting = false;
+        }
+        if !keep_watching {
+            ctx.watcher_handles.write().await.remove(&index);
+            return;
+        }
+    }
+}
+
+enum AutomaticStart {
+    Started,
+    AlreadyRunning,
+    Deferred,
+    Cancelled,
+}
+
+async fn eligible(ctx: &ExitWatcherCtx, index: u32) -> bool {
+    let states = ctx.state.read().await;
+    let cfg = ctx.config.read();
+    cfg.headless.as_ref().is_some_and(|h| {
+        h.restart_policy == RestartPolicy::Auto
+            && index <= h.client_count()
+            && states.iter().any(|s| {
+                s.index == index
+                    && !s.manually_stopped
+                    && s.health != ClientHealth::GivenUp
+                    && s.consecutive_failures < h.max_restart_attempts
+            })
+    })
+}
+
+fn busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<std::fs::TryLockError>(),
+        Some(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+async fn automatic_start(
+    ctx: &ExitWatcherCtx,
+    index: u32,
+    name: &str,
+    cancel: &CancellationToken,
+) -> anyhow::Result<AutomaticStart> {
+    use AutomaticStart::*;
+    if cancel.is_cancelled() || !eligible(ctx, index).await {
+        return Ok(Cancelled);
+    }
+    if ctx.converging.load(Ordering::Acquire) {
+        return Ok(Deferred);
+    }
+    let transition = match crate::server_transition::acquire(&ctx.dirs).await {
+        Err(e) if busy(&e) => return Ok(Deferred),
+        other => other?,
+    };
+    let policy_guard = match crate::headless::exclusions::lifecycle::acquire(&ctx.dirs, index) {
+        Err(e) if busy(&e) => return Ok(Deferred),
+        other => other?,
+    };
+    let guard = crate::headless::exclusions::PreparationGuard::from_held(
+        &ctx.dirs,
+        index,
+        transition,
+        policy_guard,
+    )?;
+    let inspection = ctx.container_mgr.inspect(name).await.ok();
+    match classify_container_state(inspection.as_ref().and_then(|i| i.state.as_ref())) {
+        ContainerStatus::Stopped => (),
+        ContainerStatus::Running => return Ok(AlreadyRunning),
+        _ => return Ok(Deferred),
+    }
+    let (host, port) = crate::server_detect::resolve_server_addr(&ctx.config.read(), &ctx.dirs);
+    let spt = SptClient::new(&host, port)?;
+    if spt.loaded_server_mods().await.is_err() {
+        return Ok(Deferred);
+    }
+    if cancel.is_cancelled() || !eligible(ctx, index).await {
+        return Ok(Cancelled);
+    }
+    if ctx.converging.load(Ordering::Acquire) {
+        return Ok(Deferred);
+    }
+    let policy = crate::headless::exclusions::lifecycle::current_policy(&ctx.db)?;
+    crate::headless::exclusions::runtime::prepare_stopped_client(
+        &ctx.container_mgr,
+        &ctx.dirs,
+        &spt,
+        policy,
+        index,
+        guard.clone(),
+    )
+    .await?;
+    guard.validate(&ctx.dirs, index)?;
+    if cancel.is_cancelled() || !eligible(ctx, index).await {
+        return Ok(Cancelled);
+    }
+    if ctx.converging.load(Ordering::Acquire) {
+        return Ok(Deferred);
+    }
+    ctx.container_mgr.start(name).await?;
+    Ok(Started)
+}
+
+async fn recover_stopped(
+    ctx: &ExitWatcherCtx,
+    index: u32,
+    name: &str,
+    cancel: &CancellationToken,
+    clean: bool,
+) -> bool {
+    loop {
         let result = tokio::select! {
             biased;
-            _ = cancel_token.cancelled() => { ctx.watcher_handles.write().await.remove(&index); return; }
-            result = restart => result,
+            _ = cancel.cancelled() => return false,
+            r = automatic_start(ctx,index,name,cancel) => r,
         };
-        match result {
-            Ok(()) => {
-                let mut state_lock = ctx.state.write().await;
-                if let Some(s) = state_lock.iter_mut().find(|s| s.index == index) {
+        let delay = match result {
+            Ok(AutomaticStart::Started) => {
+                let mut states = ctx.state.write().await;
+                if let Some(s) = states.iter_mut().find(|s| s.index == index) {
                     s.restart_count += 1;
-                    s.last_restart = Some(Utc::now());
                     s.first_seen = Utc::now();
+                    s.last_restart = Some(s.first_seen);
                     s.restarting = false;
-                    if is_clean_exit {
+                    if clean {
                         s.consecutive_failures = 0;
                     }
                 }
-                tracing::info!(container = %container_name, "Restarted successfully");
-
-                // Continue loop to watch again
+                tracing::info!(container = name, "Restarted successfully");
+                return true;
             }
+            Ok(AutomaticStart::AlreadyRunning) => return true,
+            Ok(AutomaticStart::Cancelled) => return false,
+            Ok(AutomaticStart::Deferred) => Duration::from_secs(1),
             Err(e) => {
-                tracing::error!(
-                    container = %container_name,
-                    err = %e,
-                    "Failed to restart"
-                );
-                ctx.watcher_handles.write().await.remove(&index);
-                return;
+                let mut states = ctx.state.write().await;
+                let Some(s) = states.iter_mut().find(|s| s.index == index) else {
+                    return false;
+                };
+                let cfg = ctx.config.read();
+                let Some(h) = &cfg.headless else { return false };
+                s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+                tracing::error!(container=name, err=%e, failures=s.consecutive_failures, "Failed to restart");
+                if s.consecutive_failures >= h.max_restart_attempts {
+                    s.health = ClientHealth::GivenUp;
+                    s.restarting = false;
+                    return false;
+                }
+                backoff_duration(s.consecutive_failures, h.restart_backoff_cap)
             }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = tokio::time::sleep(delay) => (),
         }
     }
 }
@@ -805,6 +952,20 @@ async fn tail_container_logs(
     }
 
     Ok(String::from_utf8_lossy(&output).to_string())
+}
+
+fn classify_container_state(state: Option<&bollard::models::ContainerState>) -> ContainerStatus {
+    let Some(s) = state else {
+        return ContainerStatus::Unknown;
+    };
+    if s.paused != Some(false) || s.restarting != Some(false) {
+        return ContainerStatus::Unknown;
+    }
+    match (s.status.as_ref().map(|v| v.as_ref()), s.running, s.pid) {
+        (Some("created" | "exited"), Some(false), Some(0)) => ContainerStatus::Stopped,
+        (Some("running"), Some(true), Some(pid)) if pid > 0 => ContainerStatus::Running,
+        _ => ContainerStatus::Unknown,
+    }
 }
 
 pub fn compute_health(
@@ -834,6 +995,9 @@ pub fn backoff_duration(failures: u32, cap: u64) -> Duration {
     let capped = exponential.min(cap);
     Duration::from_secs(capped)
 }
+
+#[cfg(test)]
+mod startup_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -890,8 +1054,16 @@ mod tests {
                         .conn()
                         .execute("DROP TABLE mod_groups", [])
                         .unwrap();
+                    let mut server = crate::headless::exclusions::test_support::OwnedManifest::start_for_supervisor(Arc::new(true.into()),Arc::new(true.into()));
                     let cfg = crate::config::Config {
-                        headless: Some(crate::config::HeadlessConfig::default()),
+                        headless: Some(HeadlessConfig {
+                            clients: vec![Default::default()],
+                            max_restart_attempts: 1,
+                            restart_policy: RestartPolicy::Auto,
+                            ..Default::default()
+                        }),
+                        server_host: Some("127.0.0.1".into()),
+                        server_port: Some(server.port),
                         ..Default::default()
                     };
                     let state =
@@ -907,13 +1079,26 @@ mod tests {
                         cancel_token: cancel.clone(),
                         config: std::sync::Arc::new(parking_lot::RwLock::new(cfg)),
                     };
+                    let err = super::automatic_start(&ctx, 1, "fika-headless-1", &cancel)
+                        .await
+                        .err()
+                        .expect("configured client must reach the invalid policy database");
+                    assert!(
+                        format!("{err:#}").contains("no such table: mod_groups"),
+                        "wrong recovery refusal: {err:#}"
+                    );
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
                         super::exit_watcher_loop(ctx, 1, "fika-headless-1".into(), cancel),
                     )
                     .await
                     .unwrap();
-                    assert_eq!(state.read().await[0].restart_count, 0);
+                    let states = state.read().await;
+                    assert_eq!(states[0].restart_count, 0);
+                    assert_eq!(states[0].consecutive_failures, 1);
+                    assert_eq!(states[0].health, ClientHealth::GivenUp);
+                    assert_eq!(server.request_count(), 0);
+                    server.stop_join().unwrap();
                 },
             );
         }

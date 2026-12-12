@@ -4,6 +4,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- With headless restart policy `auto`, `quma serve` now starts existing configured clients that are stopped when the daemon starts. Failed automatic starts count toward `max_restart_attempts`; waiting for SPT or a busy lifecycle lock does not.
+
 ## [0.7.1] - 2026-12-08
 
 ### Added

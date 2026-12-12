@@ -3,6 +3,7 @@ use crate::{container::ContainerManager, db::Database, dirs::QumaDirs};
 pub(crate) mod creation_intent;
 mod publication;
 pub(crate) use publication::cold::run_matrix as run_cold_creation_matrix;
+pub(crate) use publication::seed as seed_publication;
 pub(crate) use publication::OwnedManifest;
 pub(crate) use publication::{
     run_filtered_matrix, run_manifest_matrix, run_namespace_matrix, run_nested_publication_case,
@@ -1173,7 +1174,39 @@ where
         let mut cold_deleted = false;
         let private_running_control =
             scenario == "diagnostic-publication-owned-publisher-private-running";
+        let startup = scenario.starts_with("diagnostic-publication-startup-");
+        let stale = matches!(
+            scenario.as_str(),
+            "diagnostic-publication-startup-stale" | "diagnostic-publication-startup-scale-zero"
+        );
+        let policy_reload = matches!(
+            scenario.as_str(),
+            "diagnostic-publication-startup-policy-reload"
+                | "diagnostic-publication-startup-converging-exit"
+                | "diagnostic-publication-startup-prep-converge"
+        );
+        let shrink = scenario == "diagnostic-publication-startup-shrink";
+        let mut fail_second_wait = shrink;
+        running |= stale || policy_reload || shrink;
+        let mut pending_waits: Vec<std::os::unix::net::UnixStream> = Vec::new();
+        let mut pending_stats: Option<std::os::unix::net::UnixStream> = None;
         while !stop.load(Ordering::SeqCst) {
+            if (stale || policy_reload || scenario == "diagnostic-publication-startup-clean-exit")
+                && running
+                && !pending_waits.is_empty()
+                && dirs.root.join("release-exit").exists()
+            {
+                std::fs::remove_file(dirs.root.join("release-exit")).unwrap();
+                running = false;
+                for mut waiter in pending_waits.drain(..) {
+                    waiter.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"StatusCode\":0}").unwrap();
+                }
+            }
+            if stale && dirs.root.join("release-stats").exists() {
+                if let Some(mut stats) = pending_stats.take() {
+                    stats.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
             let (mut stream, _) = match listener.accept() {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1232,7 +1265,13 @@ where
                 .unwrap();
             }
             let mut code = 200;
-            let payload = if scenario.starts_with("generation-") && line.contains("/version") {
+            let payload = if shrink && line.contains("/fika-headless-2/json") {
+                serde_json::json!({"Id":"second","Name":"/fika-headless-2","State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"Pid":456}}).to_string()
+            } else if shrink && line.contains("/fika-headless-2/wait") && fail_second_wait {
+                fail_second_wait = false;
+                code = 500;
+                r#"{"message":"controlled wait error"}"#.into()
+            } else if scenario.starts_with("generation-") && line.contains("/version") {
                 // Bound whole convergence before external image/Fika acquisition.
                 "{\"Version\":\"3.0\"}".into()
             } else if scenario.starts_with("generation-") && line.contains("/containers/json") {
@@ -1332,10 +1371,21 @@ where
                     );
                 }
                 response
+            } else if scenario == "diagnostic-publication-startup-unknown"
+                && line.contains("/json")
+                && dirs.root.join("inspect-state.json").exists()
+            {
+                let state: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(dirs.root.join("inspect-state.json")).unwrap(),
+                )
+                .unwrap();
+                serde_json::json!({"Id":"owned-id", "Name":"/fika-headless-1", "State":state})
+                    .to_string()
             } else if line.contains("/json") {
                 inspects += 1;
                 if scenario.starts_with("diagnostic-")
                     && !private_running_control
+                    && !startup
                     && inspects == if diagnostic_running { 2 } else { 3 }
                 {
                     barrier_entered.send(()).unwrap();
@@ -1455,6 +1505,7 @@ where
                                     || scenario.starts_with("diagnostic-publication-filtered-")
                                     || scenario.starts_with("diagnostic-publication-namespace-")
                                     || scenario.starts_with("diagnostic-publication-ownership-")
+                                    || scenario == "diagnostic-publication-startup-clean-exit"
                                     || scenario == "diagnostic-publication-nested-owned")
                                     && starts == 2)),
                         "publication must start original exited bound client"
@@ -1595,13 +1646,36 @@ where
                     *record_cold_stop.lock().unwrap() =
                         Some(publication::cold::protected_without_fika(&dirs));
                 }
+                code = if startup && !running { 304 } else { 204 };
                 running = false;
-                code = 204;
                 String::new()
-            } else if line.contains("/wait") {
-                if tick_running {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+            } else if stale
+                && line.contains("/stats")
+                && dirs.root.join("hold-stats").exists()
+                && !dirs.root.join("release-stats").exists()
+            {
+                pending_stats = Some(stream);
+                std::fs::write(dirs.root.join("stats-parked"), b"").unwrap();
+                continue;
+            } else if scenario == "diagnostic-publication-startup-converging-exit"
+                && !running
+                && line.contains("/wait")
+            {
+                std::fs::write(dirs.root.join("repeated-stopped-wait"), b"").unwrap();
+                pending_waits.push(stream);
+                continue;
+            } else if (startup || tick_running) && running && line.contains("/wait") {
+                // A running container cannot emit an exit while its inspect response
+                // still reports running. Keep handling control requests until it exits.
+                pending_waits.push(stream);
+                if scenario == "diagnostic-publication-startup-competing" {
+                    std::fs::write(dirs.root.join("watching-competitor"), b"").unwrap();
                 }
+                if policy_reload {
+                    std::fs::write(dirs.root.join("wait-pending"), b"").unwrap();
+                }
+                continue;
+            } else if line.contains("/wait") {
                 if scenario == "crash" {
                     "{\"StatusCode\":1,\"Error\":{\"Message\":\"crash\"}}".into()
                 } else {
@@ -1622,7 +1696,13 @@ where
         }
     });
     let before_check = diagnostic.then(|| diagnostic_snapshot(&dirs.root));
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    if case == "diagnostic-publication-startup-env-manual" {
+        command.env("QUMA_HEADLESS_RESTART_POLICY", "manual");
+    } else if case.starts_with("diagnostic-publication-startup-") {
+        command.env_remove("QUMA_HEADLESS_RESTART_POLICY");
+    }
+    let mut child = command
         .args(["--exact", name, "--nocapture"])
         .env("QUMA_TASK2_ROOT", tmp.path())
         .env("QUMA_TASK2_CASE", &child_case)
@@ -2130,9 +2210,74 @@ where
                 .output
                 .as_ref()
                 .is_some_and(|o| o.status.success()),
-            "inner publication failure"
+            "inner publication failure: {errors}"
         );
-        if case.starts_with("diagnostic-publication-owned-") {
+        if case == "diagnostic-publication-startup-shrink" {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|s| s.contains("/fika-headless-1/wait"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|s| s.contains("/fika-headless-2/wait"))
+                    .count(),
+                2
+            );
+            assert!(!trace
+                .iter()
+                .any(|s| s.contains("/start") || s.contains("/stop")));
+            assert!(output.contains("SHRINK_OWNERS_OBSERVED"));
+        } else if case.starts_with("diagnostic-publication-startup-deferred-") {
+            assert!(output.contains("DEFERRED_OWNER_RETIRED"));
+            assert!(!trace.iter().any(|s| s.contains("/start")));
+            assert_eq!(
+                trace.iter().filter(|s| s.contains("/stop")).count(),
+                usize::from(case.ends_with("-stop"))
+            );
+        } else if case.starts_with("diagnostic-publication-startup-prestart-") {
+            assert!(output.contains("PRESTART_RECHECK_OBSERVED"));
+            assert!(!trace.iter().any(|s| s.contains("/start")));
+        } else if case == "diagnostic-publication-startup-cancel-owner" {
+            assert!(!trace.iter().any(|s| s.contains("/start")));
+            assert!(output.contains("CANCEL_OWNER_OBSERVED"));
+        } else if case == "diagnostic-publication-startup-env-manual" {
+            assert!(trace.iter().all(|s| s.contains("/json")));
+            assert!(output.contains("MANUAL_POLICY_OBSERVED"));
+        } else if case == "diagnostic-publication-startup-scale-zero" {
+            assert!(trace
+                .iter()
+                .all(|s| !s.contains("/start") && !s.contains("/wait")));
+            assert!(output.contains("INFLIGHT_SCALE_OBSERVED"));
+        } else if case == "diagnostic-publication-startup-stale" {
+            assert!(!trace.iter().any(|s| s.contains("/start")));
+            assert!(output.contains("STALE_TICK_OBSERVED"));
+        } else if case == "diagnostic-publication-startup-fail-budget" {
+            assert!(!trace.iter().any(|s| s.contains("/start")));
+            assert!(output.contains("STARTUP_BUDGET_OBSERVED"));
+        } else if case == "diagnostic-publication-startup-auto"
+            || case == "diagnostic-publication-startup-manual-stop"
+            || case == "diagnostic-publication-startup-clean-exit"
+            || case == "diagnostic-publication-startup-unknown"
+            || case == "diagnostic-publication-startup-policy-reload"
+            || case == "diagnostic-publication-startup-converging-exit"
+            || case == "diagnostic-publication-startup-prep-converge"
+            || case == "diagnostic-publication-startup-competing"
+            || case.starts_with("diagnostic-publication-startup-busy-")
+        {
+            assert_eq!(
+                trace.iter().filter(|s| s.contains("/stop")).count(),
+                usize::from(case.ends_with("manual-stop"))
+            );
+            assert_eq!(
+                trace.iter().filter(|s| s.contains("/start")).count(),
+                if case.ends_with("clean-exit") { 2 } else { 1 }
+            );
+            assert!(output.contains("STARTUP_AUTO_OBSERVED"));
+        } else if case.starts_with("diagnostic-publication-owned-") {
             publication::assert_owned_trace(case, &trace);
         } else if cold {
             publication::cold::assert_child(case, &output, &trace);
