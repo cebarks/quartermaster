@@ -659,6 +659,10 @@ fn project(
             result.availability.insert(path, Availability::Exclude);
             continue;
         }
+        anyhow::ensure!(
+            kind != Role::Managed || tracked.is_some(),
+            "Managed source requires a current tracked claim"
+        );
         let Some((layer, file)) = layers.read_exact_source(&path, true)? else {
             result
                 .availability
