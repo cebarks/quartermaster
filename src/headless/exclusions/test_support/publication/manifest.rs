@@ -130,6 +130,297 @@ pub(crate) fn run_manifest_matrix(test_name: &'static str) {
     );
 }
 
+pub(super) struct B1Publication {
+    _root: tempfile::TempDir,
+    pub(super) dirs: crate::dirs::QumaDirs,
+    pub(super) db: parking_lot::Mutex<crate::db::Database>,
+    pub(super) https: OwnedManifest,
+    _docker: wiremock::MockServer,
+    manager: crate::container::ContainerManager,
+    spt: crate::spt::server::SptClient,
+}
+
+impl B1Publication {
+    pub(super) async fn new(runtime: &str) -> Self {
+        use std::sync::{atomic::AtomicBool, Arc};
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().to_owned());
+        std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
+        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let https = OwnedManifest::start_for_supervisor(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        https.set_body("[]");
+        let docker = MockServer::start().await;
+        Mock::given(method("GET")).and(path_regex(r"/containers/configured-server/json$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Running":true,"StartedAt":"2026-12-13T10:00:00Z"}})))
+            .mount(&docker).await;
+        let manager = crate::container::ContainerManager::with_test_connection(
+            bollard::Docker::connect_with_http(&docker.uri(), 10, bollard::API_DEFAULT_VERSION)
+                .unwrap(),
+            Arc::default(),
+            Arc::default(),
+        );
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", https.port).unwrap();
+        Self {
+            _root: root,
+            dirs,
+            db,
+            https,
+            _docker: docker,
+            manager,
+            spt,
+        }
+    }
+
+    pub(super) fn facts(&self) -> crate::headless::provisioning::inventory::Facts {
+        crate::headless::provisioning::inventory::Facts::load(&self.db.lock()).unwrap()
+    }
+
+    pub(super) fn source(&self) -> crate::headless::provisioning::inventory::Source<'_> {
+        crate::headless::provisioning::inventory::Source {
+            dirs: &self.dirs,
+            db: &self.db,
+            spt: &self.spt,
+            server_container: Some("configured-server"),
+            manager: &self.manager,
+        }
+    }
+
+    pub(super) fn write(&self, name: &str, bytes: &[u8]) {
+        let target = self.dirs.spt_server.join(name);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, bytes).unwrap();
+    }
+
+    pub(super) fn snapshot(
+        &self,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, (u32, Vec<u8>)> {
+        let mut out = std::collections::BTreeMap::new();
+        super::snapshot(&self.dirs.root, &self.dirs.root, &mut out);
+        out
+    }
+
+    fn fresh(&self, runtime: &str) {
+        for key in ["nested/A.bundle", "nested/B.bundle"] {
+            self.write(&format!("{runtime}/user/mods/Fresh/bundles/{key}"), b"abc");
+        }
+        self.write(
+            &format!("{runtime}/user/mods/Fresh/bundles.json"),
+            br#"{"manifest":[{"key":"nested/A.bundle"},{"key":"nested/B.bundle"}]}"#,
+        );
+        self.write("BepInEx/plugins/Unrelated.dll", b"plugin");
+    }
+}
+
+impl Drop for B1Publication {
+    fn drop(&mut self) {
+        self.https.stop_join().unwrap();
+    }
+}
+
+const B1_SUBSET: &str =
+    r#"[{"ModPath":"user/mods/Fresh","FileName":"nested/A.bundle","Crc":891568578,"Size":3}]"#;
+const B1_FULL: &str = r#"[{"ModPath":"user/mods/Fresh","FileName":"nested/A.bundle","Crc":891568578,"Size":3},{"ModPath":"user/mods/Fresh","FileName":"nested/B.bundle","Crc":891568578,"Size":3}]"#;
+
+#[tokio::test]
+async fn b1_input_fresh_subset() {
+    use crate::headless::provisioning::inventory::observe;
+    let f = B1Publication::new("SPT_Runtime").await;
+    f.fresh("SPT_Runtime");
+    f.https.set_body(B1_SUBSET);
+    let before = f.snapshot();
+    let observation = observe(&f.source(), f.facts()).await.unwrap();
+    let live_reads = f.https.requests.load(Ordering::SeqCst);
+    assert_eq!(live_reads, 2);
+    assert_eq!(observation.missing_keys, ["nested/B.bundle"]);
+    assert!(!observation.complete);
+    assert!(observation
+        .inventory
+        .files
+        .contains_key(std::path::Path::new("BepInEx/plugins/Unrelated.dll")));
+    let after = f.snapshot();
+    let private_writes = after
+        .iter()
+        .filter(|(path, value)| before.get(*path) != Some(*value))
+        .count();
+    let requests = f._docker.received_requests().await.unwrap();
+    let starts = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/start"))
+        .count();
+    assert_eq!((private_writes, starts), (0, 0));
+    assert_eq!(after, before);
+    assert!(requests.iter().all(|request| request.method == "GET"
+        && request
+            .url
+            .path()
+            .ends_with("/containers/configured-server/json")));
+}
+
+#[tokio::test]
+async fn b1_input_full_and_empty_controls_both_layouts() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        let f = B1Publication::new(runtime).await;
+        f.write(
+            &format!("{runtime}/user/mods/Empty/bundles.json"),
+            br#"{"manifest":[]}"#,
+        );
+        let empty = observe(&f.source(), f.facts()).await.unwrap();
+        let genuinely_empty_control_accepted = empty.complete && empty.inventory.files.is_empty();
+        assert!(
+            !empty.launch_eligible,
+            "completeness is not launch eligibility"
+        );
+        f.fresh(runtime);
+        f.https.set_body(B1_FULL);
+        f.write("BepInEx/config/default.cfg", b"seed only");
+        f.write("BepInEx/plugins/resources/payload.dat", b"resource");
+        let before = f.snapshot();
+        let full = observe(&f.source(), f.facts()).await.unwrap();
+        let full_control_accepted = full.complete;
+        assert!(full_control_accepted && genuinely_empty_control_accepted);
+        assert!(full
+            .inventory
+            .files
+            .contains_key(std::path::Path::new(&format!(
+                "{runtime}/user/cache/bundles/352441C2/nested/B.bundle"
+            ))));
+        assert!(!full
+            .inventory
+            .files
+            .contains_key(std::path::Path::new("BepInEx/config/default.cfg")));
+        assert_eq!(full.defaults.len(), 1);
+        assert!(full.inventory.files.contains_key(std::path::Path::new(
+            "BepInEx/plugins/resources/payload.dat"
+        )));
+        assert_eq!(f.snapshot(), before);
+    }
+}
+
+#[tokio::test]
+async fn b1_input_server_bundles_ignore_client_group_exclusion() {
+    use crate::headless::provisioning::inventory::{observe, Availability};
+    let f = B1Publication::new("SPT_Runtime").await;
+    f.fresh("SPT_Runtime");
+    f.https.set_body(B1_FULL);
+    {
+        let db = f.db.lock();
+        let id = db
+            .insert_mod(None, None, "Fresh", None, "1", "local", None, None)
+            .unwrap();
+        let group = db
+            .insert_group("Excluded", "excluded", "optional", true)
+            .unwrap();
+        db.set_mod_group(id, Some(group)).unwrap();
+        for path in [
+            "BepInEx/plugins/Unrelated.dll",
+            "SPT_Runtime/user/mods/Fresh/bundles.json",
+            "SPT_Runtime/user/mods/Fresh/bundles/nested/A.bundle",
+            "SPT_Runtime/user/mods/Fresh/bundles/nested/B.bundle",
+        ] {
+            let bytes = std::fs::read(f.dirs.spt_server.join(path)).unwrap();
+            let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes));
+            db.insert_file(id, path, Some(&hash), Some(bytes.len() as i64))
+                .unwrap();
+        }
+    }
+    let observed = observe(&f.source(), f.facts()).await.unwrap();
+    assert!(observed.complete);
+    assert_eq!(observed.declarations.len(), 2);
+    assert_eq!(observed.inventory.files.len(), 2);
+    assert_eq!(
+        observed.availability[std::path::Path::new("BepInEx/plugins/Unrelated.dll")],
+        Availability::Exclude
+    );
+}
+
+#[tokio::test]
+async fn b1_input_namespace_root_alias() {
+    use crate::headless::provisioning::inventory::observe;
+    for alias in [
+        "bepinex/plugins/A.dll",
+        "BepInEx/Plugins/A.dll",
+        "SPT_Runtime/user/Mods/A/bundles.json",
+    ] {
+        let f = B1Publication::new("SPT_Runtime").await;
+        f.write(alias, b"unrecognized alias");
+        assert!(
+            observe(&f.source(), f.facts()).await.is_err(),
+            "aliased publication namespace was silently omitted: {alias}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn b1_input_declaration_and_response_refusals() {
+    use crate::headless::provisioning::inventory::observe;
+    for case in [
+        "extra-only",
+        "wrong-crc",
+        "wrong-size",
+        "malformed",
+        "over-limit",
+        "global-conflict",
+        "key-alias",
+        "mod-alias",
+        "mask",
+        "changed-response",
+    ] {
+        let f = B1Publication::new("SPT_Runtime").await;
+        f.fresh("SPT_Runtime");
+        f.https.set_body(B1_FULL);
+        match case {
+            "extra-only" => f.https.set_body(r#"[{"ModPath":"user/mods/Fresh","FileName":"nested/C.bundle","Crc":891568578,"Size":3}]"#),
+            "wrong-crc" => f.https.set_body(r#"[{"ModPath":"user/mods/Fresh","FileName":"nested/A.bundle","Crc":891568579,"Size":3}]"#),
+            "wrong-size" => f.https.set_body(r#"[{"ModPath":"user/mods/Fresh","FileName":"nested/A.bundle","Crc":891568578,"Size":4}]"#),
+            "malformed" => f.write("SPT_Runtime/user/mods/Fresh/bundles.json", b"{invalid"),
+            "over-limit" => f.write("SPT_Runtime/user/mods/Fresh/bundles.json", &vec![b' '; 8 * 1024 * 1024 + 1]),
+            "global-conflict" | "mod-alias" => {
+                let directory = if case == "mod-alias" { "fresh" } else { "Other" };
+                f.write(&format!("SPT_Runtime/user/mods/{directory}/bundles.json"), br#"{"manifest":[{"key":"nested/A.bundle"}]}"#);
+                f.write(&format!("SPT_Runtime/user/mods/{directory}/bundles/nested/A.bundle"), b"other");
+            }
+            "key-alias" => f.write("SPT_Runtime/user/mods/Fresh/bundles.json", br#"{"manifest":[{"key":"nested/A.bundle"},{"key":"nested/a.bundle"}]}"#),
+            "mask" => {
+                let path = f.dirs.mod_overlay().join("SPT_Runtime/user/mods/Fresh/.wh.bundles.json");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"").unwrap();
+            }
+            "changed-response" => f.https.set_second_body(B1_SUBSET),
+            _ => unreachable!(),
+        }
+        let before = f.snapshot();
+        let observed = observe(&f.source(), f.facts()).await;
+        let expected_error = match case {
+            "malformed" => Some("invalid bundle declaration"),
+            "over-limit" => Some("exceeds metadata limit"),
+            "global-conflict" => Some("conflicting global bundle key"),
+            "key-alias" => Some("duplicate or aliased declared bundle key"),
+            "mod-alias" => Some("aliased bundle declarations"),
+            "mask" => Some("deleted in an installation layer"),
+            _ => None,
+        };
+        match (observed, expected_error) {
+            (Ok(observation), None) => {
+                assert!(!observation.complete, "{case} admitted incomplete input")
+            }
+            (Err(error), Some(context)) => {
+                assert!(format!("{error:#}").contains(context), "{case}: {error:#}")
+            }
+            (Err(error), None) => panic!("{case}: unexpected observation error: {error:#}"),
+            (Ok(_), Some(context)) => panic!("{case}: missing refusal {context}"),
+        }
+        assert_eq!(f.snapshot(), before, "{case}");
+    }
+}
+
 async fn run_case(f: super::super::Fixture, case: CaseSpec) {
     assert_eq!(
         std::env::var("QUMA_TASK2_CASE").unwrap(),

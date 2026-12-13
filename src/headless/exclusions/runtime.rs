@@ -881,6 +881,37 @@ pub async fn check_preparation_client(
     Ok(report)
 }
 
+/// Full read-only diagnostic uses publication-wide evidence, not the legacy
+/// per-client manifest inventory. Actual start/preparation adapters are unchanged.
+pub(crate) async fn check_publication_client(
+    src: &crate::headless::provisioning::inventory::Source<'_>,
+    facts: crate::headless::provisioning::inventory::Facts,
+    client: u32,
+) -> Result<crate::headless::provisioning::PreparationReport> {
+    use crate::headless::provisioning::{check_private_client, inventory, VerificationMode};
+    let before = inspect_check_client(src.manager, src.dirs, client).await?;
+    if !before.running && before != inspect_stopped_client(src.manager, src.dirs, client).await? {
+        bail!("headless context changed before full publication check");
+    }
+    let generation = super::reconcile::diagnostic_generation(src.dirs, client)?;
+    let policy = facts.policy()?;
+    let observation = inventory::observe(src, facts).await?;
+    let diagnosis = crate::headless::provisioning::PublicationDiagnosis::from(&observation);
+    let inventory = observation.diagnostic_inventory();
+    let dirs = src.dirs.clone();
+    let mut report = tokio::task::spawn_blocking(move || {
+        check_private_client(&dirs, &policy, client, &inventory, VerificationMode::Full)
+    })
+    .await??;
+    if before != inspect_check_client(src.manager, src.dirs, client).await?
+        || generation != super::reconcile::diagnostic_generation(src.dirs, client)?
+    {
+        bail!("headless context changed during full publication check");
+    }
+    report.publication = Some(diagnosis);
+    Ok(report)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
