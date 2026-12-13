@@ -386,6 +386,33 @@ async fn b1_fix_history_suppression() {
 }
 
 #[tokio::test]
+async fn b1_fix_historical_managed_requires_current_owner() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for (case, bytes) in [("unchanged", b"original"), ("replacement", b"replaced")] {
+            let f = manifest::B1Publication::new(runtime).await;
+            let source = Path::new("EscapeFromTarkov_Data/Managed/Dep.dll");
+            f.write(source.to_str().unwrap(), bytes);
+            let mut facts = f.facts();
+            facts.previous.insert(
+                source.to_owned(),
+                format!("{:x}", sha2::Sha256::digest(b"original")),
+            );
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert!(
+                result.is_err(),
+                "{runtime} {case}: historical Managed source without a current owner was admitted"
+            );
+            if let Ok(observation) = result {
+                assert!(!observation.inventory.files.contains_key(source));
+            }
+            assert_eq!(f.snapshot(), before, "{runtime} {case}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn b1_fix_history_inconsistent_disabled() {
     use crate::headless::provisioning::inventory::observe;
     let f = manifest::B1Publication::new("SPT_Runtime").await;
