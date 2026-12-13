@@ -131,6 +131,10 @@ Addon-only legacy disabled-file migration is enabled only during guarded web/ser
 
 Interrupted-update recovery and necessary legacy disabled-file migration run before auto-start and before the dashboard accepts requests, using the same runtime safety checks and transition ownership. If recovery is busy, container state is active/unknown, or preparation/unmount fails, startup reports the blocker and keeps pending markers and staging for retry. Safely stop the managed server (or stop and explicitly unmount an unmanaged runtime), resolve any inspection/unmount error, then retry `quma serve`. Auto-start never bypasses recovery or a required mount failure. With no pending repair or migration, starting the dashboard does not stop or unmount a running server. Unowned staging directories are left in place because another CLI process may still be downloading; retain recovery evidence and remove abandoned staging only after confirming no process needs it.
 
+### SQLite maintenance and recovery
+
+**Do not roll back to v0.6.0 for a database-corruption incident:** it lacks the SQLite descriptor-lifetime fix shipped in v0.7.0/v0.7.1. The fix prevents that lock-loss mechanism but does not repair existing damage. Quma's full file backup is not a backup of `quartermaster.db`. See [SQLite maintenance, evidence preservation and recovery boundaries](docs/sqlite-recovery.md) before opening a suspect database or restarting services.
+
 ### Headless mod exclusions
 
 With `[headless] restart_policy = "auto"`, a new Quma session starts existing configured clients once SPT’s loaded-mod endpoint is ready. A successful Quma Stop keeps a client stopped for the rest of that daemon session unless you explicitly start it. Use `manual` to opt out across daemon restarts. This policy does not enable SPT server auto-start or change the container engine’s restart policy.

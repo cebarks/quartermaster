@@ -30,6 +30,10 @@ Publisher startup checks the current process's MAIN and SHM locks after opening 
 
 This is an observation, not lock repair or an integrity check. Investigate a missing-lock error before using external SQLite clients against the live database. A healthy event does not establish that previously damaged data is sound. The descriptor total is an operational resource signal, not a parallel-test delta or a hard cap.
 
+## Operator guidance and the Python model
+
+See [SQLite maintenance and recovery](sqlite-recovery.md) for unsafe rollback targets, explicit maintenance-connection closure, consistent evidence preservation and isolated analysis. The disposable Python backup-peer model requires a healthy control and verified pre-peer-close lock loss; downstream unlink observations are separately reported. It is not a replacement for the native production-opener regressions below, an exact deployed-binary test, or an integrity verdict.
+
 ## Regression and review checklist
 
 - The primary writer and the production opener must share a process; a normal commit/close peer must be in a different process. Moving the primary writer to the child prevents the opener from canceling its locks and masks this defect.
