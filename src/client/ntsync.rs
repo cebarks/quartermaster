@@ -70,7 +70,11 @@ impl fmt::Display for DeviceId {
 enum Mapping<'a> {
     /// The payload carries no device list at all, so nothing is known.
     Unknown,
-    /// A device list is present and it has no NTSync entry.
+    /// The device list is present but empty. Rootless Podman reports `[]` for a container
+    /// that genuinely has a device mapped and for one that has none, so this shape carries
+    /// no information either way.
+    Inconclusive,
+    /// A populated device list is present and it has no NTSync entry.
     Absent,
     /// A device list is present and it has an NTSync entry.
     Present(&'a DeviceMapping),
@@ -107,6 +111,9 @@ fn ntsync_mapping(inspect: &ContainerInspectResponse) -> Mapping<'_> {
     else {
         return Mapping::Unknown;
     };
+    if devices.is_empty() {
+        return Mapping::Inconclusive;
+    }
     match devices
         .iter()
         .find(|device| device.path_in_container.as_deref() == Some(CONTAINER_PATH))
@@ -145,6 +152,12 @@ pub fn drift_with(
         Mapping::Unknown => {
             tracing::debug!(
                 "container inspection carried no device list; cannot verify {CONTAINER_PATH} mapping"
+            );
+            None
+        }
+        Mapping::Inconclusive => {
+            tracing::debug!(
+                "container inspection reported an empty device list, which does not distinguish a mapped {CONTAINER_PATH} from an unmapped one"
             );
             None
         }
@@ -300,11 +313,25 @@ mod tests {
 
     #[test]
     fn missing_mapping_is_drift_when_host_provides_device() {
-        let inspect = inspect_with(serde_json::json!([]));
+        // Only a populated list that omits NTSync proves the runtime reports devices at all.
+        let inspect = inspect_with(serde_json::json!([
+            {"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/fuse"}
+        ]));
         assert_eq!(
             drift_with(&inspect, true, Some(NTSYNC), resolver),
             Some(Drift::Missing)
         );
+    }
+
+    #[test]
+    fn empty_device_list_is_inconclusive_not_missing() {
+        // Captured on rootless Podman 5.8.11: a container created with
+        // `--device /dev/null:/dev/ntsync` and one created with no device both inspect as
+        // `"Devices": []`, even though the first really does have the node inside it.
+        // Treating that as a missing mapping would recreate healthy clients forever.
+        let inspect = inspect_with(serde_json::json!([]));
+        assert_eq!(drift_with(&inspect, true, Some(NTSYNC), resolver), None);
+        assert_eq!(drift_with(&inspect, false, Some(NTSYNC), resolver), None);
     }
 
     #[test]
@@ -318,7 +345,9 @@ mod tests {
 
     #[test]
     fn absent_device_and_absent_mapping_agree() {
-        let inspect = inspect_with(serde_json::json!([]));
+        let inspect = inspect_with(serde_json::json!([
+            {"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/fuse"}
+        ]));
         assert_eq!(drift_with(&inspect, true, None, resolver), None);
     }
 
@@ -358,7 +387,9 @@ mod tests {
 
     #[test]
     fn disabled_config_without_mapping_is_clean() {
-        let inspect = inspect_with(serde_json::json!([]));
+        let inspect = inspect_with(serde_json::json!([
+            {"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/fuse"}
+        ]));
         assert_eq!(drift_with(&inspect, false, Some(NTSYNC), resolver), None);
     }
 
