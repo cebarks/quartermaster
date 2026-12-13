@@ -150,7 +150,10 @@ pub async fn players_partial(
     let (players, available) = match state.fika_client.as_ref() {
         Some(client) => match client.presence().await {
             Ok(p) => (p, true),
-            Err(_) => (vec![], false),
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to fetch Fika player presence");
+                (vec![], false)
+            }
         },
         None => (vec![], false),
     };

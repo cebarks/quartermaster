@@ -1,7 +1,162 @@
 mod common;
 
 use actix_web::http::StatusCode;
-use common::TestAppBuilder;
+use common::{TestApp, TestAppBuilder};
+use serde_json::json;
+use spt_quartermaster::client::{ClientHealth, ClientState, ContainerStatus};
+use spt_quartermaster::fika::client::FikaClient;
+use spt_quartermaster::spt::headless::EHeadlessStatus;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+async fn start_raid_app(role: &str, response: ResponseTemplate, expected_calls: u64) -> TestApp {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/fika/raid/headless/start"))
+        .and(header("requestcompressed", "0"))
+        .and(header("responsecompressed", "0"))
+        .respond_with(response)
+        .expect(expected_calls)
+        .mount(&server)
+        .await;
+
+    let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+    let mut app = TestAppBuilder::new()
+        .with_user("testuser", "password", role)
+        .with_fika_client(client)
+        .with_mock_server(server)
+        .with_headless_service()
+        .build()
+        .await;
+    let states = app.app_state.headless_service().unwrap().client_states();
+    states.write().await.push(ClientState {
+        index: 1,
+        container_name: "fika-headless-1".into(),
+        container_status: ContainerStatus::Running,
+        fika_status: Some(EHeadlessStatus::Ready),
+        players: vec![],
+        cpu_percent: None,
+        memory_mb: None,
+        restart_count: 0,
+        last_restart: None,
+        health: ClientHealth::Healthy,
+        restarting: false,
+        consecutive_failures: 0,
+        first_seen: chrono::Utc::now(),
+        manually_stopped: false,
+        profile_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
+        prev_fika_status: None,
+    });
+    app.login_as("testuser", "password").await;
+    app
+}
+
+#[actix_web::test]
+async fn start_raid_shows_wrapped_fika_rejection_instead_of_success() {
+    let mut app = start_raid_app(
+        "admin",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Result": {"matchId": null, "error": "This headless client is not available."},
+            "Id": 1,
+            "Status": 5,
+            "IsCanceled": false,
+            "IsCompleted": true,
+            "IsCompletedSuccessfully": true,
+            "CreationOptions": 0,
+            "IsFaulted": false
+        })),
+        1,
+    )
+    .await;
+    let csrf = app.csrf_token_from("/quma/headless/1").await;
+
+    let response = app
+        .post_form(
+            "/quma/headless/1/start-raid",
+            &format!("csrf_token={csrf}&location_id=bigmap&time=1"),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers().get("Location").unwrap(),
+        "/quma/headless/1"
+    );
+
+    let response = app.get("/quma/headless/1").await;
+    let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    assert!(
+        html.contains("This headless client is not available."),
+        "{html}"
+    );
+    assert!(!html.contains("Raid started on client"), "{html}");
+    assert!(!html.contains("Raid start requested on client"), "{html}");
+}
+
+#[actix_web::test]
+async fn start_raid_reports_request_acceptance_without_claiming_raid_loaded() {
+    let direct = json!({"matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null});
+    for body in [
+        direct.clone(),
+        json!({
+            "Result": direct,
+            "Id": 1,
+            "Status": 5,
+            "IsCanceled": false,
+            "IsCompleted": true,
+            "IsCompletedSuccessfully": true,
+            "CreationOptions": 0,
+            "IsFaulted": false
+        }),
+    ] {
+        let mut app =
+            start_raid_app("admin", ResponseTemplate::new(200).set_body_json(body), 1).await;
+        let csrf = app.csrf_token_from("/quma/headless/1").await;
+
+        let response = app
+            .post_form(
+                "/quma/headless/1/start-raid",
+                &format!("csrf_token={csrf}&location_id=bigmap&time=1"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = app.get("/quma/headless/1").await;
+        let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+        assert!(html.contains("Raid start requested on client 1"), "{html}");
+        assert!(!html.contains("Raid started on client"), "{html}");
+        let states = app.app_state.headless_service().unwrap().client_states();
+        assert_eq!(
+            states.read().await[0].fika_status,
+            Some(EHeadlessStatus::Ready)
+        );
+    }
+}
+
+#[actix_web::test]
+async fn start_raid_preserves_permission_and_csrf_checks_before_contacting_fika() {
+    for (role, valid_csrf) in [("player", true), ("admin", false)] {
+        let mut app = start_raid_app(
+            role,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "matchId": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "error": null
+            })),
+            0,
+        )
+        .await;
+        let csrf = if valid_csrf {
+            app.csrf_token_from("/quma/").await
+        } else {
+            "invalid-token".into()
+        };
+        let response = app
+            .post_form(
+                "/quma/headless/1/start-raid",
+                &format!("csrf_token={csrf}&location_id=bigmap&time=1"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
 
 #[actix_web::test]
 async fn headless_list_requires_auth() {

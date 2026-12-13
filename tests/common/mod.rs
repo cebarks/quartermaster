@@ -29,6 +29,7 @@ pub struct TestAppBuilder {
     proxy_auth: bool,
     nested_layout: bool,
     headless_service: bool,
+    fika_client: Option<Arc<spt_quartermaster::fika::client::FikaClient>>,
 }
 
 impl TestAppBuilder {
@@ -43,6 +44,7 @@ impl TestAppBuilder {
             proxy_auth: false,
             nested_layout: false,
             headless_service: false,
+            fika_client: None,
         }
     }
 
@@ -76,6 +78,13 @@ impl TestAppBuilder {
     /// Use a pre-configured mock server (instead of creating a new one).
     pub fn with_mock_server(mut self, server: wiremock::MockServer) -> Self {
         self.mock_server = Some(server);
+        self
+    }
+
+    /// Inject the real Fika client pointed at a mock HTTP backend.
+    #[allow(dead_code)] // Only Fika-specific integration targets opt in.
+    pub fn with_fika_client(mut self, client: spt_quartermaster::fika::client::FikaClient) -> Self {
+        self.fika_client = Some(Arc::new(client));
         self
     }
 
@@ -225,7 +234,7 @@ impl TestAppBuilder {
                 db_arc.clone(),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 states,
-                None,
+                self.fika_client.clone(),
                 Arc::new(parking_lot::Mutex::new(())),
                 forge.clone(),
                 events_tx.clone(),
@@ -250,8 +259,8 @@ impl TestAppBuilder {
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
             container_mgr,
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fika_installed: false,
-            fika_client: None,
+            fika_installed: self.fika_client.is_some(),
+            fika_client: self.fika_client,
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
             headless_service,
             fika_items: Arc::new(parking_lot::Mutex::new(None)),

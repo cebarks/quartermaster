@@ -10,6 +10,8 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Restore dashboard online-player presence with current Fika responses, which omit profile IDs. Only show per-player messaging when an explicit player identity is available.
+- Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Surface rejected, malformed, or failed HTTP requests instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
 - With headless restart policy `auto`, `quma serve` now starts existing configured clients that are stopped when the daemon starts. Failed automatic starts count toward `max_restart_attempts`; waiting for SPT or a busy lifecycle lock does not.
 
 ## [0.7.1] - 2026-12-08
