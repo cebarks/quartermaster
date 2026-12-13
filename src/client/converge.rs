@@ -36,7 +36,13 @@ pub struct ConvergeContext<'a> {
     pub forge: &'a ForgeClient,
     pub converging: &'a Arc<AtomicBool>,
     pub db: &'a Arc<Mutex<crate::db::Database>>,
+    /// Supervisor's per-client state when convergence runs inside the daemon. Automatic
+    /// repair consults it so an operator's explicit stop is not silently undone.
+    pub client_states: Option<ClientStates>,
 }
+
+/// Shared supervisor view of client state.
+pub type ClientStates = Arc<tokio::sync::RwLock<Vec<crate::client::ClientState>>>;
 
 /// Label key for marking containers as managed by quartermaster
 pub const MANAGED_BY_LABEL: &str = "quma.managed-by";
@@ -1142,6 +1148,20 @@ pub(crate) async fn converge_locked(
             })
             .filter(|s| !s.is_empty());
 
+        // Repair is destructive, and a stale device mapping is not urgent: unlike a NUMA
+        // config change it can appear by itself, so it can also wait for a moment when
+        // nobody is losing anything.
+        if ntsync_drift.is_some() && !numa_drift {
+            if operator_stopped(ctx.client_states.as_ref(), i).await {
+                info!("Client {i}: deferring repair ({reason}) — client was stopped manually");
+                continue;
+            }
+            if client_in_raid(ctx.spt_client, profile_id.as_deref()).await {
+                info!("Client {i}: deferring repair ({reason}) — client is in a live raid");
+                continue;
+            }
+        }
+
         let topology = &topology;
         let fika_version = fika_version.as_deref();
         let policy_guard = policy_guards[(i - 1) as usize].clone();
@@ -1263,6 +1283,34 @@ async fn restart_running_clients(
             errors.len(),
             errors.join("; ")
         )
+    }
+}
+
+/// True when the operator explicitly stopped this client, so automatic repair must not
+/// bring it back unasked.
+async fn operator_stopped(states: Option<&ClientStates>, index: u32) -> bool {
+    let Some(states) = states else {
+        return false;
+    };
+    states
+        .read()
+        .await
+        .iter()
+        .any(|state| state.index == index && state.manually_stopped)
+}
+
+/// True when this client's profile is in a live raid, so replacing the container would
+/// disconnect players.
+async fn client_in_raid(spt_client: &SptClient, profile_id: Option<&str>) -> bool {
+    let Some(profile_id) = profile_id else {
+        return false;
+    };
+    match spt_client.headless_clients().await {
+        Ok(resp) => resp.headlesses.get(profile_id).is_some_and(|info| {
+            matches!(info.state, crate::spt::headless::EHeadlessStatus::InRaid)
+        }),
+        // An unreachable server cannot be hosting a raid.
+        Err(_) => false,
     }
 }
 
@@ -1771,6 +1819,7 @@ pub(crate) mod tests {
             forge: &forge,
             converging: &flag,
             db,
+            client_states: None,
         };
         super::create_client_container(
             &ctx,
@@ -1805,6 +1854,7 @@ pub(crate) mod tests {
             forge: &forge,
             converging: &flag,
             db: &f.db,
+            client_states: None,
         };
         super::create_client_container(
             &ctx,
@@ -2002,6 +2052,7 @@ pub(crate) mod tests {
                     let ctx = super::ConvergeContext {
                         container_mgr: &f.manager, headless_config: &hc, config: &config,
                         dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                        client_states: None,
                     };
                     let scaling = std::env::var("QUMA_TASK2_CASE").unwrap() == "generation-scale";
                     let transition = crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
@@ -2114,6 +2165,7 @@ pub(crate) mod tests {
                         forge: &forge,
                         converging: &flag,
                         db: &f.db,
+                        client_states: None,
                     };
                     let transition =
                         crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
@@ -2170,7 +2222,7 @@ pub(crate) mod tests {
                     let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
                     let forge = crate::forge::client::ForgeClient::new().unwrap();
                     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db};
+                    let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db,client_states:None};
                     let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs,1).unwrap();
                     let topology=crate::numa::NumaTopology::empty();
                     let mut future = Box::pin(super::create_client_container(&ctx,1,Some("profile".into()),false,&topology,None,guard));
@@ -2218,6 +2270,7 @@ pub(crate) mod tests {
                 let ctx = super::ConvergeContext {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                    client_states: None,
                 };
                 let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 super::create_client_container(&ctx, 1, Some("profile".into()), false,
@@ -2577,6 +2630,7 @@ pub(crate) mod tests {
                 let ctx = super::ConvergeContext {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                    client_states: None,
                 };
                 let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 assert!(super::create_client_container(&ctx, 1, Some("profile".into()), false,
@@ -2630,6 +2684,7 @@ pub(crate) mod tests {
                         let ctx = super::ConvergeContext {
                             container_mgr: &f.manager, headless_config: &hc, config: &config,
                             dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                            client_states: None,
                         };
                         let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                         super::create_client_container(&ctx, 1, Some("profile".into()), false,

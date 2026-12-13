@@ -128,6 +128,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         tokio::spawn(async move {
@@ -140,6 +141,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge(&ctx).await {
                 Ok(()) => {
@@ -653,6 +655,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         let mut updated_config = headless_config;
@@ -728,6 +731,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
@@ -785,6 +789,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         tokio::spawn(async move {
@@ -853,6 +858,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
