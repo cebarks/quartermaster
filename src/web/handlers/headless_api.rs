@@ -1,9 +1,11 @@
 use actix_web::web::Bytes;
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::db::rbac::Permission;
 use crate::headless::service::LifecycleAction;
+use crate::web::auth::{require_auth, require_permission};
 use crate::web::state::AppState;
 
 // Request body types
@@ -217,10 +219,13 @@ pub async fn api_client_set_image(
 
 // Handler: POST /quma/api/headless/{n}/start-raid
 pub async fn api_client_start_raid(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<u32>,
     body: web::Json<StartRaidRequest>,
 ) -> actix_web::Result<HttpResponse> {
+    let user = require_auth(&req)?;
+    require_permission(&user, Permission::HeadlessManage)?;
     let service = state.headless_service()?;
     service
         .start_raid(

@@ -8,8 +8,16 @@ All notable changes to Quartermaster will be documented in this file.
 
 - SQLite maintenance and recovery guidance: unsafe v0.6.0 rollback warning, explicit backup-connection closure, evidence-preserving capture and isolated analysis boundaries. Add a temp-only Python backup-peer lock-loss model with required Linux CI safety checks; this is not a new application fix or database repair.
 
+### Changed
+
+- Reject HTTP redirects for Fika API calls instead of following them to another endpoint or method.
+
 ### Fixed
 
+- Restore dashboard online-player presence with current Fika responses, which omit profile IDs. Only show per-player messaging when an explicit player identity is available.
+- Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Reject malformed, duplicate, or contradictory response fields and HTTP failures instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
+- Require headless-management permission for the JSON raid pre-start API while preserving administrative API-token access.
+- Keep headless pre-start errors within cookie-session limits so oversized Fika or proxy errors do not break error redirects with a 500.
 - With headless restart policy `auto`, `quma serve` now starts existing configured clients that are stopped when the daemon starts. Failed automatic starts count toward `max_restart_attempts`; waiting for SPT or a busy lifecycle lock does not.
 
 ## [0.7.1] - 2026-12-08

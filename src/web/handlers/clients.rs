@@ -1091,7 +1091,7 @@ pub async fn client_start_raid(
     {
         Ok(()) => set_flash(
             &session,
-            &format!("Raid started on client {index}"),
+            &format!("Raid start requested on client {index}"),
             FlashType::Success,
         ),
         Err(e) => set_flash(&session, &e.to_string(), FlashType::Error),
