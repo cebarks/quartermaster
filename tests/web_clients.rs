@@ -24,6 +24,7 @@ async fn start_raid_app(role: &str, response: ResponseTemplate, expected_calls: 
     let mut app = TestAppBuilder::new()
         .with_user("testuser", "password", role)
         .with_fika_client(client)
+        .with_api_token("test-api-token")
         .with_mock_server(server)
         .with_headless_service()
         .build()
@@ -155,6 +156,106 @@ async fn start_raid_preserves_permission_and_csrf_checks_before_contacting_fika(
             )
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[actix_web::test]
+async fn api_start_raid_requires_headless_manage_before_contacting_fika() {
+    let mut app = start_raid_app(
+        "player",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null
+        })),
+        0,
+    )
+    .await;
+    let response = app
+        .post_json(
+            "/quma/api/headless/1/start-raid",
+            &json!({"location_id": "bigmap", "time": 1, "use_event": false}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[actix_web::test]
+async fn api_start_raid_accepts_admin_sessions() {
+    let mut app = start_raid_app(
+        "admin",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null
+        })),
+        1,
+    )
+    .await;
+    let response = app
+        .post_json(
+            "/quma/api/headless/1/start-raid",
+            &json!({"location_id": "bigmap", "time": 1, "use_event": false}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        actix_web::test::read_body_json::<serde_json::Value, _>(response).await,
+        json!({"ok": true})
+    );
+}
+
+#[actix_web::test]
+async fn api_start_raid_preserves_api_token_administration() {
+    let mut app = start_raid_app(
+        "player",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null
+        })),
+        1,
+    )
+    .await;
+    let response = app
+        .send_raw(
+            actix_web::test::TestRequest::post()
+                .uri("/quma/api/headless/1/start-raid")
+                .insert_header(("X-Quma-Token", "test-api-token"))
+                .set_json(json!({"location_id": "bigmap", "time": 1, "use_event": false}))
+                .to_request(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        actix_web::test::read_body_json::<serde_json::Value, _>(response).await,
+        json!({"ok": true})
+    );
+}
+
+#[actix_web::test]
+async fn start_raid_large_upstream_errors_keep_a_working_error_flash() {
+    for (upstream, expected_error) in [
+        (
+            ResponseTemplate::new(502).set_body_string("oversized-upstream-detail".repeat(512)),
+            "502 Bad Gateway",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({
+                "Result": {"matchId": null, "error": "oversized-upstream-detail".repeat(512)}
+            })),
+            "rejected",
+        ),
+    ] {
+        let mut app = start_raid_app("admin", upstream, 1).await;
+        let csrf = app.csrf_token_from("/quma/headless/1").await;
+        let response = app
+            .post_form(
+                "/quma/headless/1/start-raid",
+                &format!("csrf_token={csrf}&location_id=bigmap&time=1"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = app.get("/quma/headless/1").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+        assert!(html.contains(expected_error), "{html}");
+        assert!(!html.contains("oversized-upstream-detail"), "{html}");
+        assert!(!html.contains("Raid start requested on client"), "{html}");
     }
 }
 

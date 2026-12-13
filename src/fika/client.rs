@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const MAX_RAID_REJECTION_BYTES: usize = 256;
+
 pub struct FikaClient {
     http: reqwest::Client,
     base_url: String,
@@ -11,6 +13,7 @@ pub struct FikaClient {
 impl FikaClient {
     pub fn new(base_url: &str, api_key: String) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(true)
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
@@ -57,9 +60,7 @@ impl FikaClient {
             .await
             .context("failed to call Fika presence API")?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Fika presence API returned {status}: {body}");
+            anyhow::bail!("Fika presence API returned {}", resp.status());
         }
         let body: Vec<FikaPlayerPresence> = resp
             .json()
@@ -84,22 +85,19 @@ impl FikaClient {
             .await
             .context("failed to call Fika start headless raid API")?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Fika start headless raid API returned {status}: {body}");
+            anyhow::bail!("Fika start headless raid API returned {}", resp.status());
         }
 
-        let mut body: serde_json::Value = resp
+        let response: StartHeadlessRaidResponse = resp
             .json()
             .await
             .context("failed to parse start raid response")?;
-        // Fika's C# callback currently serializes Task<T>, nesting the response in Result.
-        if let Some(result) = body.get_mut("Result") {
-            body = result.take();
-        }
-        let response: StartHeadlessRaidResponse =
-            serde_json::from_value(body).context("failed to parse start raid response")?;
         if let Some(error) = response.error.as_deref() {
+            if error.len() > MAX_RAID_REJECTION_BYTES {
+                anyhow::bail!(
+                    "Fika headless raid start rejected (upstream error exceeds {MAX_RAID_REJECTION_BYTES} bytes)"
+                );
+            }
             anyhow::bail!("Fika headless raid start rejected: {error}");
         }
         if !response
@@ -272,12 +270,77 @@ pub struct StartHeadlessRaidRequest {
     pub custom_raid_settings: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // fields populated by serde deserialization from Fika API
+#[derive(Debug)]
 pub struct StartHeadlessRaidResponse {
     pub match_id: Option<String>,
     pub error: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for StartHeadlessRaidResponse {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ResponseVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ResponseVisitor {
+            type Value = StartHeadlessRaidResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a Fika headless raid response object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut match_id: Option<Option<String>> = None;
+                let mut error: Option<Option<String>> = None;
+                let mut result: Option<StartHeadlessRaidResponse> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "matchId" => {
+                            if match_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("matchId"));
+                            }
+                            match_id = Some(map.next_value()?);
+                        }
+                        "error" => {
+                            if error.is_some() {
+                                return Err(serde::de::Error::duplicate_field("error"));
+                            }
+                            error = Some(map.next_value()?);
+                        }
+                        "Result" => {
+                            if result.is_some() {
+                                return Err(serde::de::Error::duplicate_field("Result"));
+                            }
+                            result = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let error = error.flatten();
+                // Fika currently serializes Task<T>; keep its Result without hiding outer errors.
+                if let Some(mut result) = result {
+                    if error.is_some() {
+                        result.error = error;
+                    }
+                    Ok(result)
+                } else {
+                    Ok(StartHeadlessRaidResponse {
+                        match_id: match_id.flatten(),
+                        error,
+                    })
+                }
+            }
+        }
+
+        deserializer.deserialize_map(ResponseVisitor)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -644,6 +707,152 @@ mod tests {
             .start_headless_raid(&start_raid_request())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn start_headless_raid_rejects_positional_arrays() {
+        for body in [
+            serde_json::json!(["aaaaaaaaaaaaaaaaaaaaaaaa", null]),
+            task_wrapped_start_response(serde_json::json!(["aaaaaaaaaaaaaaaaaaaaaaaa", null])),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/fika/raid/headless/start"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+            let result = client.start_headless_raid(&start_raid_request()).await;
+            assert!(
+                result.is_err(),
+                "accepted positional response {body}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_headless_raid_rejects_duplicate_contract_fields() {
+        for body in [
+            r#"{"matchId":"aaaaaaaaaaaaaaaaaaaaaaaa","error":"rejected","error":null}"#,
+            r#"{"matchId":null,"matchId":"aaaaaaaaaaaaaaaaaaaaaaaa","error":null}"#,
+            r#"{"Result":{"matchId":"aaaaaaaaaaaaaaaaaaaaaaaa","error":"rejected","error":null}}"#,
+            r#"{"Result":{"matchId":null,"error":"rejected"},"Result":{"matchId":"aaaaaaaaaaaaaaaaaaaaaaaa","error":null}}"#,
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/fika/raid/headless/start"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+            let result = client.start_headless_raid(&start_raid_request()).await;
+            assert!(
+                result.is_err(),
+                "accepted duplicate contract fields {body}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_headless_raid_preserves_outer_rejection_with_successful_result() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/fika/raid/headless/start"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "error": "outer rejection",
+                "Result": {"matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+        let error = client
+            .start_headless_raid(&start_raid_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("outer rejection"), "{error}");
+    }
+
+    async fn redirecting_server(
+        route: &str,
+        verb: &str,
+        destination_body: serde_json::Value,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(303).insert_header("Location", "/redirected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/redirected"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(destination_body))
+            .expect(0)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn presence_rejects_redirects_without_following_them() {
+        let server = redirecting_server("/fika/presence/get", "POST", serde_json::json!([])).await;
+        let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+        let error = client.presence().await.unwrap_err();
+        assert!(error.to_string().contains("303"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn start_headless_raid_rejects_redirects_without_following_them() {
+        let server = redirecting_server(
+            "/fika/raid/headless/start",
+            "POST",
+            serde_json::json!({"matchId": "aaaaaaaaaaaaaaaaaaaaaaaa", "error": null}),
+        )
+        .await;
+        let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+        let error = client
+            .start_headless_raid(&start_raid_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("303"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn get_items_rejects_redirects_without_following_them() {
+        let server =
+            redirecting_server("/fika/api/data", "GET", serde_json::json!({"items": {}})).await;
+        let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+        let error = client.get_items().await.unwrap_err();
+        assert!(error.to_string().contains("303"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn start_headless_raid_bounds_oversized_rejection_messages() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/fika/raid/headless/start"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "matchId": null,
+                "error": "oversized-upstream-detail".repeat(512)
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = FikaClient::new(&server.uri(), "test-key".into()).unwrap();
+        let error = client
+            .start_headless_raid(&start_raid_request())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.len() < 512, "error retained {} bytes", error.len());
+        assert!(!error.contains("oversized-upstream-detail"));
     }
 
     #[tokio::test]
