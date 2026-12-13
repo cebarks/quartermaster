@@ -3,6 +3,7 @@ use crate::{container::ContainerManager, db::Database, dirs::QumaDirs};
 pub(crate) mod creation_intent;
 mod publication;
 pub(crate) use publication::cold::run_matrix as run_cold_creation_matrix;
+pub(crate) use publication::manifest::b1_revalidation_barrier;
 pub(crate) use publication::seed as seed_publication;
 pub(crate) use publication::OwnedManifest;
 pub(crate) use publication::{
@@ -1412,7 +1413,7 @@ where
                 serde_json::json!({"Id":"owned-id", "Name":"/fika-headless-1", "State":state})
                     .to_string()
             } else if diagnostic_full && line == "GET /containers/diagnostic-spt/json HTTP/1.1" {
-                serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Running":true,"StartedAt":"2026-12-13T10:00:00Z"}}).to_string()
+                serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"StartedAt":"2026-12-13T10:00:00Z"},"HostConfig":{"Binds":[format!("{}:/opt/server:rw,Z",dirs.spt_runtime().display())]},"Mounts":[]}).to_string()
             } else if line.contains("/json") {
                 inspects += 1;
                 if scenario.starts_with("diagnostic-")

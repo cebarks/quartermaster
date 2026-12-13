@@ -246,6 +246,99 @@ impl Observation {
     }
 }
 
+fn verify_server_binding(
+    info: &bollard::models::ContainerInspectResponse,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    let labels = info
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+    anyhow::ensure!(
+        labels.is_none_or(|labels| !labels.contains_key("quma.client.index")
+            && labels
+                .get("quma.managed-by")
+                .is_none_or(|role| role != "quartermaster-clients")),
+        "publication unavailable: configured SPT server has client-role evidence"
+    );
+    let expected = crate::cli::setup::create_container_opts(dirs, "")
+        .volumes
+        .into_iter()
+        .find(|volume| volume.container_path == "/opt/server")
+        .context("publication unavailable: server setup has no installation binding")?
+        .host_path;
+    let overlaps = |destination: &str| {
+        destination == "/"
+            || destination == "/opt"
+            || destination == "/opt/server"
+            || destination.starts_with("/opt/server/")
+    };
+    let mut server_bind = false;
+    for bind in info
+        .host_config
+        .as_ref()
+        .and_then(|host| host.binds.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        let parts: Vec<_> = bind.split(':').collect();
+        anyhow::ensure!(
+            (2..=3).contains(&parts.len()),
+            "publication unavailable: malformed server binding"
+        );
+        anyhow::ensure!(
+            !parts[1].starts_with("/opt/tarkov"),
+            "publication unavailable: client game binding on SPT server"
+        );
+        if overlaps(parts[1]) {
+            anyhow::ensure!(
+                !server_bind && parts[1] == "/opt/server" && Path::new(parts[0]) == expected,
+                "publication unavailable: SPT server binding does not identify this installation"
+            );
+            anyhow::ensure!(
+                parts
+                    .get(2)
+                    .is_none_or(|options| options.split(',').all(|option| matches!(
+                        option,
+                        "rw" | "Z" | "z" | "rprivate" | "rbind" | "nosuid" | "nodev" | "noexec"
+                    ))),
+                "publication unavailable: unsupported or read-only server binding"
+            );
+            server_bind = true;
+        }
+    }
+    anyhow::ensure!(
+        server_bind,
+        "publication unavailable: missing installation SPT server binding"
+    );
+    let mut resolved = false;
+    for mount in info.mounts.iter().flatten() {
+        let destination = mount
+            .destination
+            .as_deref()
+            .context("publication unavailable: unknown mount destination")?;
+        anyhow::ensure!(
+            !destination.starts_with("/opt/tarkov"),
+            "publication unavailable: resolved client game binding"
+        );
+        if overlaps(destination) {
+            anyhow::ensure!(
+                !resolved
+                    && destination == "/opt/server"
+                    && mount.typ.as_deref() == Some("bind")
+                    && mount
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| Path::new(source) == expected)
+                    && mount.rw == Some(true),
+                "publication unavailable: contradictory resolved server binding"
+            );
+            resolved = true;
+        }
+    }
+    Ok(())
+}
+
 async fn boot(src: &Source<'_>) -> Result<Boot> {
     let name = src
         .server_container
@@ -265,6 +358,7 @@ async fn boot(src: &Source<'_>) -> Result<Boot> {
         managed,
         "publication unavailable: SPT server is not managed by Quartermaster"
     );
+    verify_server_binding(&info, src.dirs)?;
     let id = info
         .id
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -273,7 +367,16 @@ async fn boot(src: &Source<'_>) -> Result<Boot> {
         .state
         .context("publication unavailable: missing SPT server state")?;
     anyhow::ensure!(
-        state.running == Some(true) && state.paused != Some(true) && state.restarting != Some(true),
+        state.running == Some(true)
+            && state.paused != Some(true)
+            && state.restarting != Some(true)
+            && state.dead != Some(true)
+            && state.oom_killed != Some(true)
+            && state.pid.is_none_or(|pid| pid > 0)
+            && state
+                .status
+                .as_ref()
+                .is_some_and(|status| status.to_string() == "running"),
         "publication unavailable: SPT server has no ready running boot"
     );
     let started_at = crate::container::filter_started_at(state.started_at)
@@ -419,7 +522,14 @@ fn checked_claims(facts: &Facts) -> Result<BTreeMap<PathBuf, Vec<&TrackedFact>>>
             "invalid historical source SHA-256"
         );
     }
-    for path in facts.sealed_removals.keys() {
+    for (path, digest) in &facts.sealed_removals {
+        anyhow::ensure!(
+            facts
+                .previous
+                .get(path)
+                .is_none_or(|previous| previous == digest),
+            "inconsistent historical removal hashes"
+        );
         anyhow::ensure!(
             !claims.get(path).is_some_and(|rows| facts.enabled(rows[0])),
             "sealed removal conflicts with enabled tracked source"
@@ -433,6 +543,45 @@ fn checked_claims(facts: &Facts) -> Result<BTreeMap<PathBuf, Vec<&TrackedFact>>>
             .map(PathBuf::as_path),
     )?;
     Ok(claims)
+}
+
+/// A tombstone suppresses only the exact retired bytes, never a replacement.
+pub(super) fn removal_witness(
+    layers: &LayeredFiles,
+    facts: &Facts,
+    path: &Path,
+    client: bool,
+) -> Result<Option<Witness>> {
+    let expected = facts
+        .sealed_removals
+        .get(path)
+        .context("missing sealed removal evidence")?;
+    anyhow::ensure!(
+        facts
+            .previous
+            .get(path)
+            .is_none_or(|previous| previous == expected),
+        "inconsistent historical removal hashes"
+    );
+    let Some((layer, mut file)) = layers.read_exact_source(path, client)? else {
+        return Ok(None);
+    };
+    let identity = crate::spt::scoped::PublicationIdentity::from_file(&file)?;
+    if !client && path.file_name().is_some_and(|name| name == "bundles.json") {
+        crate::convoy::declared_bundle_keys(&mut file)?;
+    }
+    let digests = digest_file(file.try_clone()?)?;
+    anyhow::ensure!(
+        digests.sha256 == *expected
+            && identity == crate::spt::scoped::PublicationIdentity::from_file(&file)?,
+        "retired source replacement requires verification"
+    );
+    Ok(Some(Witness {
+        source: path.to_owned(),
+        layer,
+        identity,
+        sha256: digests.sha256,
+    }))
 }
 
 struct Projection {
@@ -459,11 +608,25 @@ fn project(
                 .into_keys(),
         );
     }
-    for path in claims.keys() {
+    for path in claims
+        .keys()
+        .chain(facts.previous.keys())
+        .chain(facts.sealed_removals.keys())
+    {
         if role(path)?.is_some() {
             paths.insert(path.clone());
         }
     }
+    validate_namespace(
+        claims
+            .keys()
+            .chain(facts.previous.keys())
+            .chain(facts.sealed_removals.keys())
+            .chain(paths.iter())
+            .chain(bundles.iter().map(|bundle| &bundle.source))
+            .chain(bundles.iter().flat_map(|bundle| bundle.contributors.iter()))
+            .map(PathBuf::as_path),
+    )?;
     let mut result = Projection {
         inventory: PreparationInventory {
             files: BTreeMap::new(),
@@ -485,11 +648,14 @@ fn project(
         }
         result.roles.insert(path.clone(), kind);
         if facts.sealed_removals.contains_key(&path) {
+            if let Some(witness) = removal_witness(layers, facts, &path, true)? {
+                result.witnesses.push(witness);
+            }
             result.availability.insert(path, Availability::Removed);
             continue;
         }
         let tracked = claims.get(&path).and_then(|rows| rows.first()).copied();
-        if tracked.is_some_and(|row| !facts.included(row)) {
+        if tracked.is_some_and(|row| !facts.enabled(row)) {
             result.availability.insert(path, Availability::Exclude);
             continue;
         }
@@ -520,6 +686,10 @@ fn project(
             identity,
             sha256: digests.sha256.clone(),
         });
+        if tracked.is_some_and(|row| !facts.included(row)) {
+            result.availability.insert(path, Availability::Exclude);
+            continue;
+        }
         let published = PublishedFile {
             source: path.clone(),
             digest: digests.sha256,
@@ -573,12 +743,12 @@ fn project(
             },
         );
     }
-    let witnessed: BTreeSet<_> = result.witnesses.iter().map(|w| &w.source).collect();
+    let mut witnessed: BTreeSet<_> = result.witnesses.iter().map(|w| w.source.clone()).collect();
     for (source, previous_hash) in &facts.previous {
         if !witnessed.contains(source) {
             let suppressed = claims
                 .get(source)
-                .is_some_and(|rows| !facts.included(rows[0]));
+                .is_some_and(|rows| !facts.enabled(rows[0]));
             anyhow::ensure!(
                 suppressed || facts.sealed_removals.get(source) == Some(previous_hash),
                 "previously certified source disappeared without removal evidence"
@@ -586,6 +756,13 @@ fn project(
         }
     }
     for source in facts.sealed_removals.keys() {
+        if !witnessed.contains(source) {
+            if let Some(witness) = removal_witness(layers, facts, source, role(source)?.is_some())?
+            {
+                witnessed.insert(source.clone());
+                result.witnesses.push(witness);
+            }
+        }
         result
             .availability
             .insert(source.clone(), Availability::Removed);
@@ -684,6 +861,9 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
         facts.same_metadata(&Facts::load(&src.db.lock())?),
         "publication metadata changed before observation"
     );
+    checked_claims(&facts)?;
+    let dirs = src.dirs.clone();
+    let layers = tokio::task::spawn_blocking(move || LayeredFiles::open(&dirs)).await??;
     let before_boot = boot(src).await?;
     let loaded: BTreeMap<_, _> = src.spt.loaded_server_mods().await?.into_iter().collect();
     let mut first = src.spt.bundle_manifest().await?;
@@ -692,7 +872,7 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
     let dirs = src.dirs.clone();
     let owned = facts.clone();
     let (layers, declarations, projection) = tokio::task::spawn_blocking(move || {
-        let layers = LayeredFiles::open(&dirs)?;
+        layers.verify_identity()?;
         let declarations = super::declarations::expected_bundles(&layers, &owned)?;
         let runtime = crate::spt::layout::detect_layout(&dirs.spt_server)?.directory();
         let projection = project(&layers, &owned, &declarations, runtime)?;
@@ -702,19 +882,12 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
     let mut second = src.spt.bundle_manifest().await?;
     second.sort();
     let second_set = normalize(&second)?;
-    let after_loaded: BTreeMap<_, _> = src.spt.loaded_server_mods().await?.into_iter().collect();
-    anyhow::ensure!(
-        loaded == after_loaded && before_boot == boot(src).await?,
-        "publication boot or loaded mod set changed"
-    );
-    anyhow::ensure!(
-        facts.same_metadata(&Facts::load(&src.db.lock())?),
-        "publication metadata changed during observation"
-    );
     let owned = facts.clone();
     let dirs = src.dirs.clone();
-    let (declarations, projection) = tokio::task::spawn_blocking(move || {
+    let (declarations, projection, layers) = tokio::task::spawn_blocking(move || {
         layers.verify_identity()?;
+        #[cfg(test)]
+        crate::headless::exclusions::test_support::b1_revalidation_barrier(&dirs.root);
         let after = super::declarations::expected_bundles(&layers, &owned)?;
         anyhow::ensure!(
             declarations == after,
@@ -729,9 +902,19 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
             "publication namespace changed during observation"
         );
         layers.verify_identity()?;
-        Ok::<_, anyhow::Error>((after, projection))
+        Ok::<_, anyhow::Error>((after, projection, layers))
     })
     .await??;
+    let after_loaded: BTreeMap<_, _> = src.spt.loaded_server_mods().await?.into_iter().collect();
+    anyhow::ensure!(
+        loaded == after_loaded && before_boot == boot(src).await?,
+        "publication boot or loaded mod set changed"
+    );
+    anyhow::ensure!(
+        facts.same_metadata(&Facts::load(&src.db.lock())?),
+        "publication metadata changed during observation"
+    );
+    tokio::task::spawn_blocking(move || layers.verify_identity()).await??;
     let expected: BTreeSet<_> = declarations
         .iter()
         .map(|b| (b.mod_path.clone(), b.key.clone(), b.crc32, b.size))

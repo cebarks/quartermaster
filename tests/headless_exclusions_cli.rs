@@ -471,7 +471,7 @@ fn b1_check_no_effects_missing_declaration() {
     }
     let server = Server::new(
         200,
-        serde_json::json!({"client":f.inspect(), "server":managed_boot()}),
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
     );
     let before = snapshot(&f.dirs.root);
     let output = f.run_prepare_with_mode(&server, None, None, true);
@@ -540,7 +540,7 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
     }
     let server = Server::new(
         200,
-        serde_json::json!({"client":f.inspect(), "server":managed_boot()}),
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
     );
     let before = snapshot(&f.dirs.root);
     let output = f.run_prepare_with_mode(&server, None, None, true);
@@ -554,8 +554,86 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
     assert_eq!(report["publication"]["live_reads"], 2);
 }
 
-fn managed_boot() -> serde_json::Value {
-    serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Running":true,"StartedAt":"2026-12-13T10:00:00Z"}})
+#[test]
+fn b1_fix_server_role_and_installation() {
+    for layout in ["SPT", "SPT_Runtime"] {
+        for case in [
+            "valid",
+            "headless",
+            "unrelated",
+            "contradictory-state",
+            "read-only",
+            "conflicting-mount",
+        ] {
+            let f = Fixture::new();
+            std::fs::create_dir_all(f.dirs.spt_server.join(layout)).unwrap();
+            let manifest = ManifestServer::new();
+            std::fs::write(f.dirs.config_path(), format!("server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n", manifest.port)).unwrap();
+            let mut evidence = managed_boot(&f.dirs);
+            evidence["State"]["Status"] = "running".into();
+            evidence["HostConfig"] = serde_json::json!({"Binds":[format!("{}:/opt/server:rw,Z",f.dirs.spt_runtime().display())]});
+            match case {
+                "headless" => {
+                    evidence["Config"]["Labels"]["quma.managed-by"] =
+                        "quartermaster-clients".into();
+                    evidence["Config"]["Labels"]["quma.client.index"] = "1".into();
+                    evidence["HostConfig"]["Binds"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(format!("{}:/opt/tarkov:O", f.dirs.headless_base.display()).into());
+                }
+                "unrelated" => {
+                    evidence["HostConfig"]["Binds"][0] = format!(
+                        "{}:/opt/server:rw,Z",
+                        f.dirs.root.join("unrelated-installation").display()
+                    )
+                    .into()
+                }
+                "contradictory-state" => evidence["State"]["Status"] = "exited".into(),
+                "read-only" => {
+                    evidence["HostConfig"]["Binds"][0] =
+                        format!("{}:/opt/server:ro,Z", f.dirs.spt_runtime().display()).into()
+                }
+                "conflicting-mount" => {
+                    evidence["Mounts"] = serde_json::json!([{"Type":"bind","Source":f.dirs.root.join("foreign"),"Destination":"/opt/server","RW":true}])
+                }
+                _ => (),
+            }
+            let server = Server::new(
+                200,
+                serde_json::json!({"client":f.inspect(),"server":evidence}),
+            );
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let spt =
+                spt_quartermaster::spt::server::SptClient::new("127.0.0.1", manifest.port).unwrap();
+            assert!(rt.block_on(spt.ping()).unwrap().ok);
+            drop(rt);
+            let before = snapshot(&f.dirs.root);
+            let output = f.run_prepare_with_mode(&server, None, None, true);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                output.status.success(),
+                case == "valid",
+                "{layout} {case}: unrelated/client evidence certified an SPT server"
+            );
+            assert_eq!(
+                report["publication"]["boot_verified"],
+                case == "valid",
+                "{layout} {case}"
+            );
+            assert_eq!(snapshot(&f.dirs.root), before);
+            assert!(server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| line.starts_with("GET ")));
+        }
+    }
+}
+
+fn managed_boot(dirs: &QumaDirs) -> serde_json::Value {
+    serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"StartedAt":"2026-12-13T10:00:00Z"},"HostConfig":{"Binds":[format!("{}:/opt/server:rw,Z", dirs.spt_runtime().display())]},"Mounts":[]})
 }
 
 #[test]
@@ -593,7 +671,7 @@ fn b1_check_no_effects_configured_boot() {
             "fixture must have a successful ping independent of boot evidence"
         );
         drop(runtime);
-        let mut changed = managed_boot();
+        let mut changed = managed_boot(&f.dirs);
         match case {
             "identity" => changed["Id"] = "b".repeat(64).into(),
             "boot" => changed["State"]["StartedAt"] = "2026-12-13T11:00:00Z".into(),
@@ -605,7 +683,7 @@ fn b1_check_no_effects_configured_boot() {
         let evidence = if case == "missing" {
             serde_json::Value::Null
         } else if case == "identity" || case == "boot" {
-            serde_json::json!([managed_boot(), changed])
+            serde_json::json!([managed_boot(&f.dirs), changed])
         } else {
             changed
         };
@@ -653,7 +731,7 @@ fn b1_check_no_effects_effective_environment_source() {
     std::fs::write(f.dirs.config_path(), "server_host = 'unselected.invalid'\nserver_port = 1\nserver_container = 'default-must-not-be-inspected'\n").unwrap();
     let server = Server::new(
         200,
-        serde_json::json!({"client":f.inspect(), "server":managed_boot()}),
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
     );
     let before = snapshot(&f.dirs.root);
     let output = f
@@ -738,7 +816,7 @@ fn b1_check_no_effects_existing_wal_sidecars() {
     .unwrap();
     let server = Server::new(
         200,
-        serde_json::json!({"client":f.inspect(), "server":managed_boot()}),
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
     );
     let before = snapshot(&f.dirs.root);
     assert!(before.contains_key(Path::new("quartermaster.db-wal")));
