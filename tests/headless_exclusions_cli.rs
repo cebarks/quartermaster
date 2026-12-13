@@ -110,6 +110,19 @@ impl Drop for Server {
     }
 }
 
+#[test]
+fn b1_verify_cli_exposes_only_an_opaque_write_id() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .args(["headless", "verify-publication", "--help"])
+        .output()
+        .expect("quma binary should be available to integration tests");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("WRITE_ID") || help.contains("write-id") || help.contains("write id"));
+    assert!(!help.contains("--force"));
+    assert!(!help.contains("--path"));
+}
+
 fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     fn walk(root: &Path, p: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
         for e in std::fs::read_dir(p).unwrap() {

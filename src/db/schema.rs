@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/023_rebaseline_legacy_hashes.sql"),
     include_str!("../../migrations/024_convoy_publication.sql"),
     include_str!("../../migrations/025_xxh3_128_baselines.sql"),
+    include_str!("../../migrations/026_headless_publication.sql"),
 ];
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {

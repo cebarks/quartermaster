@@ -729,7 +729,7 @@ async fn download_and_install_arc_inner(
         }
         let _svm = prepared.as_ref().and_then(|p| p.svm()).map(|s| s.write());
         let db_guard = db_worker.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
+        let request = crate::ops::InstallRequest {
             db: &db_guard,
             dirs: &dirs,
             config: &config,
@@ -742,7 +742,11 @@ async fn download_and_install_arc_inner(
             source: crate::ops::ModSource::Forge,
             source_url: None,
             guid: guid.as_deref(),
-        })
+        };
+        match prepared.as_ref() {
+            Some(p) => crate::ops::install_mod_from_archive_prepared(p, &request),
+            None => crate::ops::install_mod_from_archive(&request),
+        }
     })
     .await??;
 

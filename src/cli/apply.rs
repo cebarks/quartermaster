@@ -114,8 +114,9 @@ pub async fn drain_all_under_transition(
                     let mod_version_constraint =
                         metadata_str(op.metadata.as_deref(), "mod_version_constraint");
 
-                    if let Err(e) =
-                        crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
+                    if let Err(e) = crate::ops::install_addon_from_archive_prepared(
+                        &prepared,
+                        &crate::ops::InstallAddonRequest {
                             db: &ctx.db,
                             dirs: &ctx.dirs,
                             config: &ctx.config,
@@ -129,8 +130,8 @@ pub async fn drain_all_under_transition(
                             archive_path: archive,
                             source: crate::ops::ModSource::Forge,
                             source_url: None,
-                        })
-                    {
+                        },
+                    ) {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(
@@ -267,7 +268,8 @@ pub async fn drain_all_under_transition(
                     .unwrap_or(crate::ops::ModSource::Forge);
                 let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
 
-                let installed_db_id = match crate::ops::install_mod_from_archive(
+                let installed_db_id = match crate::ops::install_mod_from_archive_prepared(
+                    &prepared,
                     &crate::ops::InstallRequest {
                         db: &ctx.db,
                         dirs: &ctx.dirs,

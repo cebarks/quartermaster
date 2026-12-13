@@ -3753,9 +3753,14 @@ pub async fn save_groups(
     }
 
     let group_count = processed_groups.len();
+    let transition = crate::server_transition::acquire(&state.dirs)
+        .await
+        .map_err(WebError::from)?;
 
     let db = state.db.clone();
+    let dirs = state.dirs.clone();
     web::block(move || {
+        transition.validate(&dirs)?;
         let db = db.lock();
         db.save_groups_atomic(&processed_groups)
     })

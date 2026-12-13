@@ -6,6 +6,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Added
 
+- Add durable headless source-publication lineage, revision, boot-fence and write-intent records, with startup recovery and local `quma headless verify-publication <write-id>` sealing of restored evidence.
 - Certify read-only `quma headless prepare <client> --check --full` diagnostics against independently enumerated effective bundle declarations, two complete live manifests, stable managed-server boot/loaded-mod evidence and a coherent ownership snapshot. Report publication completeness separately from Fika launch eligibility; refuse incomplete or unverifiable evidence without writing client, policy or database state. Preparation and actual Start retain their existing behavior.
 - SQLite maintenance and recovery guidance: unsafe v0.6.0 rollback warning, explicit backup-connection closure, evidence-preserving capture and isolated analysis boundaries. Add a temp-only Python backup-peer lock-loss model with required Linux CI safety checks; this is not a new application fix or database repair.
 

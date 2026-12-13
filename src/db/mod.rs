@@ -1,6 +1,8 @@
 pub mod addons;
 pub mod backups;
 pub mod convoy;
+#[allow(dead_code)]
+pub(crate) mod headless_publication;
 pub mod headless_stats;
 pub(crate) mod lock_audit;
 pub mod logs;
