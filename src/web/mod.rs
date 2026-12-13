@@ -949,6 +949,9 @@ pub fn configure_app(
 }
 
 fn startup_file_work_needed(db: &crate::db::Database) -> Result<bool> {
+    if db.publication_work_needed()? {
+        return Ok(true);
+    }
     if !db.list_pending_updates()?.is_empty() {
         return Ok(true);
     }
@@ -1021,11 +1024,22 @@ pub(crate) async fn repair_mod_files_under_transition(
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
-            .context("startup disabled-file migration failed")?;
-        crate::ops::recover_pending_updates(&prepared, &db, &dirs)
+        let db_handle = db;
+        {
+            let db = db_handle.lock();
+            crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
+                .context("startup disabled-file migration failed")?;
+        }
+        crate::ops::recover_pending_updates_shared(&prepared, db_handle.clone(), &dirs)
             .context("startup pending-update recovery failed")?;
+        let publication_ids = {
+            let db = db_handle.lock();
+            db.list_publication_intent_ids()?
+        };
+        for id in publication_ids {
+            crate::headless::publication::recover_write(&dirs, &db_handle, &prepared, &id)
+                .with_context(|| format!("startup publication recovery failed for {id}"))?;
+        }
         // No staging sweep: transition ownership does not cover other downloads.
         Ok(())
     })

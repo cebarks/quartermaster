@@ -11,7 +11,7 @@ pub(crate) struct Source<'a> {
     pub manager: &'a ContainerManager,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Boot {
     pub id: String,
     pub started_at: String,

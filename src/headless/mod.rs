@@ -2,6 +2,8 @@ pub mod error;
 pub mod exclusions;
 pub mod operations;
 pub mod provisioning;
+#[allow(dead_code)]
+pub(crate) mod publication;
 pub mod service;
 
 pub use error::HeadlessError;

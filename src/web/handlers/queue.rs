@@ -463,20 +463,23 @@ pub(super) async fn apply_install(
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
         let db = db.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id,
-            version_id,
-            name: &mod_name,
-            slug: None,
-            version: &version_str,
-            archive_path: &archive_owned,
-            source,
-            source_url: source_url.as_deref(),
-            guid: None,
-        })
+        crate::ops::install_mod_from_archive_prepared(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id,
+                version_id,
+                name: &mod_name,
+                slug: None,
+                version: &version_str,
+                archive_path: &archive_owned,
+                source,
+                source_url: source_url.as_deref(),
+                guid: None,
+            },
+        )
     })
     .await??;
 
@@ -702,7 +705,7 @@ async fn apply_addon_install(
             source: crate::ops::ModSource::Forge,
             source_url: None,
         };
-        crate::ops::install_addon_from_archive(&req)?;
+        crate::ops::install_addon_from_archive_prepared(&prepared, &req)?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;

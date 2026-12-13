@@ -103,6 +103,10 @@ impl PreparedUpdate {
     pub(crate) fn transition_guard(&self) -> &TransitionGuard {
         &self.guard
     }
+
+    pub(crate) fn retained_transition(&self) -> Arc<TransitionGuard> {
+        Arc::clone(&self.guard)
+    }
 }
 
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.

@@ -41,6 +41,11 @@ pub enum HeadlessAction {
         #[arg(long)]
         check: bool,
     },
+    /// Recheck one interrupted source publication using restored evidence only
+    VerifyPublication {
+        /// Opaque local publication write ID; force options are not accepted
+        write_id: String,
+    },
     /// Show headless client status
     Status {
         /// Client number for detailed view
@@ -267,6 +272,9 @@ pub async fn run(
     if let HeadlessAction::ReconcileExclusions { client, check } = action {
         return cmd_reconcile_exclusions(dirs, *client, *check).await;
     }
+    if let HeadlessAction::VerifyPublication { write_id } = action {
+        return cmd_verify_publication(dirs, config_path, write_id).await;
+    }
     if !is_fika_installed(dirs) {
         bail!(
             "Fika server mod is not installed.\n\
@@ -293,7 +301,9 @@ pub async fn run(
         HeadlessAction::Rename { client, name } => cmd_rename(&api, *client, name).await,
         HeadlessAction::Logs { client, follow } => cmd_logs(&api, *client, *follow).await,
         HeadlessAction::Rebuild => cmd_rebuild(&api).await,
-        HeadlessAction::ReconcileExclusions { .. } | HeadlessAction::Prepare { .. } => {
+        HeadlessAction::ReconcileExclusions { .. }
+        | HeadlessAction::Prepare { .. }
+        | HeadlessAction::VerifyPublication { .. } => {
             bail!("offline command dispatch invariant")
         }
     }
@@ -379,6 +389,39 @@ async fn cmd_prepare(
             runtime::check_preparation_client(&manager, dirs, &spt, policy, client, mode).await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
+    Ok(())
+}
+
+async fn cmd_verify_publication(
+    dirs: &crate::dirs::QumaDirs,
+    config_path: Option<&std::path::Path>,
+    write_id: &str,
+) -> Result<()> {
+    let path = crate::config::Config::resolve_path(config_path, Some(&dirs.root));
+    let config = crate::config::Config::load_with_env(&path)?;
+    let db = crate::db::Database::open(&dirs.db_path())?;
+    let manager = crate::container::ContainerManager::new(30)?;
+    let transition = crate::server_transition::acquire(dirs).await?;
+    let prepared =
+        crate::server_transition::prepare_update(transition, &config, dirs, Some(&manager), None)
+            .await?;
+    let recovery_db = db;
+    let recovery_dirs = dirs.clone();
+    let recovery_prepared = prepared.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::ops::recover_pending_updates(&recovery_prepared, &recovery_db, &recovery_dirs)
+    })
+    .await??;
+    let db = std::sync::Arc::new(parking_lot::Mutex::new(crate::db::Database::open(
+        &dirs.db_path(),
+    )?));
+    let stamp = crate::headless::publication::verify_publication(
+        dirs,
+        &db,
+        prepared.transition_guard(),
+        write_id,
+    )?;
+    println!("publication sealed at revision {}", stamp.revision);
     Ok(())
 }
 

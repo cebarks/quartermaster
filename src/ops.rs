@@ -4,7 +4,7 @@ pub(crate) use hash_recovery::rebaseline_selected_hashes;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::db::mods::InstalledMod;
 use crate::db::Database;
@@ -244,6 +244,23 @@ pub struct InstallAddonRequest<'a> {
 }
 
 pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
+    let transition = crate::server_transition::TransitionGuard::try_acquire(req.dirs)?;
+    install_mod_from_archive_under_transition(&transition, req)
+}
+
+pub(crate) fn install_mod_from_archive_prepared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    req: &InstallRequest<'_>,
+) -> Result<i64> {
+    prepared.validate(req.dirs)?;
+    install_mod_from_archive_under_transition(prepared.transition_guard(), req)
+}
+
+fn install_mod_from_archive_under_transition(
+    transition: &crate::server_transition::TransitionGuard,
+    req: &InstallRequest<'_>,
+) -> Result<i64> {
+    transition.validate(req.dirs)?;
     tracing::info!(
         mod_name = req.name,
         mod_id = ?req.forge_mod_id,
@@ -302,6 +319,23 @@ pub fn install_mod_from_archive(req: &InstallRequest<'_>) -> Result<i64> {
 }
 
 pub fn install_addon_from_archive(req: &InstallAddonRequest<'_>) -> Result<i64> {
+    let transition = crate::server_transition::TransitionGuard::try_acquire(req.dirs)?;
+    install_addon_from_archive_under_transition(&transition, req)
+}
+
+pub(crate) fn install_addon_from_archive_prepared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    req: &InstallAddonRequest<'_>,
+) -> Result<i64> {
+    prepared.validate(req.dirs)?;
+    install_addon_from_archive_under_transition(prepared.transition_guard(), req)
+}
+
+fn install_addon_from_archive_under_transition(
+    transition: &crate::server_transition::TransitionGuard,
+    req: &InstallAddonRequest<'_>,
+) -> Result<i64> {
+    transition.validate(req.dirs)?;
     tracing::info!(
         addon_name = req.name,
         addon_id = ?req.forge_addon_id,
@@ -778,6 +812,94 @@ pub fn recover_pending_updates(
     Ok(())
 }
 
+/// Mutex-safe startup recovery. The database mutex is held only for metadata
+/// snapshots and short conditional completion transactions; filesystem work is
+/// performed after the guard is released.
+pub(crate) fn recover_pending_updates_shared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: Arc<parking_lot::Mutex<Database>>,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    let pending = db.lock().list_pending_updates()?;
+    for record in pending {
+        recover_single_update_shared(prepared, &db, dirs, &record).with_context(|| {
+            format!(
+                "failed to recover pending update {}; preserve recovery evidence and resolve the error before retrying startup",
+                record.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn recover_single_update_shared(
+    prepared: &crate::server_transition::PreparedUpdate,
+    db: &Arc<parking_lot::Mutex<Database>>,
+    dirs: &QumaDirs,
+    record: &crate::db::mods::PendingUpdate,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    let (effective_root, exists) = if record.item_type == "addon" {
+        let addon = db.lock().get_addon(record.mod_db_id)?;
+        let Some(addon) = addon else {
+            db.lock().delete_pending_update(record.id)?;
+            return Ok(());
+        };
+        (resolve_mod_root(dirs, addon.disabled), true)
+    } else {
+        let m = db.lock().get_mod(record.mod_db_id)?;
+        let Some(m) = m else {
+            db.lock().delete_pending_update(record.id)?;
+            return Ok(());
+        };
+        (resolve_mod_root(dirs, m.disabled), true)
+    };
+    if !exists {
+        bail!("pending update owner disappeared")
+    }
+    let new_files: Vec<ExtractedFile> = serde_json::from_str(&record.new_file_paths)
+        .context("failed to parse new_file_paths JSON from pending_updates")?;
+    let old_paths: Vec<String> = serde_json::from_str(&record.old_file_paths)
+        .context("failed to parse old_file_paths JSON from pending_updates")?;
+    match assess_recovery_state(&effective_root, &new_files, &old_paths) {
+        RecoveryOutcome::AllNewPresent => {
+            let db = db.lock();
+            let tx = db.begin_transaction()?;
+            if record.item_type == "addon" {
+                db.delete_files_for_addon(record.mod_db_id)?;
+                record_extracted_addon_files(&db, record.mod_db_id, &new_files)?;
+                db.update_addon(
+                    record.mod_db_id,
+                    record.version_id,
+                    &record.version_str,
+                    None,
+                )?;
+            } else {
+                db.delete_files_for_mod(record.mod_db_id)?;
+                record_extracted_files(&db, record.mod_db_id, &new_files)?;
+                db.update_mod(record.mod_db_id, record.version_id, &record.version_str)?;
+            }
+            db.delete_pending_update(record.id)?;
+            tx.commit()?;
+        }
+        RecoveryOutcome::OldFilesIntact => {
+            db.lock().delete_pending_update(record.id)?;
+        }
+        RecoveryOutcome::PartialCopy { present, total } => {
+            cleanup_partial_copy(&effective_root, &new_files, &old_paths);
+            bail!("pending update {id} remains dirty after partial filesystem copy ({present}/{total} new files); restore and retry", id = record.id);
+        }
+        RecoveryOutcome::Ambiguous => {
+            bail!(
+                "pending update {} has unresolved filesystem evidence",
+                record.id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Count how many files from `new_files` exist on disk under `spt_dir` with
 /// correct XXH3-128 hashes. Used by recovery to determine update completion state.
 fn count_verified_files(root: &Path, new_files: &[ExtractedFile]) -> usize {
@@ -1144,6 +1266,7 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
 
 /// Legacy standalone migration, retaining its disabled-mod prerequisite.
 /// Addon-only migration is available only to prepared web/serve startup.
+#[allow(dead_code)]
 pub fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
     migrate_disabled_to_stash_inner(db, dirs, false)
 }
