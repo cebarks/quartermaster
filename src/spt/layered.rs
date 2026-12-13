@@ -17,6 +17,9 @@ thread_local! {
 pub(crate) struct LayeredFiles {
     scopes: Vec<(usize, ScopedDir)>,
     missing_roots: Vec<std::path::PathBuf>,
+    installation: std::path::PathBuf,
+    namespace_roots: Vec<std::path::PathBuf>,
+    runtime: super::layout::RuntimeLayout,
 }
 
 impl LayeredFiles {
@@ -97,6 +100,107 @@ impl LayeredFiles {
         bail!("metadata-only publication discovery requires Linux")
     }
 
+    pub(crate) fn runtime_layout(&self) -> super::layout::RuntimeLayout {
+        self.runtime
+    }
+
+    /// Inspect only fixed publication prefixes, never sweep unrelated game trees.
+    /// Root listings obtain names only; retained scoped identities fence the
+    /// ambient directory names before and after. Payload opens stay confined.
+    pub(crate) fn validate_publication_namespace(&self) -> Result<()> {
+        fn spelling(
+            names: impl IntoIterator<Item = std::ffi::OsString>,
+            expected: &[&str],
+        ) -> Result<()> {
+            for name in names {
+                if let Some(name) = name.to_str() {
+                    for canonical in expected {
+                        if name.eq_ignore_ascii_case(canonical) && name != *canonical {
+                            bail!("aliased publication namespace");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        self.verify_identity()?;
+        for root in &self.namespace_roots {
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let names = entries
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            spelling(
+                names,
+                &["BepInEx", "EscapeFromTarkov_Data", "SPT", "SPT_Runtime"],
+            )?;
+        }
+        let runtime = self.runtime.directory();
+        for (_, scope) in &self.scopes {
+            for (prefix, expected) in [
+                ("BepInEx".to_owned(), &["plugins", "patchers", "config"][..]),
+                ("EscapeFromTarkov_Data".to_owned(), &["Managed"][..]),
+                (runtime.to_owned(), &["user"][..]),
+                (format!("{runtime}/user"), &["mods"][..]),
+            ] {
+                scope.require_unaliased_directories(Path::new(&prefix))?;
+                match scope.file_names(Path::new(&prefix)) {
+                    Ok(names) => spelling(names, expected)?,
+                    Err(e) if is_not_found(&e) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.verify_identity()
+    }
+
+    /// Every immediate declaration candidate, including lower declarations hidden
+    /// by masks. A hidden expected declaration must not become a proven empty set.
+    pub(crate) fn declaration_candidates(&self) -> Result<BTreeSet<std::path::PathBuf>> {
+        let root = Path::new(self.runtime.directory()).join("user/mods");
+        let mut candidates = BTreeSet::new();
+        for (_, scope) in &self.scopes {
+            let names = match scope.file_names(&root) {
+                Ok(names) => names,
+                Err(e) if is_not_found(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            for name in names {
+                if name.as_encoded_bytes().starts_with(b".wh.") {
+                    continue;
+                }
+                let directory = root.join(name);
+                let kind = scope
+                    .entry_type(&directory)?
+                    .ok_or_else(|| anyhow::anyhow!("server mod namespace changed"))?;
+                if kind.is_symlink() {
+                    bail!("aliased server mod directory");
+                }
+                if !kind.is_dir() {
+                    continue;
+                }
+                let entries = scope.file_names(&directory)?;
+                for entry in entries {
+                    let name = entry
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-UTF8 declaration name"))?;
+                    if name.eq_ignore_ascii_case("bundles.json")
+                        || name.eq_ignore_ascii_case(".wh.bundles.json")
+                    {
+                        if name != "bundles.json" && name != ".wh.bundles.json" {
+                            bail!("aliased bundle declaration");
+                        }
+                        candidates.insert(directory.join("bundles.json"));
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     pub(crate) fn open(dirs: &QumaDirs) -> Result<Self> {
         let roots = if dirs.is_legacy() {
             vec![dirs.spt_server.clone()]
@@ -107,6 +211,7 @@ impl LayeredFiles {
                 dirs.spt_server.clone(),
             ]
         };
+        let namespace_roots = roots.clone();
         let mut scopes = Vec::new();
         let mut missing_roots = Vec::new();
         for (layer, root) in roots.into_iter().enumerate() {
@@ -125,12 +230,18 @@ impl LayeredFiles {
         Ok(Self {
             scopes,
             missing_roots,
+            installation: dirs.spt_server.clone(),
+            namespace_roots,
+            runtime: super::layout::detect_layout(&dirs.spt_server)?,
         })
     }
 
     /// Recheck retained directories and absent candidates without reopening
     /// source bytes or changing layer precedence.
     pub(crate) fn verify_identity(&self) -> Result<()> {
+        if super::layout::detect_layout(&self.installation)? != self.runtime {
+            bail!("installation runtime layout changed during observation");
+        }
         for (_, scope) in &self.scopes {
             scope.verify_identity()?;
         }
@@ -331,6 +442,9 @@ mod native_whiteout_tests {
         Ok(LayeredFiles {
             scopes: vec![(0, ScopedDir::open(upper)?), (1, ScopedDir::open(lower)?)],
             missing_roots: Vec::new(),
+            installation: lower.to_owned(),
+            namespace_roots: vec![upper.to_owned(), lower.to_owned()],
+            runtime: super::super::layout::detect_layout(lower)?,
         })
     }
 

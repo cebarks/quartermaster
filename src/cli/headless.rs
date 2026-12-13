@@ -29,7 +29,7 @@ pub enum HeadlessAction {
         /// Read-only: do not create a lock, receipt or payload
         #[arg(long)]
         check: bool,
-        /// Rehash all placed files instead of using cached evidence
+        /// Rehash placed files; with --check also diagnose complete publication evidence
         #[arg(long)]
         full: bool,
     },
@@ -329,8 +329,45 @@ async fn cmd_prepare(
     let (host, port) = crate::server_detect::resolve_server_addr(&config, dirs);
     let spt = crate::spt::server::SptClient::new(&host, port)?;
     let db = crate::db::Database::open_read_only(&dirs.db_path())?;
-    let policy = PolicySnapshot::load(&db)?;
     let manager = crate::container::ContainerManager::new(30)?;
+    if check && full {
+        use crate::headless::provisioning::{
+            inventory::{Facts, Source},
+            PublicationDiagnosis,
+        };
+        let db = parking_lot::Mutex::new(db);
+        let facts = Facts::load(&db.lock())?;
+        let source = Source {
+            dirs,
+            db: &db,
+            spt: &spt,
+            server_container: config.server_container.as_deref(),
+            manager: &manager,
+        };
+        let result = runtime::check_publication_client(&source, facts, client).await;
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                let diagnosis = PublicationDiagnosis {
+                    unavailable: vec![error.to_string()],
+                    ..Default::default()
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "publication": diagnosis,
+                    }))?
+                );
+                return Err(error);
+            }
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.publication.as_ref().is_some_and(|p| p.complete) {
+            bail!("headless publication unavailable or incomplete; see diagnostic report");
+        }
+        return Ok(());
+    }
+    let policy = PolicySnapshot::load(&db)?;
     if let Some(guard) = guard {
         runtime::prepare_stopped_client_with_mode(
             &manager, dirs, &spt, policy, client, guard, mode,

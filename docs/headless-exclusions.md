@@ -109,6 +109,25 @@ and requires strict stopped-container inspection; it does not stop, start or
 create a client, drain the queue, or grant creation proof from an empty native
 inspection. Resolve conflicts or publication errors before retrying.
 
+With `--check --full`, the JSON report also contains a `publication` diagnosis.
+This requires a configured, running Quartermaster-managed `server_container`;
+the selected config file and `QUMA_*` overrides select both its inspection and
+the SPT endpoint. The diagnostic compares every effective immediate server mod
+`bundles.json` (including untracked mods) with two full live bundle responses,
+verifies payload bytes, and rechecks server ID/boot, loaded mods, source roots,
+namespace and database facts. Matching incomplete responses are not completeness
+proof. Missing, masked, malformed, aliased or inconsistent evidence refuses with
+a nonzero exit and an unavailable/incomplete diagnosis, without manufacturing
+credentials or creating state. Ordinary checks and mutating preparation retain
+their existing behavior; this diagnostic does not change actual Start paths.
+
+`publication.complete` and `publication.launch_eligible` are separate: a genuinely
+empty publication can be complete, but cannot launch a headless game without
+eligible Fika Core and Headless plugins. Configuration defaults are certified
+separately from shared payloads and remain private seed-only settings. All
+server-required bundles are checked even when the corresponding client plugin
+group is excluded. Missing files never constitute proof of an uninstall.
+
 Mod groups marked `exclude_headless` control tracked client files in each managed headless client's private native overlay. Exclusion never deletes shared player/server publications or per-client configuration. Existing private copies are verified and quarantined outside the game view; lower-only payloads are hidden through native copy-on-write overlay operations. Re-inclusion restores verified current published bytes rather than stale quarantined bytes, and unrelated files and unowned masks remain untouched.
 
 ## Managed lifecycle

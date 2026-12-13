@@ -65,6 +65,14 @@ impl ManifestServer {
     }
 
     pub(crate) fn start() -> Self {
+        Self::listen(false)
+    }
+
+    fn start_publication() -> Self {
+        Self::listen(true)
+    }
+
+    fn listen(publication: bool) -> Self {
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -110,6 +118,10 @@ impl ManifestServer {
                 if request.starts_with(b"GET /singleplayer/bundles ") {
                     count.fetch_add(1, Ordering::SeqCst);
                     let body = b"[{\"ModPath\":\"user/mods/Example\",\"FileName\":\"example.bundle\",\"Crc\":2776314621,\"Size\":6}]";
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(body).unwrap();
+                } else if publication && request.starts_with(b"GET /launcher/v2/mods ") {
+                    let body = br#"{"Response":{"ExampleGuid":{"ModGuid":"ExampleGuid"}}}"#;
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                     stream.write_all(body).unwrap();
                 } else {
@@ -999,6 +1011,7 @@ where
         case.starts_with("diagnostic-publication-") || case.starts_with("descriptor-") || cold;
     let diagnostic = case.starts_with("diagnostic-") && !publication;
     let diagnostic_running = diagnostic && case.contains("-running-");
+    let diagnostic_full = diagnostic && case.contains("-full-");
     let diagnostic_injection = if case.ends_with("-upper") {
         "upper"
     } else if case.ends_with("-journal") {
@@ -1006,7 +1019,13 @@ where
     } else {
         "stable"
     };
-    let mut diagnostic_manifest = diagnostic.then(ManifestServer::start);
+    let mut diagnostic_manifest = diagnostic.then(|| {
+        if diagnostic_full {
+            ManifestServer::start_publication()
+        } else {
+            ManifestServer::start()
+        }
+    });
     // Keep the WAL writer connection open so the read-only CLI has valid sidecars.
     let diagnostic_db = diagnostic.then(|| {
         Arc::new(parking_lot::Mutex::new(
@@ -1017,6 +1036,9 @@ where
         let mut config = crate::config::Config::default();
         config.server_host = Some("127.0.0.1".into());
         config.server_port = Some(server.port);
+        if diagnostic_full {
+            config.server_container = Some("diagnostic-spt".into());
+        }
         config.save(&dirs.config_path()).unwrap();
         for (path, bytes) in [
             ("BepInEx/plugins/Example.dll", b"plugin".as_slice()),
@@ -1029,6 +1051,14 @@ where
             let p = dirs.mod_overlay().join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, bytes).unwrap();
+        }
+        if diagnostic_full {
+            std::fs::write(
+                dirs.mod_overlay()
+                    .join("SPT_Runtime/user/mods/Example/bundles.json"),
+                br#"{"manifest":[{"key":"example.bundle"}]}"#,
+            )
+            .unwrap();
         }
         let p = dirs.spt_server.join("BepInEx/config/example.cfg");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1381,6 +1411,8 @@ where
                 .unwrap();
                 serde_json::json!({"Id":"owned-id", "Name":"/fika-headless-1", "State":state})
                     .to_string()
+            } else if diagnostic_full && line == "GET /containers/diagnostic-spt/json HTTP/1.1" {
+                serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Running":true,"StartedAt":"2026-12-13T10:00:00Z"}}).to_string()
             } else if line.contains("/json") {
                 inspects += 1;
                 if scenario.starts_with("diagnostic-")
@@ -2079,16 +2111,27 @@ where
             barrier_observation.unwrap_err()
         );
         assert_eq!(
-            trace.iter().filter(|s| s.contains("/json")).count(),
+            trace
+                .iter()
+                .filter(|s| s.as_str() == "GET /containers/fika-headless-1/json HTTP/1.1")
+                .count(),
             if diagnostic_running { 2 } else { 3 }
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|s| s.as_str() == "GET /containers/diagnostic-spt/json HTTP/1.1")
+                .count(),
+            if diagnostic_full { 2 } else { 0 }
         );
         assert!(
             trace
                 .iter()
-                .all(|s| s == "GET /containers/fika-headless-1/json HTTP/1.1"),
+                .all(|s| s == "GET /containers/fika-headless-1/json HTTP/1.1"
+                    || (diagnostic_full && s == "GET /containers/diagnostic-spt/json HTTP/1.1")),
             "lifecycle mutation: {trace:?}"
         );
-        assert_eq!(manifest_count, 1);
+        assert_eq!(manifest_count, if diagnostic_full { 2 } else { 1 });
         assert!(out.status.success(), "inner diagnostic: {output}\n{errors}");
         assert_eq!(receipt_present, !case.ends_with("-missing"));
         assert!(!fixture_path.exists());
