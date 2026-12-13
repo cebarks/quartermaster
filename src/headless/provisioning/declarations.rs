@@ -4,9 +4,30 @@ use super::{
     *,
 };
 
-fn declaration_path(layers: &LayeredFiles, row: &TrackedFact) -> Result<Option<PathBuf>> {
-    let path = portable(&row.path)?;
-    let Some(suffix) = crate::spt::layout::server_mod_suffix(&row.path) else {
+fn declaration_path(layers: &LayeredFiles, name: &str) -> Result<Option<PathBuf>> {
+    let path = portable(name)?;
+    let components: Vec<_> = name.split('/').collect();
+    if components.len() >= 5
+        && components[1].eq_ignore_ascii_case("user")
+        && components[2].eq_ignore_ascii_case("mods")
+    {
+        let declaration =
+            components.len() == 5 && components[4].eq_ignore_ascii_case("bundles.json");
+        let payload = components.len() > 5 && components[4].eq_ignore_ascii_case("bundles");
+        if declaration || payload {
+            anyhow::ensure!(
+                crate::spt::layout::server_mod_suffix(name).is_some()
+                    && components[4]
+                        == if declaration {
+                            "bundles.json"
+                        } else {
+                            "bundles"
+                        },
+                "aliased tracked bundle declaration or payload locator"
+            );
+        }
+    }
+    let Some(suffix) = crate::spt::layout::server_mod_suffix(name) else {
         return Ok(None);
     };
     let parts: Vec<_> = suffix.split('/').collect();
@@ -32,10 +53,26 @@ fn declaration_path(layers: &LayeredFiles, row: &TrackedFact) -> Result<Option<P
 fn candidates(layers: &LayeredFiles, facts: &Facts) -> Result<BTreeSet<PathBuf>> {
     let mut candidates = layers.declaration_candidates()?;
     for row in &facts.tracked {
-        if let Some(path) = declaration_path(layers, row)? {
+        if let Some(path) = declaration_path(layers, &row.path)? {
             candidates.insert(path);
         }
     }
+    for path in facts.previous.keys().chain(facts.sealed_removals.keys()) {
+        if let Some(declaration) = declaration_path(
+            layers,
+            path.to_str().context("non-UTF8 historical declaration")?,
+        )? {
+            candidates.insert(declaration);
+        }
+    }
+    super::inventory::validate_namespace(
+        candidates
+            .iter()
+            .chain(facts.previous.keys())
+            .chain(facts.sealed_removals.keys())
+            .map(PathBuf::as_path),
+    )
+    .context("aliased bundle declarations")?;
     Ok(candidates)
 }
 
@@ -89,6 +126,7 @@ pub(super) fn expected_bundles(layers: &LayeredFiles, facts: &Facts) -> Result<V
                 rows.iter().all(|row| !facts.enabled(row)),
                 "sealed declaration removal conflicts with enabled ownership"
             );
+            super::inventory::removal_witness(layers, facts, &declaration, false)?;
             continue;
         }
         let found = layers.read_exact_source(&declaration, false)?;
@@ -183,6 +221,10 @@ pub(super) fn witnesses(layers: &LayeredFiles, facts: &Facts) -> Result<Vec<Witn
     let mut witnesses = Vec::new();
     for source in candidates(layers, facts)? {
         if facts.sealed_removals.contains_key(&source) {
+            if let Some(witness) = super::inventory::removal_witness(layers, facts, &source, false)?
+            {
+                witnesses.push(witness);
+            }
             continue;
         }
         if let Some((layer, file)) = layers.read_exact_source(&source, false)? {

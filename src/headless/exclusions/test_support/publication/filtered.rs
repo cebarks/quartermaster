@@ -229,6 +229,192 @@ async fn b1_input_availability_managed_and_conflicting_claims() {
     }
 }
 
+// Counterfactual: group exclusion skips validation of an enabled tracked source.
+async fn excluded_source_refuses(case: &str) {
+    use crate::headless::provisioning::inventory::{observe, Availability};
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for path in [
+            "BepInEx/plugins/Excluded.dll",
+            "EscapeFromTarkov_Data/Managed/Excluded.dll",
+        ] {
+            let f = manifest::B1Publication::new(runtime).await;
+            {
+                let db = f.db.lock();
+                let owner = db
+                    .insert_mod(None, None, "Excluded", None, "1", "local", None, None)
+                    .unwrap();
+                let group = db
+                    .insert_group("Excluded", "excluded", "optional", true)
+                    .unwrap();
+                db.set_mod_group(owner, Some(group)).unwrap();
+                let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"original"));
+                let file = db.insert_file(owner, path, Some(&hash), Some(8)).unwrap();
+                if case == "pending" {
+                    db.conn()
+                        .execute(
+                            "INSERT INTO pending_file_rehashes (file_id) VALUES (?1)",
+                            [file],
+                        )
+                        .unwrap();
+                }
+            }
+            if case != "missing" {
+                f.write(
+                    path,
+                    if case == "changed" {
+                        b"replaced"
+                    } else {
+                        b"original"
+                    },
+                );
+            }
+            if case == "masked" {
+                let mask = f
+                    .dirs
+                    .mod_overlay()
+                    .join(Path::new(path).parent().unwrap())
+                    .join(".wh.Excluded.dll");
+                std::fs::create_dir_all(mask.parent().unwrap()).unwrap();
+                std::fs::write(mask, b"").unwrap();
+            }
+            let mut facts = f.facts();
+            facts.previous.insert(
+                Path::new(path).to_owned(),
+                format!("{:x}", sha2::Sha256::digest(b"original")),
+            );
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            let accepted = result.as_ref().is_ok_and(|o| o.complete);
+            assert_eq!(
+                accepted,
+                case == "valid",
+                "{runtime} {path} {case}: excluded enabled source escaped validation"
+            );
+            if case == "valid" {
+                assert_eq!(
+                    result.unwrap().availability[Path::new(path)],
+                    Availability::Exclude
+                );
+            }
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_excluded_missing() {
+    excluded_source_refuses("missing").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_masked() {
+    excluded_source_refuses("masked").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_pending() {
+    excluded_source_refuses("pending").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_changed() {
+    excluded_source_refuses("changed").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_valid() {
+    excluded_source_refuses("valid").await;
+}
+
+// Counterfactuals: tombstones match only exact names, ignore replacement bytes,
+// or let a disabled owner excuse contradictory historical digest evidence.
+#[tokio::test]
+async fn b1_fix_history_suppression() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for case in ["case-alias", "replacement", "inconsistent", "stale-control"] {
+            let f = manifest::B1Publication::new(runtime).await;
+            let source = Path::new("BepInEx/plugins/Old.dll");
+            let digest = format!("{:x}", sha2::Sha256::digest(b"original"));
+            if case == "inconsistent" {
+                let db = f.db.lock();
+                let owner = db
+                    .insert_mod(None, None, "Disabled", None, "1", "local", None, None)
+                    .unwrap();
+                db.insert_file(owner, source.to_str().unwrap(), None, None)
+                    .unwrap();
+                db.conn()
+                    .execute(
+                        "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                        [owner],
+                    )
+                    .unwrap();
+            }
+            let mut facts = f.facts();
+            facts.previous.insert(source.to_owned(), digest.clone());
+            facts.sealed_removals.insert(
+                source.to_owned(),
+                if case == "inconsistent" {
+                    "0".repeat(64)
+                } else {
+                    digest
+                },
+            );
+            if case != "inconsistent" {
+                f.write(
+                    if case == "case-alias" {
+                        "BepInEx/plugins/old.dll"
+                    } else {
+                        source.to_str().unwrap()
+                    },
+                    if case == "replacement" {
+                        b"replaced"
+                    } else {
+                        b"original"
+                    },
+                );
+            }
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert_eq!(
+                result.as_ref().is_ok_and(|o| o.complete),
+                case == "stale-control",
+                "{runtime} {case}: historical suppression admitted inconsistent source evidence"
+            );
+            if case == "stale-control" {
+                assert!(result.unwrap().inventory.files.is_empty());
+            }
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_history_inconsistent_disabled() {
+    use crate::headless::provisioning::inventory::observe;
+    let f = manifest::B1Publication::new("SPT_Runtime").await;
+    let path = "BepInEx/plugins/Old.dll";
+    {
+        let db = f.db.lock();
+        let owner = db
+            .insert_mod(None, None, "Disabled", None, "1", "local", None, None)
+            .unwrap();
+        db.insert_file(owner, path, None, None).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                [owner],
+            )
+            .unwrap();
+    }
+    let mut facts = f.facts();
+    facts.previous.insert(
+        path.into(),
+        format!("{:x}", sha2::Sha256::digest(b"original")),
+    );
+    facts.sealed_removals.insert(path.into(), "0".repeat(64));
+    assert!(
+        observe(&f.source(), facts).await.is_err(),
+        "disabled owner excused inconsistent historical hashes"
+    );
+}
+
 const TARGET: &str = "BepInEx/plugins/BaseOnly.dll";
 const TRACKED_HASH: &str = "05d9d82d90ff93c314d41d347b58076e";
 const SOURCE_SHA256: &str = "5975e357ef8331a9d86082f1cf445a05b4200fdd0d621aecfd4ee8cba3a5059f";

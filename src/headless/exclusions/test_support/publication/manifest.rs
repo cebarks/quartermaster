@@ -133,7 +133,7 @@ pub(crate) fn run_manifest_matrix(test_name: &'static str) {
 pub(super) struct B1Publication {
     _root: tempfile::TempDir,
     pub(super) dirs: crate::dirs::QumaDirs,
-    pub(super) db: parking_lot::Mutex<crate::db::Database>,
+    pub(super) db: std::sync::Arc<parking_lot::Mutex<crate::db::Database>>,
     pub(super) https: OwnedManifest,
     _docker: wiremock::MockServer,
     manager: crate::container::ContainerManager,
@@ -150,7 +150,9 @@ impl B1Publication {
         let root = tempfile::tempdir().unwrap();
         let dirs = crate::dirs::QumaDirs::from_root(root.path().to_owned());
         std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
-        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let db = Arc::new(parking_lot::Mutex::new(
+            crate::db::Database::open_in_memory().unwrap(),
+        ));
         let https = OwnedManifest::start_for_supervisor(
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
@@ -158,7 +160,7 @@ impl B1Publication {
         https.set_body("[]");
         let docker = MockServer::start().await;
         Mock::given(method("GET")).and(path_regex(r"/containers/configured-server/json$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Running":true,"StartedAt":"2026-12-13T10:00:00Z"}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"StartedAt":"2026-12-13T10:00:00Z"},"HostConfig":{"Binds":[format!("{}:/opt/server:rw,Z",dirs.spt_runtime().display())]},"Mounts":[]})))
             .mount(&docker).await;
         let manager = crate::container::ContainerManager::with_test_connection(
             bollard::Docker::connect_with_http(&docker.uri(), 10, bollard::API_DEFAULT_VERSION)
@@ -222,6 +224,270 @@ impl Drop for B1Publication {
     fn drop(&mut self) {
         self.https.stop_join().unwrap();
     }
+}
+
+// The marker is installation-scoped and opt-in; ordinary tests never create it.
+// A bounded filesystem handshake holds the second bulk scan while an actor changes evidence.
+pub(crate) fn b1_revalidation_barrier(root: &std::path::Path) {
+    if !root.join("b1-hold-revalidation").exists() {
+        return;
+    }
+    std::fs::write(root.join("b1-revalidation-held"), b"").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !root.join("b1-release-revalidation").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "revalidation actor did not release barrier"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_tracked_declaration_prefix_aliases() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for suffix in [
+            "user/Mods/Fresh/bundles.json",
+            "User/mods/Fresh/bundles/nested/A.bundle",
+            "user/mods/Fresh/Bundles/A.bundle",
+        ] {
+            let f = B1Publication::new(runtime).await;
+            {
+                let db = f.db.lock();
+                let owner = db
+                    .insert_mod(None, None, "Fresh", None, "1", "local", None, None)
+                    .unwrap();
+                db.insert_file(owner, &format!("{runtime}/{suffix}"), None, None)
+                    .unwrap();
+            }
+            let before = f.snapshot();
+            assert!(
+                observe(&f.source(), f.facts()).await.is_err(),
+                "{runtime}/{suffix}: absent tracked declaration alias escaped classification"
+            );
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_sealed_declaration_replacement() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for stale in [false, true] {
+            let f = B1Publication::new(runtime).await;
+            let declaration = format!("{runtime}/user/mods/Retired/bundles.json");
+            let original = br#"{"manifest":[]}"#;
+            f.write(
+                &declaration,
+                if stale {
+                    original
+                } else {
+                    br#"{"manifest":[{"key":"A.bundle"}]}"#
+                },
+            );
+            f.write(
+                &format!("{runtime}/user/mods/Retired/bundles/A.bundle"),
+                b"replacement",
+            );
+            let mut facts = f.facts();
+            let digest = format!("{:x}", sha2::Sha256::digest(original));
+            facts
+                .previous
+                .insert(declaration.clone().into(), digest.clone());
+            facts.sealed_removals.insert(declaration.into(), digest);
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert_eq!(
+                result.as_ref().is_ok_and(|o| o.complete),
+                stale,
+                "{runtime}: removal evidence hid an effective replacement declaration"
+            );
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_retired_bundle_payload_replacement() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for stale in [false, true] {
+            let f = B1Publication::new(runtime).await;
+            let declaration = format!("{runtime}/user/mods/Retired/bundles.json");
+            let payload = format!("{runtime}/user/mods/Retired/bundles/A.bundle");
+            let manifest = br#"{"manifest":[{"key":"A.bundle"}]}"#;
+            f.write(&declaration, manifest);
+            f.write(&payload, if stale { b"original" } else { b"replaced" });
+            let mut facts = f.facts();
+            for (source, bytes) in [
+                (declaration, manifest.as_slice()),
+                (payload, b"original".as_slice()),
+            ] {
+                let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+                facts.previous.insert(source.clone().into(), digest.clone());
+                facts.sealed_removals.insert(source.into(), digest);
+            }
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert_eq!(
+                result.as_ref().is_ok_and(|o| o.complete),
+                stale,
+                "{runtime}: retirement hid replacement bundle bytes"
+            );
+            if stale {
+                assert!(result.unwrap().inventory.files.is_empty());
+            }
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_retired_declaration_limit() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        let f = B1Publication::new(runtime).await;
+        let path = format!("{runtime}/user/mods/Retired/bundles.json");
+        let bytes = vec![b' '; 8 * 1024 * 1024 + 1];
+        f.write(&path, &bytes);
+        let mut facts = f.facts();
+        facts
+            .sealed_removals
+            .insert(path.into(), format!("{:x}", sha2::Sha256::digest(&bytes)));
+        let before = f.snapshot();
+        let error = observe(&f.source(), facts)
+            .await
+            .err()
+            .expect("retired declaration bypassed the metadata bound");
+        assert!(
+            format!("{error:#}").contains("exceeds metadata limit"),
+            "{error:#}"
+        );
+        assert_eq!(f.snapshot(), before);
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_first_http_root_replacement() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        let f = B1Publication::new(runtime).await;
+        let server = f.dirs.spt_server.clone();
+        let old = f.dirs.root.join("retained-original-server");
+        let expected = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured = expected.clone();
+        let root = f.dirs.root.clone();
+        f.https.set_first_action(move || {
+            std::fs::rename(&server, old).unwrap();
+            std::fs::create_dir_all(server.join(runtime)).unwrap();
+            let mut snapshot = std::collections::BTreeMap::new();
+            super::snapshot(&root, &root, &mut snapshot);
+            *captured.lock().unwrap() = Some(snapshot);
+        });
+        assert!(
+            observe(&f.source(), f.facts()).await.is_err(),
+            "{runtime}: first HTTP read replaced a source root before it was retained"
+        );
+        assert_eq!(f.snapshot(), expected.lock().unwrap().take().unwrap());
+    }
+}
+
+async fn second_scan_change(case: &str) {
+    use crate::headless::provisioning::inventory::observe;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, ResponseTemplate,
+    };
+    for runtime in ["SPT", "SPT_Runtime"] {
+        let f = B1Publication::new(runtime).await;
+        f.write("BepInEx/plugins/Stable.dll", b"unchanged");
+        let owner =
+            f.db.lock()
+                .insert_mod(None, None, "Metadata", None, "1", "local", None, None)
+                .unwrap();
+        let changed = Arc::new(AtomicBool::new(false));
+        let boot_state = changed.clone();
+        let expected_bind = format!("{}:/opt/server:rw,Z", f.dirs.spt_runtime().display());
+        Mock::given(method("GET")).and(path_regex(r"/containers/configured-server/json$")).respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":if boot_state.load(Ordering::SeqCst) {"b".repeat(64)} else {"a".repeat(64)},"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"StartedAt":"2026-12-13T10:00:00Z"},"HostConfig":{"Binds":[expected_bind]},"Mounts":[]}))
+        }).with_priority(1).mount(&f._docker).await;
+        std::fs::write(f.dirs.root.join("b1-hold-revalidation"), b"").unwrap();
+        let root = f.dirs.root.clone();
+        let db = f.db.clone();
+        let loaded = f.https.loaded_body_handle();
+        let case_owned = case.to_owned();
+        let actor = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !root.join("b1-revalidation-held").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "second scan did not reach barrier"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            match case_owned.as_str() {
+                "boot" => changed.store(true, Ordering::SeqCst),
+                "metadata" => {
+                    db.lock()
+                        .conn()
+                        .execute(
+                            "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                            [owner],
+                        )
+                        .unwrap();
+                }
+                "loaded" => {
+                    *loaded.lock().unwrap() = r#"{"Response":{"late-guid":{"Name":"Late"}}}"#
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(root.join("b1-release-revalidation"), b"").unwrap();
+            let mut snapshot = std::collections::BTreeMap::new();
+            super::snapshot(&root, &root, &mut snapshot);
+            snapshot
+        });
+        let result = observe(&f.source(), f.facts()).await;
+        let after_actor = actor.join().unwrap();
+        let error = result.err().unwrap_or_else(|| {
+            panic!("{runtime} {case}: final evidence checks ran before the second bulk scan")
+        });
+        let expected = if case == "metadata" {
+            "metadata changed during observation"
+        } else {
+            "boot or loaded mod set changed"
+        };
+        assert!(
+            error.to_string().contains(expected),
+            "{runtime} {case}: {error:#}"
+        );
+        assert_eq!(f.snapshot(), after_actor);
+        assert!(f
+            ._docker
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method == "GET"));
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_second_scan_boot() {
+    second_scan_change("boot").await;
+}
+#[tokio::test]
+async fn b1_fix_second_scan_metadata() {
+    second_scan_change("metadata").await;
+}
+#[tokio::test]
+async fn b1_fix_second_scan_loaded() {
+    second_scan_change("loaded").await;
 }
 
 const B1_SUBSET: &str =
