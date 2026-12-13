@@ -115,6 +115,9 @@ jobs:
               else:
                   print(f"package {name}: version={fields.get('Version', 'unavailable')[:512]} status={fields.get('Status', 'unavailable')[:512]}")
           PY
+      - name: SQLite maintenance guardrails
+        timeout-minutes: 2
+        run: python3 -m unittest discover -s scripts -p 'test_sqlite_backup_lifetime.py' -v
       # TODO(debt): Restore these three hosted namespace cases after #407 qualifies
       # an isolated runner. Keep them active locally; do not weaken their assertions.
       - run: |
