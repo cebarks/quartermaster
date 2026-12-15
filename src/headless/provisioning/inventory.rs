@@ -9,6 +9,8 @@ pub(crate) struct Source<'a> {
     pub spt: &'a SptClient,
     pub server_container: Option<&'a str>,
     pub manager: &'a ContainerManager,
+    #[cfg(test)]
+    pub observation_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +23,21 @@ pub(crate) struct Boot {
 pub(crate) enum OwnerKey {
     Mod(i64),
     Addon(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnerMetadata {
+    pub forge_id: Option<i64>,
+    pub forge_version_id: Option<i64>,
+    pub name: String,
+    pub slug: Option<String>,
+    pub version: String,
+    pub installed_at: String,
+    pub updated_at: Option<String>,
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+    pub guid: Option<String>,
+    pub mod_version_constraint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +59,7 @@ pub(crate) struct TrackedFact {
     pub source: String,
 }
 
-type Dependency = (
+pub(crate) type Dependency = (
     i64,
     Option<i64>,
     Option<i64>,
@@ -50,30 +67,69 @@ type Dependency = (
     Option<String>,
 );
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetirementEvidence {
+    pub lineage: String,
+    pub path: String,
+    pub sha256: String,
+    pub sealed_revision: i64,
+    pub role: String,
+    pub reason: String,
+}
+
 /// Owned metadata, captured before filtering client roles. Prior locators and
 /// sealed removals are explicit evidence inputs; absence never manufactures one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub owners: BTreeMap<OwnerKey, OwnerFact>,
+    pub owner_metadata: BTreeMap<OwnerKey, OwnerMetadata>,
+    pub groups: BTreeMap<i64, (String, String, String, bool)>,
     pub tracked: Vec<TrackedFact>,
-    dependencies: Vec<Dependency>,
+    pub history_interval: Option<(String, i64, i64)>,
+    pub prior_owner_metadata: BTreeMap<OwnerKey, OwnerMetadata>,
+    pub prior_owners: BTreeMap<OwnerKey, OwnerFact>,
+    pub prior_tracked: BTreeMap<PathBuf, TrackedFact>,
+    pub dependencies: Vec<Dependency>,
     pub previous: BTreeMap<PathBuf, String>,
+    pub previous_roles: BTreeMap<PathBuf, String>,
     pub sealed_removals: BTreeMap<PathBuf, String>,
+    pub retirement_evidence: Vec<RetirementEvidence>,
 }
 
 /// Caller owns the single encompassing transaction (also usable by the later stamp reader).
 pub(crate) fn load_in_snapshot(db: &Database) -> Result<Facts> {
-    let groups: BTreeMap<_, _> = db
-        .list_groups()?
-        .into_iter()
+    let group_rows = db.list_groups()?;
+    let groups: BTreeMap<_, _> = group_rows
+        .iter()
         .map(|g| (g.id, g.exclude_headless))
         .collect();
+    let group_metadata = group_rows
+        .into_iter()
+        .map(|g| (g.id, (g.name, g.slug, g.tier, g.exclude_headless)))
+        .collect();
     let mut owners = BTreeMap::new();
+    let mut owner_metadata = BTreeMap::new();
     for m in db.list_mods()? {
         let excluded = match m.group_id {
             Some(id) => *groups.get(&id).context("orphaned mod group membership")?,
             None => false,
         };
+        owner_metadata.insert(
+            OwnerKey::Mod(m.id),
+            OwnerMetadata {
+                forge_id: m.forge_mod_id,
+                forge_version_id: m.forge_version_id,
+                name: m.name.clone(),
+                slug: m.slug.clone(),
+                version: m.version.clone(),
+                installed_at: m.installed_at.clone(),
+                updated_at: m.updated_at.clone(),
+                source: Some(m.source.clone()),
+                source_url: m.source_url.clone(),
+                guid: m.guid.clone(),
+                mod_version_constraint: None,
+            },
+        );
         owners.insert(
             OwnerKey::Mod(m.id),
             OwnerFact {
@@ -87,6 +143,22 @@ pub(crate) fn load_in_snapshot(db: &Database) -> Result<Facts> {
     for a in db.list_addons()? {
         let parent = OwnerKey::Mod(a.parent_mod_id);
         let p = owners.get(&parent).context("orphaned addon parent")?;
+        owner_metadata.insert(
+            OwnerKey::Addon(a.id),
+            OwnerMetadata {
+                forge_id: Some(a.forge_addon_id),
+                forge_version_id: Some(a.forge_version_id),
+                name: a.name.clone(),
+                slug: a.slug.clone(),
+                version: a.version.clone(),
+                installed_at: a.installed_at.clone(),
+                updated_at: a.updated_at.clone(),
+                source: None,
+                source_url: None,
+                guid: None,
+                mod_version_constraint: a.mod_version_constraint.clone(),
+            },
+        );
         owners.insert(
             OwnerKey::Addon(a.id),
             OwnerFact {
@@ -144,10 +216,18 @@ pub(crate) fn load_in_snapshot(db: &Database) -> Result<Facts> {
     }
     Ok(Facts {
         owners,
+        owner_metadata,
+        groups: group_metadata,
         tracked,
         dependencies,
+        history_interval: None,
+        prior_owner_metadata: BTreeMap::new(),
+        prior_owners: BTreeMap::new(),
+        prior_tracked: BTreeMap::new(),
         previous: BTreeMap::new(),
+        previous_roles: BTreeMap::new(),
         sealed_removals: BTreeMap::new(),
+        retirement_evidence: Vec::new(),
     })
 }
 
@@ -163,8 +243,10 @@ impl Facts {
         PolicySnapshot::from_facts(self, true)
     }
 
-    fn same_metadata(&self, other: &Self) -> bool {
+    pub(crate) fn same_metadata(&self, other: &Self) -> bool {
         self.owners == other.owners
+            && self.owner_metadata == other.owner_metadata
+            && self.groups == other.groups
             && self.tracked == other.tracked
             && self.dependencies == other.dependencies
     }
@@ -221,6 +303,10 @@ pub(crate) struct BundleFact {
 
 pub(crate) struct Observation {
     pub facts: Facts,
+    pub layout: String,
+    pub spt_version: String,
+    pub eft_version: String,
+    pub root_identities: Vec<(usize, Option<crate::spt::scoped::PublicationIdentity>)>,
     pub boot: Boot,
     pub loaded: BTreeMap<String, serde_json::Value>,
     pub declarations: Vec<BundleFact>,
@@ -446,6 +532,25 @@ pub(super) fn validate_namespace<'a>(paths: impl Iterator<Item = &'a Path>) -> R
         }
     }
     Ok(())
+}
+
+pub(crate) fn locator_role(path: &Path) -> &'static str {
+    if path.starts_with("BepInEx/plugins") {
+        "plugin"
+    } else if path.starts_with("BepInEx/patchers") {
+        "patcher"
+    } else if path.starts_with("BepInEx/config") {
+        "config"
+    } else if path.starts_with("EscapeFromTarkov_Data/Managed") {
+        "managed"
+    } else if path
+        .extension()
+        .is_some_and(|extension| extension == "bundle")
+    {
+        "bundle"
+    } else {
+        "non-client"
+    }
 }
 
 pub(crate) fn role(path: &Path) -> Result<Option<Role>> {
@@ -861,13 +966,30 @@ mod tests {
 /// Two independent declaration scans and full live manifests fence one immutable
 /// owned metadata snapshot. No database mutex crosses an await or payload read.
 pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observation> {
+    observe_retained(src, facts, None).await
+}
+
+pub(crate) async fn observe_retained(
+    src: &Source<'_>,
+    facts: Facts,
+    transition: Option<std::sync::Arc<crate::server_transition::TransitionGuard>>,
+) -> Result<Observation> {
     anyhow::ensure!(
         facts.same_metadata(&Facts::load(&src.db.lock())?),
         "publication metadata changed before observation"
     );
     checked_claims(&facts)?;
+    #[cfg(test)]
+    if let Some(counter) = &src.observation_counter {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     let dirs = src.dirs.clone();
-    let layers = tokio::task::spawn_blocking(move || LayeredFiles::open(&dirs)).await??;
+    let retained_transition = transition.clone();
+    let layers = tokio::task::spawn_blocking(move || {
+        let _retained_transition = retained_transition;
+        LayeredFiles::open(&dirs)
+    })
+    .await??;
     let before_boot = boot(src).await?;
     let loaded: BTreeMap<_, _> = src.spt.loaded_server_mods().await?.into_iter().collect();
     let mut first = src.spt.bundle_manifest().await?;
@@ -875,7 +997,9 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
     let first_set = normalize(&first)?;
     let dirs = src.dirs.clone();
     let owned = facts.clone();
+    let retained_transition = transition.clone();
     let (layers, declarations, projection) = tokio::task::spawn_blocking(move || {
+        let _retained_transition = retained_transition;
         layers.verify_identity()?;
         let declarations = super::declarations::expected_bundles(&layers, &owned)?;
         let runtime = crate::spt::layout::detect_layout(&dirs.spt_server)?.directory();
@@ -888,27 +1012,41 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
     let second_set = normalize(&second)?;
     let owned = facts.clone();
     let dirs = src.dirs.clone();
-    let (declarations, projection, layers) = tokio::task::spawn_blocking(move || {
-        layers.verify_identity()?;
-        #[cfg(test)]
-        crate::headless::exclusions::test_support::b1_revalidation_barrier(&dirs.root);
-        let after = super::declarations::expected_bundles(&layers, &owned)?;
-        anyhow::ensure!(
-            declarations == after,
-            "bundle declarations or bytes changed during observation"
-        );
-        let runtime = crate::spt::layout::detect_layout(&dirs.spt_server)?.directory();
-        let confirmed = project(&layers, &owned, &after, runtime)?;
-        anyhow::ensure!(
-            projection.witnesses == confirmed.witnesses
-                && projection.roles == confirmed.roles
-                && projection.availability == confirmed.availability,
-            "publication namespace changed during observation"
-        );
-        layers.verify_identity()?;
-        Ok::<_, anyhow::Error>((after, projection, layers))
-    })
-    .await??;
+    let retained_transition = transition.clone();
+    let (declarations, projection, layers, layout, spt_version, eft_version, root_identities) =
+        tokio::task::spawn_blocking(move || {
+            let _retained_transition = retained_transition;
+            layers.verify_identity()?;
+            #[cfg(test)]
+            crate::headless::exclusions::test_support::b1_revalidation_barrier(&dirs.root);
+            let after = super::declarations::expected_bundles(&layers, &owned)?;
+            anyhow::ensure!(
+                declarations == after,
+                "bundle declarations or bytes changed during observation"
+            );
+            let runtime = crate::spt::layout::detect_layout(&dirs.spt_server)?.directory();
+            let confirmed = project(&layers, &owned, &after, runtime)?;
+            anyhow::ensure!(
+                projection.witnesses == confirmed.witnesses
+                    && projection.roles == confirmed.roles
+                    && projection.availability == confirmed.availability,
+                "publication namespace changed during observation"
+            );
+            layers.verify_identity()?;
+            let layout = layers.runtime_layout().directory().to_owned();
+            let versions = crate::spt::detect::read_spt_version(&dirs.spt_server)?;
+            let root_identities = layers.root_identities()?;
+            Ok::<_, anyhow::Error>((
+                after,
+                projection,
+                layers,
+                layout,
+                versions.spt_version,
+                versions.tarkov_version,
+                root_identities,
+            ))
+        })
+        .await??;
     let after_loaded: BTreeMap<_, _> = src.spt.loaded_server_mods().await?.into_iter().collect();
     anyhow::ensure!(
         loaded == after_loaded && before_boot == boot(src).await?,
@@ -918,7 +1056,12 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
         facts.same_metadata(&Facts::load(&src.db.lock())?),
         "publication metadata changed during observation"
     );
-    tokio::task::spawn_blocking(move || layers.verify_identity()).await??;
+    let retained_transition = transition.clone();
+    tokio::task::spawn_blocking(move || {
+        let _retained_transition = retained_transition;
+        layers.verify_identity()
+    })
+    .await??;
     let expected: BTreeSet<_> = declarations
         .iter()
         .map(|b| (b.mod_path.clone(), b.key.clone(), b.crc32, b.size))
@@ -945,6 +1088,10 @@ pub(crate) async fn observe(src: &Source<'_>, facts: Facts) -> Result<Observatio
         .all(|path| projection.inventory.files.contains_key(Path::new(path)));
     Ok(Observation {
         facts,
+        layout,
+        spt_version,
+        eft_version,
+        root_identities,
         boot: before_boot,
         loaded,
         declarations,

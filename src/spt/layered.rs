@@ -104,6 +104,24 @@ impl LayeredFiles {
         self.runtime
     }
 
+    pub(crate) fn root_identities(&self) -> Result<Vec<(usize, Option<PublicationIdentity>)>> {
+        let mut roots = Vec::with_capacity(self.namespace_roots.len());
+        for (slot, path) in self.namespace_roots.iter().enumerate() {
+            let identity =
+                if let Some((_, scope)) = self.scopes.iter().find(|(layer, _)| *layer == slot) {
+                    Some(scope.identity()?)
+                } else {
+                    anyhow::ensure!(
+                        self.missing_roots.contains(path),
+                        "layer root identity is unclassified"
+                    );
+                    None
+                };
+            roots.push((slot, identity));
+        }
+        Ok(roots)
+    }
+
     /// Inspect only fixed publication prefixes, never sweep unrelated game trees.
     /// Root listings obtain names only; retained scoped identities fence the
     /// ambient directory names before and after. Payload opens stay confined.

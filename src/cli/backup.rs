@@ -7,13 +7,17 @@ pub fn run(mod_ref: Option<&str>, list: bool, ctx: &CliContext) -> Result<()> {
         return list_backups(mod_ref, ctx);
     }
 
+    let transition = crate::server_transition::TransitionGuard::try_acquire(&ctx.dirs)?;
+    transition.validate(&ctx.dirs)?;
+    let db = ctx.db.open_worker_from(&ctx.dirs.db_path())?;
+    ensure_clean_capture_source(&db)?;
+
     match mod_ref {
         Some(r) => {
-            let installed = super::common::resolve_installed_mod(r, ctx)?;
+            let installed = resolve_installed_mod_in_db(r, &db)?;
             let backup_id =
-                crate::backup::backup_mod(&ctx.db, &ctx.dirs, &ctx.config, installed.id, "manual")?;
-            let backup = ctx
-                .db
+                crate::backup::backup_mod(&db, &ctx.dirs, &ctx.config, installed.id, "manual")?;
+            let backup = db
                 .get_backup(backup_id)?
                 .ok_or_else(|| anyhow::anyhow!("backup record not found after creation"))?;
             println!(
@@ -22,18 +26,42 @@ pub fn run(mod_ref: Option<&str>, list: bool, ctx: &CliContext) -> Result<()> {
             );
         }
         None => {
-            let backup_id = crate::backup::backup_full(&ctx.db, &ctx.dirs, &ctx.config)?;
-            let backup = ctx
-                .db
+            let backup_id = crate::backup::backup_full(&db, &ctx.dirs, &ctx.config)?;
+            let backup = db
                 .get_backup(backup_id)?
                 .ok_or_else(|| anyhow::anyhow!("backup record not found after creation"))?;
-            let mods = ctx.db.list_mods()?;
+            let mods = db.list_mods()?;
             println!(
                 "Full backup created (backup #{}, {} mods)",
                 backup.id,
                 mods.len()
             );
         }
+    }
+    Ok(())
+}
+
+fn resolve_installed_mod_in_db(
+    mod_ref: &str,
+    db: &crate::db::Database,
+) -> Result<crate::db::mods::InstalledMod> {
+    if let Ok(forge_id) = mod_ref.parse::<i64>() {
+        if let Some(installed) = db.get_mod_by_forge_id(forge_id)? {
+            return Ok(installed);
+        }
+    }
+    if let Some(installed) = db.get_mod_by_name_or_slug(mod_ref)? {
+        return Ok(installed);
+    }
+    anyhow::bail!(
+        "mod '{}' is not installed. Run `quma list` to see installed mods.",
+        mod_ref
+    )
+}
+
+fn ensure_clean_capture_source(db: &crate::db::Database) -> Result<()> {
+    if let Some(reason) = db.certification_dirty_reason()? {
+        anyhow::bail!("cannot capture backup from dirty source: {reason}");
     }
     Ok(())
 }

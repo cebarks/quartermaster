@@ -15,6 +15,14 @@ CREATE TABLE headless_publication (
 INSERT INTO headless_publication (id, lineage, revision)
 VALUES (1, lower(hex(randomblob(16))), 0);
 
+-- Async update markers are linked to the exact active publication intent that
+-- authorized their filesystem effect. NULL is retained only for legacy markers.
+ALTER TABLE pending_updates ADD COLUMN publication_id TEXT;
+ALTER TABLE pending_updates ADD COLUMN target_constraint_known INTEGER CHECK (target_constraint_known IN (1));
+ALTER TABLE pending_updates ADD COLUMN target_mod_version_constraint TEXT;
+CREATE UNIQUE INDEX pending_updates_publication_id
+    ON pending_updates (publication_id) WHERE publication_id IS NOT NULL;
+
 -- A write intent is deliberately not foreign-keyed to the source rows. It must
 -- survive a crash, a rollback, and a partially applied file operation.
 CREATE TABLE headless_publication_intents (
@@ -25,10 +33,18 @@ CREATE TABLE headless_publication_intents (
     predecessor_active_kind TEXT,
     target_id TEXT NOT NULL,
     target_kind TEXT NOT NULL,
+    before_facts TEXT NOT NULL,
     affected_facts TEXT NOT NULL,
     boot_requirement TEXT,
     stage_path TEXT NOT NULL,
     final_path TEXT NOT NULL,
+    stage_identity TEXT NOT NULL,
+    receipt_identity TEXT NOT NULL,
+    receipt_sha256 TEXT NOT NULL,
+    metadata_before TEXT NOT NULL,
+    metadata_after TEXT NOT NULL,
+    final_facts TEXT,
+    retirements TEXT NOT NULL DEFAULT '[]',
     phase TEXT NOT NULL CHECK (phase IN ('intent', 'active', 'sealed')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -185,6 +201,31 @@ BEGIN
 END;
 CREATE TRIGGER headless_rehash_delete
 AFTER DELETE ON pending_file_rehashes
+BEGIN
+    UPDATE headless_publication SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER headless_rehash_update
+AFTER UPDATE OF file_id ON pending_file_rehashes
+WHEN OLD.file_id IS NOT NEW.file_id
+BEGIN
+    UPDATE headless_publication SET revision = revision + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER headless_legacy_hash_insert
+AFTER INSERT ON legacy_file_hashes
+BEGIN
+    UPDATE headless_publication SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER headless_legacy_hash_delete
+AFTER DELETE ON legacy_file_hashes
+BEGIN
+    UPDATE headless_publication SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER headless_legacy_hash_update
+AFTER UPDATE OF file_id, algorithm, hash ON legacy_file_hashes
+WHEN OLD.file_id IS NOT NEW.file_id
+  OR OLD.algorithm IS NOT NEW.algorithm
+  OR OLD.hash IS NOT NEW.hash
 BEGIN
     UPDATE headless_publication SET revision = revision + 1 WHERE id = 1;
 END;

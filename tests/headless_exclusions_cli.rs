@@ -111,6 +111,75 @@ impl Drop for Server {
 }
 
 #[test]
+fn b1_verify_cli_bogus_id_does_not_create_database_or_touch_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(tmp.path().join("quma"));
+    std::fs::create_dir_all(&dirs.spt_server).unwrap();
+    std::fs::write(dirs.config_path(), "not needed for verify").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .env_remove("QUMA_DIR")
+        .env_remove("QUMA_SPT_DIR")
+        .args([
+            "--quma-dir",
+            dirs.root.to_str().unwrap(),
+            "headless",
+            "verify-publication",
+            "missing-write-id-123",
+        ])
+        .output()
+        .expect("quma binary should be available to integration tests");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("verify-publication never creates it"),
+        "unexpected CLI refusal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dirs.db_path().exists(), "bogus verify created a database");
+    assert!(!dirs.headless_policy_publication_dir().exists());
+    assert!(!dirs.staging_dir().exists());
+}
+
+#[test]
+fn b1_verify_cli_does_not_upgrade_pre_26_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(tmp.path().join("quma"));
+    std::fs::create_dir_all(&dirs.spt_server).unwrap();
+    std::fs::write(dirs.config_path(), "not needed for verify").unwrap();
+    let conn = rusqlite::Connection::open(dirs.db_path()).unwrap();
+    conn.pragma_update(None, "user_version", 25).unwrap();
+    drop(conn);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .env_remove("QUMA_DIR")
+        .env_remove("QUMA_SPT_DIR")
+        .args([
+            "--quma-dir",
+            dirs.root.to_str().unwrap(),
+            "headless",
+            "verify-publication",
+            "missing-write-id-123",
+        ])
+        .output()
+        .expect("quma binary should be available to integration tests");
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires database migration 026"));
+    let conn = rusqlite::Connection::open(dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 25);
+    let has_publication_table: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'headless_publication'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_publication_table, 0);
+}
+
+#[test]
 fn b1_verify_cli_exposes_only_an_opaque_write_id() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
         .args(["headless", "verify-publication", "--help"])
@@ -160,6 +229,15 @@ impl Fixture {
         ] {
             std::fs::create_dir_all(p).unwrap();
         }
+        let runtime = dirs.spt_server.join("SPT_Runtime");
+        let core = runtime.join("SPT_Data/configs/core.json");
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::write(&core, r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#).unwrap();
+        std::fs::write(
+            runtime.join("SPT.Server.deps.json"),
+            r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+        )
+        .unwrap();
         let db = Database::open(&dirs.db_path()).unwrap();
         let id = db
             .insert_mod(None, None, "Excluded", None, "1", "local", None, None)
@@ -456,6 +534,39 @@ fn b1_check_no_effects_missing_managed_evidence() {
 }
 
 #[test]
+fn b1_check_no_effects_pre_026_reports_upgrade_without_migration() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        "server_host = '127.0.0.1'\nserver_port = 1\n",
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    conn.pragma_update(None, "user_version", 25).unwrap();
+    drop(conn);
+    let server = Server::new(200, serde_json::json!({"client":f.inspect()}));
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["publication"]["unavailable"][0]
+        .as_str()
+        .unwrap()
+        .contains("requires database migration 026"));
+    assert_eq!(snapshot(&f.dirs.root), before);
+    assert!(
+        server.calls.lock().unwrap().is_empty(),
+        "pre-026 diagnostic inspected host containers"
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 25);
+}
+
+#[test]
 fn b1_check_no_effects_missing_declaration() {
     let f = Fixture::new();
     let manifest = ManifestServer::with_body(include_str!(
@@ -506,8 +617,112 @@ fn b1_check_no_effects_missing_declaration() {
 }
 
 #[test]
+fn b1_check_no_effects_dirty_source_is_reported_by_full_verdict() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::with_body(include_str!(
+        "fixtures/spt/bundle-manifest-real-contract.json"
+    ));
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    let declaration = f
+        .dirs
+        .mod_overlay()
+        .join("SPT_Runtime/user/mods/BundleProbe/bundles.json");
+    std::fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+    std::fs::write(declaration, r#"{"manifest":[{"key":"leaf.bundle"},{"key":"assets/example.bundle"},{"key":"other/example.bundle"}]}"#).unwrap();
+    for root in [f.dirs.mod_overlay(), f.dirs.headless_upper(1)] {
+        let plugins = root.join("BepInEx/plugins/Fika");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("Fika.Core.dll"), b"core fixture").unwrap();
+        std::fs::write(plugins.join("Fika.Headless.dll"), b"headless fixture").unwrap();
+    }
+    for name in [
+        "leaf.bundle",
+        "assets/example.bundle",
+        "other/example.bundle",
+    ] {
+        let source = f
+            .dirs
+            .mod_overlay()
+            .join("SPT_Runtime/user/mods/BundleProbe/bundles")
+            .join(name);
+        let destination = f
+            .dirs
+            .headless_upper(1)
+            .join("SPT_Runtime/user/cache/bundles/352441C2")
+            .join(name);
+        for path in [source, destination] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"abc").unwrap();
+        }
+    }
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    conn.execute(
+        "UPDATE headless_publication SET active_id = 'dirty-test', active_kind = 'source' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(
+        !output.status.success(),
+        "full check accepted a dirty source"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid diagnostic JSON ({error}); stdout={:?}; stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert_eq!(report["publication"]["complete"], false);
+    assert!(report["publication"]["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value.as_str().unwrap().contains("active")));
+    assert_eq!(
+        snapshot(&f.dirs.root),
+        before,
+        "diagnostic changed source state"
+    );
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.starts_with("GET ")));
+    assert!(
+        manifest.calls.lock().unwrap().is_empty(),
+        "dirty full-check contacted SPT"
+    );
+}
+
+#[test]
 fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
     let f = Fixture::new();
+    let runtime = f.dirs.spt_server.join("SPT_Runtime");
+    let core = runtime.join("SPT_Data/configs/core.json");
+    std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+    std::fs::write(&core, r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#).unwrap();
+    std::fs::write(
+        runtime.join("SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+    )
+    .unwrap();
     let manifest = ManifestServer::with_body(include_str!(
         "fixtures/spt/bundle-manifest-real-contract.json"
     ));
@@ -565,6 +780,33 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
     assert_eq!(report["publication"]["complete"], true);
     assert_eq!(report["publication"]["launch_eligible"], true);
     assert_eq!(report["publication"]["live_reads"], 2);
+
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let same_boot = serde_json::json!({"Previous": {
+        "id": "a".repeat(64),
+        "started_at": "2026-12-13T10:00:00Z"
+    }})
+    .to_string();
+    conn.execute(
+        "UPDATE headless_publication SET boot_fence = ?1 WHERE id = 1",
+        [same_boot],
+    )
+    .unwrap();
+    drop(conn);
+    let before_stale_check = snapshot(&f.dirs.root);
+    let stale = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(
+        !stale.status.success(),
+        "full check accepted the fenced server boot"
+    );
+    let stale_report: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert!(stale_report["publication"]["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str().unwrap().contains("boot fence")));
+    assert_eq!(snapshot(&f.dirs.root), before_stale_check);
 }
 
 #[test]

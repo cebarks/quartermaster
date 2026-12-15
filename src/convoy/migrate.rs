@@ -8,11 +8,24 @@ use crate::db::Database;
 /// un-layouts quma-<slug> directories.
 ///
 /// Safe to call multiple times — skips if mod_groups table already has rows.
+#[allow(dead_code)]
 pub fn migrate_modsync_to_convoy(
     config: &Config,
     db: &Database,
     spt_dir: &Path,
 ) -> anyhow::Result<bool> {
+    let dirs = crate::dirs::QumaDirs::from_legacy(spt_dir.to_path_buf());
+    let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs)?;
+    migrate_modsync_to_convoy_under_transition(config, db, spt_dir, &transition)
+}
+
+pub fn migrate_modsync_to_convoy_under_transition(
+    config: &Config,
+    db: &Database,
+    spt_dir: &Path,
+    transition: &crate::server_transition::TransitionGuard,
+) -> anyhow::Result<bool> {
+    transition.validate(&crate::dirs::QumaDirs::from_legacy(spt_dir.to_path_buf()))?;
     // Check if migration already ran (groups exist in DB)
     let existing = db.list_groups()?;
     if !existing.is_empty() {

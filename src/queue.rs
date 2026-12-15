@@ -13,18 +13,25 @@ use crate::forge::client::ForgeClient;
 
 /// Determine whether a mod operation should be queued instead of applied immediately.
 ///
-/// Returns true when: queue_changes is enabled, --force was NOT passed, and the server is running.
+/// Returns true when a running server requires the operation to be deferred.
+/// `--force` never bypasses the stopped-server safety boundary.
 pub async fn should_queue(
     config: &Config,
     force: bool,
     dirs: &QumaDirs,
     container_mgr: Option<&ContainerManager>,
 ) -> Result<bool> {
-    if !config.queue_changes || force {
+    let running = crate::server_detect::is_server_running(config, dirs, container_mgr).await?;
+    if !running {
         return Ok(false);
     }
-
-    crate::server_detect::is_server_running(config, dirs, container_mgr).await
+    if force {
+        anyhow::bail!("cannot mutate installed files while the server is running; --force cannot bypass the transition boundary");
+    }
+    if config.queue_changes {
+        return Ok(true);
+    }
+    anyhow::bail!("server is running; stop it before applying this change")
 }
 
 /// Clean up a queued archive file associated with a pending operation.

@@ -12,7 +12,7 @@ pub use git::{ConfigHistoryRepo, HistoryEntry};
 #[derive(Clone)]
 pub struct ConfigManager {
     pub history: ConfigHistoryRepo,
-    spt_server: PathBuf,
+    dirs: QumaDirs,
 }
 
 pub struct ModConfigSet {
@@ -37,7 +37,7 @@ impl ConfigManager {
     pub fn new(dirs: &QumaDirs) -> Self {
         Self {
             history: ConfigHistoryRepo::new(dirs.config_history_dir()),
-            spt_server: dirs.spt_server.clone(),
+            dirs: dirs.clone(),
         }
     }
 
@@ -52,7 +52,9 @@ impl ConfigManager {
             let Some(mod_dir_name) = mod_dir_name else {
                 continue;
             };
-            let config_dir = crate::spt::layout::runtime_dir(&self.spt_server)?
+            let config_dir = self
+                .dirs
+                .server_runtime_dir()?
                 .join("user/mods")
                 .join(&mod_dir_name)
                 .join("config");
@@ -106,37 +108,86 @@ impl ConfigManager {
     /// Find the actual directory name for a mod under SPT/user/mods/.
     /// Mod names in the DB may not match the directory name exactly.
     pub fn find_mod_dir(&self, mod_name: &str) -> Result<Option<String>> {
-        let mods_dir = crate::spt::layout::runtime_dir(&self.spt_server)?.join("user/mods");
-        if !mods_dir.is_dir() {
-            return Ok(None);
-        }
-        // Check installed_files to find the actual directory
-        // Fallback: scan directories for case-insensitive match
-        let entries = std::fs::read_dir(&mods_dir)?;
-        let lower_name = mod_name.to_lowercase();
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let dir_name = entry.file_name();
-                let dir_str = dir_name.to_string_lossy();
-                if dir_str.to_lowercase() == lower_name
-                    || dir_str.to_lowercase().replace(['-', '_', ' '], "")
-                        == lower_name.replace(['-', '_', ' '], "")
-                {
-                    return Ok(Some(dir_str.into_owned()));
+        let runtime = self.dirs.server_runtime_dir()?;
+        let runtime_relative = runtime.strip_prefix(&self.dirs.spt_server)?;
+        let mods_relative = runtime_relative.join("user/mods");
+        let roots = if self.dirs.is_legacy() {
+            vec![self.dirs.spt_server.clone()]
+        } else {
+            vec![
+                self.dirs.runtime_upper(),
+                self.dirs.mod_overlay(),
+                self.dirs.spt_server.clone(),
+            ]
+        };
+        let normalized = |name: &str| name.to_lowercase().replace(['-', '_', ' '], "");
+        let wanted = normalized(mod_name);
+        let mut matches = std::collections::BTreeSet::new();
+        for root in roots {
+            let mods_dir = root.join(&mods_relative);
+            let entries = match std::fs::read_dir(&mods_dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let dir_str = entry
+                    .file_name()
+                    .to_str()
+                    .context("mod directory name is not valid UTF-8")?
+                    .to_string();
+                if normalized(&dir_str) == wanted {
+                    matches.insert(dir_str);
                 }
             }
         }
-        Ok(None)
+        anyhow::ensure!(matches.len() <= 1, "ambiguous mod directory for {mod_name}");
+        Ok(matches.into_iter().next())
     }
 
-    /// Read a config file, stripping UTF-8 BOM if present.
+    /// Read the visible config without following aliases through an installation layer.
     #[allow(dead_code)] // ponytail: used in later tasks
     pub fn read_config(&self, mod_dir: &str, config_rel_path: &Path) -> Result<String> {
-        let path = self.config_path(mod_dir, config_rel_path)?;
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        Ok(strip_bom(&content).to_string())
+        self.read_config_optional(mod_dir, config_rel_path)?
+            .context("config file does not exist")
+    }
+
+    fn read_config_optional(
+        &self,
+        mod_dir: &str,
+        config_rel_path: &Path,
+    ) -> Result<Option<String>> {
+        let (root, relative) = self.config_location(mod_dir, config_rel_path)?;
+        let scope = match crate::spt::scoped::ScopedDir::open(&root) {
+            Ok(scope) => scope,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut file = match scope.read_file_no_alias(&relative) {
+            Ok(file) => file,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let content = String::from_utf8(bytes).context("config file is not valid UTF-8")?;
+        Ok(Some(strip_bom(&content).to_string()))
     }
 
     /// Validate and save a config file. Returns Ok(true) if changed, Ok(false) if no change.
@@ -148,12 +199,11 @@ impl ConfigManager {
         content: &str,
         author: &str,
     ) -> Result<bool> {
-        // Validate JSONC
-        jsonc_parser::parse_to_serde_value(content, &Default::default())
-            .map_err(|e| anyhow::anyhow!("Invalid JSON/JSONC: {e}"))?;
+        Self::validate_config_content(content)?;
 
-        let file_path = self.config_path(mod_dir, config_rel_path)?;
-        let current = std::fs::read_to_string(&file_path).unwrap_or_default();
+        let current = self
+            .read_config_optional(mod_dir, config_rel_path)?
+            .unwrap_or_default();
         let current = strip_bom(&current);
 
         if current == content {
@@ -176,14 +226,7 @@ impl ConfigManager {
             )?;
         }
 
-        // Write to disk atomically
-        let dir = file_path
-            .parent()
-            .context("config file has no parent dir")?;
-        let tmp = tempfile::NamedTempFile::new_in(dir)?;
-        std::fs::write(tmp.path(), content)?;
-        tmp.persist(&file_path)
-            .with_context(|| format!("failed to persist {}", file_path.display()))?;
+        self.write_config_atomically(mod_dir, config_rel_path, content)?;
 
         // Commit new version to history
         self.history.snapshot(
@@ -194,6 +237,12 @@ impl ConfigManager {
         )?;
 
         Ok(true)
+    }
+
+    pub fn validate_config_content(content: &str) -> Result<()> {
+        jsonc_parser::parse_to_serde_value(content, &Default::default())
+            .map_err(|error| anyhow::anyhow!("Invalid JSON/JSONC: {error}"))?;
+        Ok(())
     }
 
     /// Restore a config file to a previous revision.
@@ -211,21 +260,26 @@ impl ConfigManager {
             .join(config_rel_path);
 
         let old_content = self.history.content_at_rev(&history_rel, rev)?;
+        self.restore_config_content(mod_dir, config_rel_path, &old_content, rev, author)
+    }
 
-        // Write restored content to disk
-        let file_path = self.config_path(mod_dir, config_rel_path)?;
-        let dir = file_path
-            .parent()
-            .context("config file has no parent dir")?;
-        let tmp = tempfile::NamedTempFile::new_in(dir)?;
-        std::fs::write(tmp.path(), &old_content)?;
-        tmp.persist(&file_path)
-            .with_context(|| format!("failed to persist {}", file_path.display()))?;
-
-        // Commit as a new version (restore is a forward commit, not a reset)
+    pub fn restore_config_content(
+        &self,
+        mod_dir: &str,
+        config_rel_path: &Path,
+        content: &str,
+        rev: &str,
+        author: &str,
+    ) -> Result<()> {
+        let history_rel = Path::new("user/mods")
+            .join(mod_dir)
+            .join("config")
+            .join(config_rel_path);
+        Self::validate_config_content(content)?;
+        self.write_config_atomically(mod_dir, config_rel_path, content)?;
         self.history.snapshot(
             &history_rel,
-            &old_content,
+            content,
             author,
             &format!(
                 "Restore {}/{} to revision {}",
@@ -234,7 +288,6 @@ impl ConfigManager {
                 &rev[..7.min(rev.len())]
             ),
         )?;
-
         Ok(())
     }
 
@@ -264,12 +317,105 @@ impl ConfigManager {
     }
 
     #[allow(dead_code)] // ponytail: used in later tasks
-    fn config_path(&self, mod_dir: &str, config_rel_path: &Path) -> Result<PathBuf> {
-        Ok(crate::spt::layout::runtime_dir(&self.spt_server)?
+    pub(crate) fn config_path(&self, mod_dir: &str, config_rel_path: &Path) -> Result<PathBuf> {
+        let (root, relative) = self.config_location(mod_dir, config_rel_path)?;
+        Ok(root.join(relative))
+    }
+
+    fn config_location(&self, mod_dir: &str, config_rel_path: &Path) -> Result<(PathBuf, PathBuf)> {
+        let runtime = self.dirs.server_runtime_dir()?;
+        let runtime_relative = runtime.strip_prefix(&self.dirs.spt_server)?;
+        let relative = runtime_relative
             .join("user/mods")
             .join(mod_dir)
             .join("config")
-            .join(config_rel_path))
+            .join(config_rel_path);
+        let roots = if self.dirs.is_legacy() {
+            vec![self.dirs.spt_server.clone()]
+        } else {
+            vec![
+                self.dirs.runtime_upper(),
+                self.dirs.mod_overlay(),
+                self.dirs.spt_server.clone(),
+            ]
+        };
+
+        for root in roots {
+            let scope = match crate::spt::scoped::ScopedDir::open(&root) {
+                Ok(scope) => scope,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let parent = relative.parent().context("config file has no parent")?;
+            scope.require_unaliased_directories(parent)?;
+            match std::fs::symlink_metadata(root.join(&relative)) {
+                Ok(metadata) => {
+                    use std::os::unix::fs::MetadataExt;
+                    anyhow::ensure!(
+                        !metadata.file_type().is_symlink() && metadata.is_file(),
+                        "config target is not a regular file"
+                    );
+                    anyhow::ensure!(metadata.nlink() == 1, "config target has multiple links");
+                    anyhow::ensure!(
+                        scope.overlay_file_metadata(&relative)?.is_some(),
+                        "config target is a whiteout or masked overlay entry"
+                    );
+                    return Ok((root, relative));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if scope.blocks_lower_layer(&relative)? {
+                        anyhow::bail!("config path is masked by an unexpected overlay shadow");
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok((self.dirs.mod_overlay(), relative))
+    }
+
+    fn write_config_atomically(
+        &self,
+        mod_dir: &str,
+        config_rel_path: &Path,
+        content: &str,
+    ) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let (root, relative) = self.config_location(mod_dir, config_rel_path)?;
+        let scope = crate::spt::scoped::ScopedDir::open(&root)?;
+        let parent = relative.parent().context("config file has no parent")?;
+        let mut temporary = parent.to_path_buf();
+        temporary.push(format!(
+            ".quma-config-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = scope.create_new_file(&temporary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = match std::fs::symlink_metadata(root.join(&relative)) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    metadata.mode() & 0o777
+                }
+                Ok(_) => anyhow::bail!("config target is not a regular file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+                Err(error) => return Err(error.into()),
+            };
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        scope.replace_or_publish_file(&temporary, &relative)?;
+        Ok(())
     }
 }
 
