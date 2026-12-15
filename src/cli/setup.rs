@@ -195,6 +195,7 @@ async fn install_from_forge(
     dirs: &crate::dirs::QumaDirs,
     db: &Database,
     config: &Config,
+    prepared: &crate::server_transition::PreparedUpdate,
     forge_mod_id: i64,
     label: &str,
 ) -> Result<()> {
@@ -225,11 +226,12 @@ async fn install_from_forge(
     let version_str = &version.version;
     println!("  {} v{}", forge_mod.name, version_str);
 
-    super::install::download_and_install(
+    super::install::download_and_install_under_transition(
         forge,
         db,
         dirs,
         config,
+        prepared,
         &super::install::ModInstallParams {
             forge_mod_id,
             forge_version_id: version.id,
@@ -249,6 +251,7 @@ async fn install_infrastructure_from_forge(
     dirs: &crate::dirs::QumaDirs,
     db: &Database,
     config: &Config,
+    prepared: &crate::server_transition::PreparedUpdate,
     install_fika: bool,
 ) -> Result<()> {
     use crate::config::{FIKA_CLIENT_FORGE_ID, FIKA_SERVER_FORGE_ID};
@@ -266,6 +269,7 @@ async fn install_infrastructure_from_forge(
         dirs,
         db,
         config,
+        prepared,
         FIKA_SERVER_FORGE_ID,
         "Fika Server",
     )
@@ -275,6 +279,7 @@ async fn install_infrastructure_from_forge(
         dirs,
         db,
         config,
+        prepared,
         FIKA_CLIENT_FORGE_ID,
         "Fika Client",
     )
@@ -519,8 +524,11 @@ fn setup_command(data_dir: &Path, command: &str) -> String {
 async fn bootstrap(mgr: &ContainerManager, p: ResolvedSetup, _cli: &Cli) -> Result<()> {
     println!("\nNo existing SPT installation found. Bootstrapping from scratch...\n");
 
-    // 1. Create QumaDirs and full directory tree
+    // 1. Create the installation root, then retain transition authority for
+    // every subsequent setup mutation, including downloads and extraction.
+    std::fs::create_dir_all(&p.data_dir)?;
     let dirs = crate::dirs::QumaDirs::from_root(p.data_dir.clone());
+    let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs)?;
     std::fs::create_dir_all(&dirs.spt_server)
         .with_context(|| format!("failed to create directory {}", dirs.spt_server.display()))?;
     std::fs::create_dir_all(&dirs.headless_base).with_context(|| {
@@ -588,7 +596,15 @@ async fn bootstrap(mgr: &ContainerManager, p: ResolvedSetup, _cli: &Cli) -> Resu
     let db = create_db_and_admin(&dirs, &p.admin_password)?;
 
     // 8. Install infrastructure mods from Forge
-    install_infrastructure_from_forge(&dirs, &db, &config, p.install_fika).await?;
+    let prepared = crate::server_transition::prepare_update(
+        std::sync::Arc::clone(&transition),
+        &config,
+        &dirs,
+        Some(mgr),
+        None,
+    )
+    .await?;
+    install_infrastructure_from_forge(&dirs, &db, &config, &prepared, p.install_fika).await?;
 
     // 9. Summary
     print_summary(&config, &p.data_dir, p.install_fika);
@@ -611,6 +627,7 @@ async fn wrap_existing(
         DirState::Empty => unreachable!("Empty state handled by bootstrap"),
     };
 
+    let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs)?;
     let spt_info = read_spt_version(&dirs.spt_server)?;
     println!(
         "\nExisting SPT {} (EFT {}) detected.\n",
@@ -650,7 +667,15 @@ async fn wrap_existing(
     }
 
     // 5. Install infrastructure mods from Forge
-    install_infrastructure_from_forge(&dirs, &db, &config, p.install_fika).await?;
+    let prepared = crate::server_transition::prepare_update(
+        std::sync::Arc::clone(&transition),
+        &config,
+        &dirs,
+        Some(mgr),
+        None,
+    )
+    .await?;
+    install_infrastructure_from_forge(&dirs, &db, &config, &prepared, p.install_fika).await?;
 
     // 6. Summary
     print_summary(&config, &p.data_dir, p.install_fika);

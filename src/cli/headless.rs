@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -341,20 +341,32 @@ async fn cmd_prepare(
     let db = crate::db::Database::open_read_only(&dirs.db_path())?;
     let manager = crate::container::ContainerManager::new(30)?;
     if check && full {
-        use crate::headless::provisioning::{
-            inventory::{Facts, Source},
-            PublicationDiagnosis,
-        };
+        use crate::headless::provisioning::{inventory::Source, PublicationDiagnosis};
+        let schema_version: i32 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if schema_version < 26 {
+            let diagnosis = PublicationDiagnosis {
+                unavailable: vec!["headless publication requires database migration 026; read-only check did not migrate".into()],
+                ..Default::default()
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "publication": diagnosis }))?
+            );
+            bail!("headless publication unavailable; see diagnostic report");
+        }
         let db = parking_lot::Mutex::new(db);
-        let facts = Facts::load(&db.lock())?;
         let source = Source {
             dirs,
             db: &db,
             spt: &spt,
             server_container: config.server_container.as_deref(),
             manager: &manager,
+            #[cfg(test)]
+            observation_counter: None,
         };
-        let result = runtime::check_publication_client(&source, facts, client).await;
+        let result = runtime::check_publication_client(&source, client).await;
         let report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -394,33 +406,39 @@ async fn cmd_prepare(
 
 async fn cmd_verify_publication(
     dirs: &crate::dirs::QumaDirs,
-    config_path: Option<&std::path::Path>,
+    _config_path: Option<&std::path::Path>,
     write_id: &str,
 ) -> Result<()> {
-    let path = crate::config::Config::resolve_path(config_path, Some(&dirs.root));
-    let config = crate::config::Config::load_with_env(&path)?;
-    let db = crate::db::Database::open(&dirs.db_path())?;
-    let manager = crate::container::ContainerManager::new(30)?;
-    let transition = crate::server_transition::acquire(dirs).await?;
-    let prepared =
-        crate::server_transition::prepare_update(transition, &config, dirs, Some(&manager), None)
-            .await?;
-    let recovery_db = db;
-    let recovery_dirs = dirs.clone();
-    let recovery_prepared = prepared.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::ops::recover_pending_updates(&recovery_prepared, &recovery_db, &recovery_dirs)
-    })
-    .await??;
-    let db = std::sync::Arc::new(parking_lot::Mutex::new(crate::db::Database::open(
-        &dirs.db_path(),
-    )?));
-    let stamp = crate::headless::publication::verify_publication(
-        dirs,
-        &db,
-        prepared.transition_guard(),
-        write_id,
+    crate::headless::publication::validate_write_id(write_id)?;
+    let db_path = dirs.db_path();
+    anyhow::ensure!(
+        db_path.is_file(),
+        "Quartermaster database does not exist; verify-publication never creates it"
+    );
+    let db = crate::db::Database::open_existing_without_migration(&db_path)?;
+    let initial = db.headless_publication().context(
+        "headless publication requires database migration 026; diagnostics do not migrate",
     )?;
+    anyhow::ensure!(
+        initial.active.as_deref() == Some(write_id) && db.publication_intent(write_id)?.is_some(),
+        "publication write ID is not the active unresolved write"
+    );
+    anyhow::ensure!(
+        db.list_pending_updates()?.is_empty(),
+        "pending filesystem recovery must be resolved before publication verification"
+    );
+    let transition = crate::server_transition::acquire(dirs).await?;
+    let state = db.headless_publication()?;
+    anyhow::ensure!(
+        state == initial,
+        "publication state changed while acquiring transition authority"
+    );
+    anyhow::ensure!(
+        db.list_pending_updates()?.is_empty(),
+        "pending filesystem recovery must be resolved before publication verification"
+    );
+    let db = std::sync::Arc::new(parking_lot::Mutex::new(db));
+    let stamp = crate::headless::publication::verify_publication(dirs, &db, &transition, write_id)?;
     println!("publication sealed at revision {}", stamp.revision);
     Ok(())
 }

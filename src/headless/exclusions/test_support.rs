@@ -1054,6 +1054,18 @@ where
             std::fs::write(p, bytes).unwrap();
         }
         if diagnostic_full {
+            let runtime = dirs.spt_server.join("SPT_Runtime");
+            std::fs::create_dir_all(runtime.join("SPT_Data/configs")).unwrap();
+            std::fs::write(
+                runtime.join("SPT_Data/configs/core.json"),
+                r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                runtime.join("SPT.Server.deps.json"),
+                r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+            )
+            .unwrap();
             std::fs::write(
                 dirs.mod_overlay()
                     .join("SPT_Runtime/user/mods/Example/bundles.json"),

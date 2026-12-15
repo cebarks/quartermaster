@@ -301,7 +301,7 @@ struct FileDigests {
 #[derive(Debug, Clone)]
 pub struct PreparationInventory {
     pub(crate) files: BTreeMap<PathBuf, PublishedFile>,
-    identity: String,
+    pub(crate) identity: String,
 }
 
 #[derive(Debug, Default, Serialize)]

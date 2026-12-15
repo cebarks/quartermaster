@@ -149,7 +149,18 @@ impl B1Publication {
         };
         let root = tempfile::tempdir().unwrap();
         let dirs = crate::dirs::QumaDirs::from_root(root.path().to_owned());
-        std::fs::create_dir_all(dirs.spt_server.join(runtime)).unwrap();
+        let runtime_dir = dirs.spt_server.join(runtime);
+        std::fs::create_dir_all(runtime_dir.join("SPT_Data/configs")).unwrap();
+        std::fs::write(
+            runtime_dir.join("SPT_Data/configs/core.json"),
+            r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            runtime_dir.join("SPT.Server.deps.json"),
+            r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+        )
+        .unwrap();
         let db = Arc::new(parking_lot::Mutex::new(
             crate::db::Database::open_in_memory().unwrap(),
         ));
@@ -191,6 +202,7 @@ impl B1Publication {
             spt: &self.spt,
             server_container: Some("configured-server"),
             manager: &self.manager,
+            observation_counter: None,
         }
     }
 
@@ -241,6 +253,424 @@ pub(crate) fn b1_revalidation_barrier(root: &std::path::Path) {
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+#[tokio::test]
+async fn b1_certification_capture_refuses_dirty_source_before_observation() {
+    let f = B1Publication::new("SPT_Runtime").await;
+    f.db.lock().conn().execute(
+        "UPDATE headless_publication SET active_id = 'dirty-capture', active_kind = 'source' WHERE id = 1",
+        [],
+    ).unwrap();
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let before = f.snapshot();
+    let source_opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = f.source();
+    source.observation_counter = Some(source_opens.clone());
+    let error = crate::headless::publication::capture(&source, &transition)
+        .await
+        .err()
+        .expect("dirty source must refuse certification");
+    assert!(error
+        .to_string()
+        .contains("orphaned active publication state"));
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(
+        f.https.requests.load(Ordering::SeqCst),
+        0,
+        "dirty source reached HTTP"
+    );
+    assert_eq!(
+        source_opens.load(Ordering::SeqCst),
+        0,
+        "dirty source opened source layers"
+    );
+}
+
+#[tokio::test]
+async fn b1_certification_dangling_journal_refuses_before_observation() {
+    let f = certification_fixture().await;
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let intent = crate::headless::publication::WriteIntent::new(
+        "cert-dangling-journal",
+        None,
+        vec![crate::headless::publication::source_fact_absent(
+            "BepInEx/plugins/ghost.dll",
+        )],
+        None,
+    )
+    .with_metadata(crate::headless::publication::MetadataEvidence::new(
+        crate::headless::publication::MetadataState::Unrelated,
+        crate::headless::publication::MetadataState::Unrelated,
+    ));
+    crate::headless::publication::PublicationWrite::begin(
+        &f.dirs,
+        &f.db.lock(),
+        &transition,
+        intent,
+    )
+    .unwrap();
+    f.db.lock()
+        .conn()
+        .execute(
+            "UPDATE headless_publication SET active_id = NULL, active_kind = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let source_opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = f.source();
+    source.observation_counter = Some(source_opens.clone());
+    let error = crate::headless::publication::capture(&source, &transition)
+        .await
+        .err()
+        .expect("unsealed journal without active ID must block certification");
+    assert!(
+        error.to_string().contains("unsealed publication intent"),
+        "{error:#}"
+    );
+    assert_eq!(f.https.request_count(), 0, "dangling journal reached HTTP");
+    assert_eq!(
+        source_opens.load(Ordering::SeqCst),
+        0,
+        "dangling journal opened source layers"
+    );
+}
+
+#[tokio::test]
+async fn b1_certification_legacy_pending_refuses_before_observation() {
+    let f = certification_fixture().await;
+    f.db.lock()
+        .insert_pending_update(404, 2, "2", "[]", "[]")
+        .unwrap();
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let before = f.snapshot();
+    let source_opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = f.source();
+    source.observation_counter = Some(source_opens.clone());
+    let error = crate::headless::publication::capture(&source, &transition)
+        .await
+        .err()
+        .expect("legacy pending update must block certification");
+    assert!(error.to_string().contains("pending update"), "{error:#}");
+    assert_eq!(f.https.request_count(), 0, "dirty source reached HTTP");
+    assert_eq!(
+        source_opens.load(Ordering::SeqCst),
+        0,
+        "pending source opened source layers"
+    );
+    assert_eq!(f.snapshot(), before, "refusal mutated source state");
+}
+
+async fn certification_fixture() -> B1Publication {
+    let fixture = B1Publication::new("SPT_Runtime").await;
+    fixture.fresh("SPT_Runtime");
+    fixture.https.set_body(B1_FULL);
+    let runtime = fixture.dirs.spt_server.join("SPT_Runtime");
+    std::fs::create_dir_all(runtime.join("SPT_Data/configs")).unwrap();
+    std::fs::write(
+        runtime.join("SPT_Data/configs/core.json"),
+        r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        runtime.join("SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+    )
+    .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn b1_certification_capture_and_revalidate_bind_source_stamp() {
+    let f = certification_fixture().await;
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let captured = crate::headless::publication::capture(&f.source(), &transition).await;
+    assert!(
+        captured.is_ok(),
+        "complete synthetic certification failed: {}",
+        captured
+            .as_ref()
+            .err()
+            .map_or_else(|| "no error".to_owned(), |e| format!("{e:#}"))
+    );
+    let captured = captured.unwrap();
+    let prior = crate::headless::publication::PriorCertification::from_certified(&captured);
+    assert!(!prior.locators.is_empty());
+    assert!(crate::headless::publication::capture_with_prior(
+        &f.source(),
+        &transition,
+        Some(&prior)
+    )
+    .await
+    .is_ok());
+    let requests = f.https.request_count();
+    f.db.lock()
+        .insert_mod(None, None, "after-capture", None, "1", "local", None, None)
+        .unwrap();
+    let revalidation = captured.revalidate(&f.source(), &transition).await;
+    assert!(
+        revalidation.is_err(),
+        "revalidation accepted a changed source stamp"
+    );
+    assert_eq!(
+        f.https.request_count(),
+        requests,
+        "stale stamp reached HTTP observation"
+    );
+    let source_opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = f.source();
+    source.observation_counter = Some(source_opens.clone());
+    let clean_capture = crate::headless::publication::capture(&source, &transition)
+        .await
+        .expect("source remains certifiable after metadata-only insert");
+    let before_observation = source_opens.load(Ordering::SeqCst);
+    let before_pending = f.https.request_count();
+    f.db.lock()
+        .insert_pending_update(405, 2, "2", "[]", "[]")
+        .unwrap();
+    assert!(clean_capture
+        .revalidate(&f.source(), &transition)
+        .await
+        .is_err());
+    assert_eq!(
+        f.https.request_count(),
+        before_pending,
+        "new pending marker reached HTTP"
+    );
+    assert_eq!(
+        source_opens.load(Ordering::SeqCst),
+        before_observation,
+        "new pending marker opened source layers during revalidation"
+    );
+}
+
+#[tokio::test]
+async fn b1_certification_history_allows_verified_registered_reinstall() {
+    let f = certification_fixture().await;
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let initial = crate::headless::publication::capture(&f.source(), &transition)
+        .await
+        .unwrap();
+    let prior = crate::headless::publication::PriorCertification::from_certified(&initial);
+    let old = crate::headless::publication::source_fact_from_file_at_layer(
+        &f.dirs,
+        crate::headless::publication::SourceLayer::Installed,
+        "BepInEx/plugins/Unrelated.dll",
+    )
+    .unwrap();
+    let replacement_path = "BepInEx/plugins/Unrelated.dll";
+    let write = crate::headless::publication::PublicationWrite::begin(
+        &f.dirs,
+        &f.db.lock(),
+        &transition,
+        crate::headless::publication::WriteIntent::new(
+            "cert-history-remove-a",
+            None,
+            vec![crate::headless::publication::source_fact_absent(
+                replacement_path,
+            )],
+            None,
+        )
+        .with_before(vec![old.clone()])
+        .with_metadata(crate::headless::publication::MetadataEvidence::new(
+            crate::headless::publication::MetadataState::Unrelated,
+            crate::headless::publication::MetadataState::Unrelated,
+        ))
+        .with_retirements(vec![crate::headless::publication::RetirementWitness {
+            source_path: replacement_path.into(),
+            prior_sha256: old.sha256.clone().unwrap(),
+            role: "plugin".into(),
+            reason: "removed before reinstall".into(),
+        }]),
+    )
+    .unwrap();
+    std::fs::remove_file(f.dirs.spt_server.join(replacement_path)).unwrap();
+    write.seal(&f.db.lock(), &transition).unwrap();
+    let intermediate = b"second retired version";
+    f.write(replacement_path, intermediate);
+    let intermediate_fact = crate::headless::publication::source_fact_from_file_at_layer(
+        &f.dirs,
+        crate::headless::publication::SourceLayer::Installed,
+        replacement_path,
+    )
+    .unwrap();
+    let second_removal = crate::headless::publication::PublicationWrite::begin(
+        &f.dirs,
+        &f.db.lock(),
+        &transition,
+        crate::headless::publication::WriteIntent::new(
+            "cert-history-remove-b",
+            None,
+            vec![crate::headless::publication::source_fact_absent(
+                replacement_path,
+            )],
+            None,
+        )
+        .with_before(vec![intermediate_fact.clone()])
+        .with_metadata(crate::headless::publication::MetadataEvidence::new(
+            crate::headless::publication::MetadataState::Unrelated,
+            crate::headless::publication::MetadataState::Unrelated,
+        ))
+        .with_retirements(vec![crate::headless::publication::RetirementWitness {
+            source_path: replacement_path.into(),
+            prior_sha256: intermediate_fact.sha256.clone().unwrap(),
+            role: "plugin".into(),
+            reason: "second removal before registration".into(),
+        }]),
+    )
+    .unwrap();
+    std::fs::remove_file(f.dirs.spt_server.join(replacement_path)).unwrap();
+    second_removal.seal(&f.db.lock(), &transition).unwrap();
+    let bytes = b"positively registered replacement";
+    let owner =
+        f.db.lock()
+            .insert_mod(
+                None,
+                None,
+                "registered replacement",
+                None,
+                "2",
+                "local",
+                None,
+                None,
+            )
+            .unwrap();
+    f.db.lock()
+        .insert_file(
+            owner,
+            replacement_path,
+            Some(&crate::spt::mods::compute_hash_public(bytes)),
+            Some(bytes.len() as i64),
+        )
+        .unwrap();
+    f.write(replacement_path, bytes);
+    let recaptured =
+        crate::headless::publication::capture_with_prior(&f.source(), &transition, Some(&prior))
+            .await;
+    assert!(
+        recaptured.is_ok(),
+        "verified registered replacement after retirement must converge: {:#?}",
+        recaptured.err()
+    );
+}
+
+#[tokio::test]
+async fn b1_certification_satisfied_fence_is_cleared_and_remains_revalidatable() {
+    let f = certification_fixture().await;
+    let fence = crate::headless::publication::BootFence::Previous(
+        crate::headless::provisioning::inventory::Boot {
+            id: "old-container".into(),
+            started_at: "old-start".into(),
+        },
+    );
+    f.db.lock()
+        .conn()
+        .execute(
+            "UPDATE headless_publication SET boot_fence = ?1 WHERE id = 1",
+            [serde_json::to_string(&fence).unwrap()],
+        )
+        .unwrap();
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let certified = crate::headless::publication::capture(&f.source(), &transition)
+        .await
+        .unwrap();
+    assert_eq!(f.db.lock().headless_publication().unwrap().fence, None);
+    certified
+        .revalidate(&f.source(), &transition)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn b1_certification_false_fence_cas_blocks_capture() {
+    let f = certification_fixture().await;
+    let old_fence = crate::headless::publication::BootFence::Previous(
+        crate::headless::provisioning::inventory::Boot {
+            id: "old-container".into(),
+            started_at: "old-start".into(),
+        },
+    );
+    let db = f.db.clone();
+    db.lock()
+        .conn()
+        .execute(
+            "UPDATE headless_publication SET boot_fence = ?1 WHERE id = 1",
+            [serde_json::to_string(&old_fence).unwrap()],
+        )
+        .unwrap();
+    let replacement = serde_json::to_string(&crate::headless::publication::BootFence::Previous(
+        crate::headless::provisioning::inventory::Boot {
+            id: "new-container".into(),
+            started_at: "new-start".into(),
+        },
+    ))
+    .unwrap();
+    crate::headless::publication::set_before_fence_clearance(move || {
+        db.lock()
+            .conn()
+            .execute(
+                "UPDATE headless_publication SET boot_fence = ?1 WHERE id = 1",
+                [replacement],
+            )
+            .unwrap();
+    });
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let error = crate::headless::publication::capture(&f.source(), &transition)
+        .await
+        .err()
+        .expect("superseding fence must block capture");
+    assert!(error
+        .to_string()
+        .contains("boot fence changed before conditional clearance"));
+    assert_eq!(
+        f.db.lock().headless_publication().unwrap().fence,
+        Some(crate::headless::publication::BootFence::Previous(
+            crate::headless::provisioning::inventory::Boot {
+                id: "new-container".into(),
+                started_at: "new-start".into()
+            },
+        ),)
+    );
+}
+
+#[tokio::test]
+async fn b1_certification_capture_rejects_metadata_changed_during_observation() {
+    let f = certification_fixture().await;
+    let db = f.db.clone();
+    f.https.set_first_action(move || {
+        db.lock()
+            .insert_mod(None, None, "during-capture", None, "1", "local", None, None)
+            .unwrap();
+    });
+    let transition = std::sync::Arc::new(
+        crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap(),
+    );
+    let result = crate::headless::publication::capture(&f.source(), &transition).await;
+    assert!(
+        result.is_err(),
+        "capture accepted metadata changed mid-observation"
+    );
+    assert!(f.https.request_count() >= 1);
+    assert!(f
+        .db
+        .lock()
+        .get_mod_by_name_or_slug("during-capture")
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]

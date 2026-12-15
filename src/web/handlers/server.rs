@@ -62,12 +62,7 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
     .await?;
     if config.auto_drain_on_lifecycle && matches!(action, Action::Restart) {
         if let Err(e) = super::queue::drain_under_transition(&state, guard.clone()).await {
-            if !e.is::<super::queue::QueueApplyFailures>() {
-                return Err(e);
-            }
-            // Preserve restart's existing best-effort per-item drain policy. Preparation
-            // failures are different: they must prevent mount/start entirely.
-            tracing::warn!(err = %e, "some queued operations failed during restart; retained for retry");
+            return Err(e.context("queued operation failed; server start withheld"));
         }
     }
     if !matches!(action, Action::Stop) {

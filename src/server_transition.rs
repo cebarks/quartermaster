@@ -335,7 +335,7 @@ mod tests {
             staging.path().into(),
             vec![crate::spt::mods::ExtractedFile {
                 path: path.into(),
-                hash: "new-hash".into(),
+                hash: crate::spt::mods::compute_hash_public(b"new"),
                 size: 3,
             }],
             id,
