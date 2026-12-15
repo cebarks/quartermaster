@@ -43,12 +43,19 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
     let mgr = state.container_mgr.as_ref().ok_or_else(|| {
         anyhow::anyhow!("Podman socket not available. Ensure podman.socket is enabled.")
     })?;
+    if crate::headless::b1::enabled(&config) && !matches!(action, Action::Stop) {
+        crate::headless::b1::release::discover_for_start(&state.dirs, &state.forge).await;
+    }
     let guard = server_transition::acquire(&state.dirs).await?;
     state.set_server_transition(Some(action.status()));
     let _status = TransitionStatus(state.clone());
     let _ = state.events.send(ServerEvent::ServerTransition);
 
     if matches!(action, Action::Stop | Action::Restart) {
+        if matches!(action, Action::Restart) {
+            let db = state.db.lock();
+            server_transition::preflight_clean_publication(&db)?;
+        }
         mgr.stop(container).await?;
     }
     // Inspection is authoritative even following Stop; failure cannot continue to drain/start.
@@ -60,12 +67,36 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
         Some(state.svm.clone()),
     )
     .await?;
+    if !matches!(action, Action::Stop) {
+        let prepared = _prepared.clone();
+        let db = state.db.clone();
+        let dirs = state.dirs.clone();
+        actix_web::web::block(move || {
+            server_transition::recover_and_require_clean_shared(&prepared, &db, &dirs)
+        })
+        .await??;
+    }
     if config.auto_drain_on_lifecycle && matches!(action, Action::Restart) {
         if let Err(e) = super::queue::drain_under_transition(&state, guard.clone()).await {
             return Err(e.context("queued operation failed; server start withheld"));
         }
     }
     if !matches!(action, Action::Stop) {
+        let prepared = _prepared.clone();
+        let db = state.db.clone();
+        let dirs = state.dirs.clone();
+        actix_web::web::block(move || {
+            server_transition::recover_and_require_clean_shared(&prepared, &db, &dirs)
+        })
+        .await??;
+        if crate::headless::b1::enabled(&config) {
+            server_transition::activate_fika_release_shared(
+                &state.dirs,
+                state.db.clone(),
+                _prepared.clone(),
+            )
+            .await?;
+        }
         server_transition::start_prepared(_prepared, &state.dirs, mgr, container).await?;
         if let Some(svm) = state.svm.write().as_mut() {
             svm.clear_dirty();

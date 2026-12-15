@@ -252,7 +252,11 @@ async fn trigger_install_for_request(
 
         let version_id = version.id;
         let request_id = request.id;
-        let metadata = serde_json::json!({"request_id": request_id}).to_string();
+        let metadata = serde_json::json!({
+            "request_id": request_id,
+            "queued_by_user_id": user.user_id,
+        })
+        .to_string();
 
         match crate::queue::stage_and_queue_mod(
             &state.forge,
@@ -270,21 +274,6 @@ async fn trigger_install_for_request(
         .await
         {
             Ok(result) => {
-                // Transition request status
-                let db = state.db.clone();
-                let user_id = user.user_id;
-                let _ = web::block(move || {
-                    let db = db.lock();
-                    db.transition_request_status(
-                        request_id,
-                        &[RequestStatus::Approved],
-                        RequestStatus::Queued,
-                        Some(user_id),
-                        Some("Queued for install"),
-                    )
-                })
-                .await;
-
                 if result.dep_count > 0 {
                     message += &format!("Queued for install (+ {} dep(s)).", result.dep_count);
                 } else {
@@ -305,11 +294,11 @@ async fn trigger_install_for_request(
             return Ok(message);
         };
         let request_id = request.id;
+        let requester_id = request.user_id;
         let tasks = state.tasks.clone();
         let forge = state.forge.clone();
         let dirs = Arc::clone(&state.dirs);
         let db = state.db.clone();
-        let db_edges = db.clone();
         let container_mgr = state.container_mgr.clone();
         let version = version.clone();
         let mod_name = request.mod_name.clone();
@@ -320,21 +309,21 @@ async fn trigger_install_for_request(
 
         tokio::spawn(async move {
             let result = async {
-                // Install dependencies first
-                let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
-                    &forge,
-                    &db,
-                    &dirs,
-                    &config,
-                    container_mgr.as_deref(),
+                tasks.update_message(
+                    task_id,
+                    format!("Resolving dependencies and downloading {mod_name}…"),
+                );
+
+                let claim = crate::web::install::ApprovedRequestInstall {
+                    request_id,
+                    requester_id,
                     forge_mod_id,
-                    &version,
-                )
-                .await?;
-
-                tasks.update_message(task_id, format!("Downloading {mod_name}…"));
-
-                let db_id = crate::web::install::web_download_extract_and_record(
+                    mod_name: mod_name.clone(),
+                    mod_slug: mod_slug.clone(),
+                    version_id: version.id,
+                    version: version.version.clone(),
+                };
+                crate::web::install::install_forge_mod_batch(
                     &forge,
                     &db,
                     &dirs,
@@ -344,22 +333,9 @@ async fn trigger_install_for_request(
                     &mod_name,
                     mod_slug.as_deref(),
                     &version,
+                    Some(claim),
                 )
                 .await?;
-
-                // Record dependency edges under the installation transition lease.
-                let guard = crate::server_transition::acquire(&dirs).await?;
-                let prepared = crate::server_transition::prepare_update(
-                    guard,
-                    &config,
-                    &dirs,
-                    container_mgr.as_deref(),
-                    None,
-                )
-                .await?;
-                crate::ops::record_dep_edges_from_tree_prepared(
-                    &prepared, &db_edges, &dirs, db_id, &dep_nodes,
-                )?;
 
                 state_clone.regenerate_convoy();
 
@@ -370,20 +346,6 @@ async fn trigger_install_for_request(
             match result {
                 Ok(()) => {
                     tracing::info!(forge_mod_id, "mod installed from request");
-                    {
-                        let db_req = db.clone();
-                        let _ = web::block(move || {
-                            let db_req = db_req.lock();
-                            db_req.transition_request_status(
-                                request_id,
-                                &[RequestStatus::Approved],
-                                RequestStatus::Installed,
-                                None,
-                                Some("Installed from request"),
-                            )
-                        })
-                        .await;
-                    }
                     update_cache.invalidate();
                     if forge_mod_id == crate::svm::SVM_FORGE_ID {
                         state_clone.refresh_svm();
@@ -758,11 +720,16 @@ pub async fn resolve_request(
     let resolved_by = user.user_id;
     let comment_owned = comment.map(|s| s.to_string());
 
-    // Atomic: set resolver + transition in one web::block (one lock acquisition)
+    // Serialize approval/rejection against an install batch's final identity check and writes.
+    let transition = crate::server_transition::acquire(&state.dirs)
+        .await
+        .map_err(WebError::from)?;
+    let transition_for_worker = transition.clone();
     let db = state.db.clone();
     let transitioned = web::block({
         let comment_owned = comment_owned.clone();
         move || {
+            let _transition = transition_for_worker;
             let db = db.lock();
             db.set_request_resolver(request_id, resolved_by, comment_owned.as_deref())?;
             db.transition_request_status(
@@ -777,6 +744,7 @@ pub async fn resolve_request(
     .await
     .map_err(WebError::from)?
     .map_err(WebError::from)?;
+    drop(transition);
 
     if !transitioned {
         return Err(WebError::BadRequest(

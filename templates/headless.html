@@ -55,6 +55,7 @@
                     <th>Status</th>
                     <th>Health</th>
                     <th>Fika Status</th>
+                    <th>Sync</th>
                     <th>Players</th>
                     <th>CPU</th>
                     <th>Memory</th>
@@ -71,6 +72,13 @@
                     <td>{% call badges::container_status(client.state.container_status) %}{% endcall %}</td>
                     <td>{% call badges::client_health(client.state.health) %}{% endcall %}</td>
                     <td>{% call badges::fika_status(client.state.fika_status) %}{% endcall %}</td>
+                    <td>
+                        <span class="badge">{{ client.sync.state }}</span>
+                        {% if let Some(retry) = client.sync.retry_secs %}<small class="text-muted">Retry in {{ retry }}s</small>{% endif %}
+                        {% if let Some(true) = client.sync.fika_update_staged %}<small class="text-muted">Fika update staged</small>{% endif %}
+                        {% if let Some(generation) = client.sync.generation %}<small class="text-muted">{{ generation }}</small>{% endif %}
+                        {% if let Some(reason) = client.sync.reason %}<small class="text-muted">{{ reason }}</small>{% endif %}
+                    </td>
                     <td>
                         {% if client.players.is_empty() %}
                         <span class="text-muted">—</span>

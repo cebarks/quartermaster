@@ -19,13 +19,13 @@ pub(crate) struct Boot {
     pub started_at: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum OwnerKey {
     Mod(i64),
     Addon(i64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnerMetadata {
     pub forge_id: Option<i64>,
     pub forge_version_id: Option<i64>,
@@ -40,7 +40,7 @@ pub(crate) struct OwnerMetadata {
     pub mod_version_constraint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnerFact {
     pub parent: Option<OwnerKey>,
     pub enabled: bool,
@@ -48,7 +48,7 @@ pub(crate) struct OwnerFact {
     pub excluded: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TrackedFact {
     pub id: i64,
     pub path: String,
@@ -332,7 +332,7 @@ impl Observation {
     }
 }
 
-fn verify_server_binding(
+pub(crate) fn verify_server_binding(
     info: &bollard::models::ContainerInspectResponse,
     dirs: &QumaDirs,
 ) -> Result<()> {
@@ -425,7 +425,7 @@ fn verify_server_binding(
     Ok(())
 }
 
-async fn boot(src: &Source<'_>) -> Result<Boot> {
+pub(crate) async fn boot(src: &Source<'_>) -> Result<Boot> {
     let name = src
         .server_container
         .context("publication unavailable: no managed SPT server configured")?;

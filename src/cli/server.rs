@@ -20,6 +20,9 @@ pub async fn run(action: &ServerAction, ctx: &CliContext) -> Result<()> {
 
 async fn start(ctx: &CliContext, timeout_secs: u64) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
+    if crate::headless::b1::enabled(&ctx.config) {
+        crate::headless::b1::release::discover_for_start(&ctx.dirs, &ctx.forge).await;
+    }
     let guard = crate::server_transition::acquire(&ctx.dirs).await?;
     let _prepared = crate::server_transition::prepare_update(
         guard.clone(),
@@ -33,7 +36,11 @@ async fn start(ctx: &CliContext, timeout_secs: u64) -> Result<()> {
     if ctx.config.auto_drain_on_lifecycle {
         drain_if_pending(ctx, guard.clone()).await?;
     }
+    crate::server_transition::recover_and_require_clean(&_prepared, &ctx.db, &ctx.dirs)?;
 
+    if crate::headless::b1::enabled(&ctx.config) {
+        crate::headless::b1::release::activate_release(&ctx.dirs, &ctx.db, &_prepared)?;
+    }
     println!("Starting SPT server container...");
     crate::server_transition::start_prepared(_prepared, &ctx.dirs, mgr, container).await?;
 
@@ -66,6 +73,10 @@ async fn stop(ctx: &CliContext) -> Result<()> {
 
 async fn restart(ctx: &CliContext, force_drain: bool, skip_queue: bool) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
+    crate::server_transition::preflight_clean_publication(&ctx.db)?;
+    if crate::headless::b1::enabled(&ctx.config) {
+        crate::headless::b1::release::discover_for_start(&ctx.dirs, &ctx.forge).await;
+    }
     let guard = crate::server_transition::acquire(&ctx.dirs).await?;
 
     println!("Stopping SPT server container...");
@@ -92,7 +103,11 @@ async fn restart(ctx: &CliContext, force_drain: bool, skip_queue: bool) -> Resul
     if should_drain {
         drain_if_pending(ctx, guard.clone()).await?;
     }
+    crate::server_transition::recover_and_require_clean(&_prepared, &ctx.db, &ctx.dirs)?;
 
+    if crate::headless::b1::enabled(&ctx.config) {
+        crate::headless::b1::release::activate_release(&ctx.dirs, &ctx.db, &_prepared)?;
+    }
     println!("Starting SPT server container...");
     crate::server_transition::start_prepared(_prepared, &ctx.dirs, mgr, container).await?;
 
@@ -160,6 +175,7 @@ fn require_container(ctx: &CliContext) -> Result<(&ContainerManager, &str)> {
 async fn recreate(ctx: &CliContext, pull: bool) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
     let container_name = container.to_string();
+    crate::server_transition::preflight_clean_publication(&ctx.db)?;
     let guard = crate::server_transition::acquire(&ctx.dirs).await?;
 
     match mgr.stop(&container_name).await {
@@ -189,6 +205,7 @@ async fn recreate(ctx: &CliContext, pull: bool) -> Result<()> {
         None,
     )
     .await?;
+    crate::server_transition::recover_and_require_clean(&_prepared, &ctx.db, &ctx.dirs)?;
     if ctx.config.auto_drain_on_lifecycle {
         drain_if_pending(ctx, guard.clone()).await?;
     }
@@ -305,7 +322,7 @@ mod tests {
                 forge_mod_id: Some(9001),
                 forge_version_id: Some(1),
                 mod_name: "Queued",
-                metadata: None,
+                metadata: Some(r#"{"version":"1.0.0"}"#),
                 queued_by: None,
                 item_type: "mod",
                 forge_addon_id: None,

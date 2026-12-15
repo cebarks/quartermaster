@@ -109,10 +109,100 @@ impl PreparedUpdate {
     }
 }
 
+/// Recover linked pending updates under already-prepared stopped-server authority,
+/// then refuse any source publication that is still dirty.
+pub(crate) fn recover_and_require_clean(
+    prepared: &PreparedUpdate,
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    crate::ops::recover_pending_updates(prepared, db, dirs)
+        .context("pending update recovery failed; preserve its evidence")?;
+    require_clean_publication(prepared, db, dirs)
+}
+
+pub(crate) fn recover_and_require_clean_shared(
+    prepared: &PreparedUpdate,
+    db: &Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    crate::ops::recover_pending_updates_shared(prepared, Arc::clone(db), dirs)
+        .context("pending update recovery failed; preserve its evidence")?;
+    let db = db.lock();
+    require_clean_publication(prepared, &db, dirs)
+}
+
+pub(crate) fn require_clean_publication(
+    prepared: &PreparedUpdate,
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    if let Some(reason) = db.certification_dirty_reason()? {
+        bail!("server operation refused: {reason}; resolve the pending publication/update first");
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_clean_publication(db: &crate::db::Database) -> Result<()> {
+    if let Some(reason) = db.certification_dirty_reason()? {
+        bail!("server operation refused before lifecycle changes: {reason}");
+    }
+    Ok(())
+}
+
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.
 pub async fn acquire(dirs: &QumaDirs) -> Result<Arc<TransitionGuard>> {
     let dirs = dirs.clone();
     tokio::task::spawn_blocking(move || TransitionGuard::try_acquire(&dirs)).await?
+}
+
+/// Local retirement must never stop or detach the operator's server.
+pub(crate) async fn require_stopped_unmounted(
+    guard: Arc<TransitionGuard>,
+    config: &Config,
+    dirs: &QumaDirs,
+    manager: &ContainerManager,
+) -> Result<PreparedUpdate> {
+    guard.validate(dirs)?;
+    anyhow::ensure!(
+        !dirs.is_legacy(),
+        "retirement requires a nested server layout"
+    );
+    let name = config
+        .server_container
+        .as_deref()
+        .context("retirement requires a managed server")?;
+    let info = manager.inspect(name).await?;
+    let state = info.state.context("managed server state is unknown")?;
+    anyhow::ensure!(
+        info.id
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && info
+                .config
+                .and_then(|c| c.labels)
+                .is_some_and(|labels| labels
+                    .get("managed-by")
+                    .is_some_and(|owner| owner == "quma"))
+            && state.running == Some(false)
+            && matches!(
+                state.status.as_ref().map(|s| s.as_ref()),
+                Some("exited" | "created")
+            ),
+        "retirement requires a positively stopped Quartermaster server"
+    );
+    prepare_stopped(
+        guard,
+        dirs,
+        false,
+        false,
+        None,
+        |d| d.spt_overlay().is_mounted(),
+        |_| bail!("retirement cannot unmount the server"),
+    )
+    .await
 }
 
 pub async fn prepare_update(
@@ -181,6 +271,22 @@ async fn prepare_stopped(
         drop(_svm);
         Ok(prepared)
     }).await?
+}
+
+/// Run the durable Fika publication boundary with a shared daemon database.
+/// The DB lock is held only for snapshots/sealing inside the release module,
+/// never across filesystem work.
+pub async fn activate_fika_release_shared(
+    dirs: &QumaDirs,
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    prepared: PreparedUpdate,
+) -> Result<()> {
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::headless::b1::release::activate_release_shared(&dirs, &db, &prepared).map(|_| ())
+    })
+    .await??;
+    Ok(())
 }
 
 /// Mount only after stopped-state preparation, retaining ownership through container Start.

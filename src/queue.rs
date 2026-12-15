@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
+use rusqlite::OptionalExtension;
 
 use crate::config::Config;
 use crate::container::ContainerManager;
@@ -10,6 +11,143 @@ use crate::db::users::{InsertPendingOp, QueueAction};
 use crate::db::Database;
 use crate::dirs::QumaDirs;
 use crate::forge::client::ForgeClient;
+
+fn transition_approved_request_to_queued(
+    tx: &rusqlite::Transaction<'_>,
+    request_id: i64,
+    forge_mod_id: i64,
+    actor_id: i64,
+) -> Result<()> {
+    let linked: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT forge_mod_id, status FROM mod_requests WHERE id = ?1",
+            [request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (linked_forge_id, status) = linked.context("mod request no longer exists")?;
+    anyhow::ensure!(
+        linked_forge_id == forge_mod_id,
+        "request Forge mod ID does not match queued parent"
+    );
+    anyhow::ensure!(status == "approved", "request is no longer approved");
+    anyhow::ensure!(
+        tx.execute(
+            "UPDATE mod_requests SET status = 'queued' WHERE id = ?1 AND status = 'approved'",
+            [request_id],
+        )? == 1,
+        "request changed before queue staging completed"
+    );
+    tx.execute(
+        "INSERT INTO request_status_log (request_id, from_status, to_status, changed_by, comment)
+         VALUES (?1, 'approved', 'queued', ?2, 'Queued for install')",
+        rusqlite::params![request_id, actor_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn finalize_queued_install(
+    db: &Database,
+    op_id: i64,
+    request_id: Option<i64>,
+    forge_mod_id: Option<i64>,
+    metadata: Option<&str>,
+) -> Result<()> {
+    let tx = db.conn().unchecked_transaction()?;
+    let queued_version_id: Option<i64> = tx.query_row(
+        "SELECT forge_version_id FROM pending_operations WHERE id = ?1",
+        [op_id],
+        |row| row.get(0),
+    )?;
+    let kind: (String, Option<i64>) = tx.query_row(
+        "SELECT item_type, forge_addon_id FROM pending_operations WHERE id=?1",
+        [op_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if kind.0 == "addon" {
+        let addon = db
+            .get_addon_by_forge_id(kind.1.context("missing queued addon ID")?)?
+            .context("queued addon not installed")?;
+        anyhow::ensure!(
+            Some(addon.forge_version_id) == queued_version_id
+                && extract_version_from_metadata(metadata).as_deref()
+                    == Some(addon.version.as_str()),
+            "queued addon version mismatch"
+        );
+    } else if let Some(parent_forge_id) = forge_mod_id {
+        let parent = db
+            .get_mod_by_forge_id(parent_forge_id)?
+            .context("queued parent is not installed")?;
+        validate_installed_version(&parent, metadata, queued_version_id)?;
+        for (edge_parent_forge_id, dependency_forge_id, expected_version) in
+            extract_planned_dependencies(metadata, parent_forge_id)
+        {
+            let edge_parent = db
+                .get_mod_by_forge_id(edge_parent_forge_id)?
+                .with_context(|| {
+                    format!("planned dependency parent {edge_parent_forge_id} is not installed")
+                })?;
+            let dependency = db
+                .get_mod_by_forge_id(dependency_forge_id)?
+                .with_context(|| {
+                    format!("planned dependency {dependency_forge_id} is not installed")
+                })?;
+            anyhow::ensure!(
+            dependency.version == expected_version,
+            "planned dependency {dependency_forge_id} version mismatch: expected {expected_version}, found {}",
+            dependency.version
+        );
+            match db.insert_dependency(
+                edge_parent.id,
+                Some(dependency.id),
+                Some(dependency_forge_id),
+                Some(&dependency.name),
+                None,
+            ) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ffi::ErrorCode::ConstraintViolation => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    let removed = tx.execute("DELETE FROM pending_operations WHERE id = ?1", [op_id])?;
+    anyhow::ensure!(removed == 1, "queued install changed before finalization");
+
+    if let Some(request_id) = request_id {
+        let forge_mod_id = forge_mod_id.context("linked request has no Forge mod ID")?;
+        let request: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT forge_mod_id, status FROM mod_requests WHERE id = ?1",
+                [request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (linked_mod_id, status) = request.context("linked request no longer exists")?;
+        anyhow::ensure!(
+            linked_mod_id == forge_mod_id,
+            "queued request metadata does not match the installed Forge mod"
+        );
+        if status == "queued" {
+            tx.execute(
+                "UPDATE mod_requests SET status = 'installed' WHERE id = ?1 AND status = 'queued'",
+                [request_id],
+            )?;
+            tx.execute(
+                "INSERT INTO request_status_log (request_id, from_status, to_status, comment)
+                 VALUES (?1, 'queued', 'installed', 'Installed via queue')",
+                [request_id],
+            )?;
+        } else {
+            anyhow::ensure!(
+                status == "installed",
+                "linked request was no longer queued or installed; preserve the queue record"
+            );
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 /// Determine whether a mod operation should be queued instead of applied immediately.
 ///
@@ -79,6 +217,15 @@ pub fn sweep_orphaned_archives(dirs: &QumaDirs, db: &crate::db::Database) {
 
 /// Build metadata JSON, merging a version string with optional extra metadata.
 pub(crate) fn build_metadata(version: &str, extra: Option<&str>) -> String {
+    build_metadata_with_dependencies(version, extra, 0, &[])
+}
+
+pub(crate) fn build_metadata_with_dependencies(
+    version: &str,
+    extra: Option<&str>,
+    _root_forge_mod_id: i64,
+    dependencies: &[(i64, i64, String)],
+) -> String {
     let mut map: serde_json::Map<String, serde_json::Value> = match extra {
         Some(m) => serde_json::from_str(m).unwrap_or_default(),
         None => serde_json::Map::new(),
@@ -87,13 +234,138 @@ pub(crate) fn build_metadata(version: &str, extra: Option<&str>) -> String {
         "version".to_string(),
         serde_json::Value::String(version.to_string()),
     );
+    map.insert(
+        "planned_dependencies".to_string(),
+        serde_json::Value::Array(
+            dependencies
+                .iter()
+                .map(|(parent_id, id, version)| {
+                    serde_json::json!({
+                        "parent_forge_mod_id": parent_id,
+                        "forge_mod_id": id,
+                        "version": version,
+                    })
+                })
+                .collect(),
+        ),
+    );
     serde_json::Value::Object(map).to_string()
+}
+
+pub(crate) fn planned_dependency_versions(
+    nodes: &[crate::forge::models::DependencyNode],
+    root_forge_mod_id: i64,
+    db: &Database,
+) -> Result<Vec<(i64, i64, String)>> {
+    fn visit(
+        nodes: &[crate::forge::models::DependencyNode],
+        parent_forge_mod_id: i64,
+        db: &Database,
+        out: &mut Vec<(i64, i64, String)>,
+    ) -> Result<()> {
+        for node in nodes {
+            if node.conflict {
+                continue;
+            }
+            let installed = db.get_mod_by_forge_id(node.id)?;
+            let resolved = installed
+                .as_ref()
+                .map(|mod_| mod_.version.clone())
+                .or_else(|| {
+                    node.latest_compatible_version
+                        .as_ref()
+                        .map(|v| v.version.clone())
+                });
+            if let Some(version) = resolved {
+                if !out
+                    .iter()
+                    .any(|(parent_id, id, _)| *parent_id == parent_forge_mod_id && *id == node.id)
+                {
+                    out.push((parent_forge_mod_id, node.id, version));
+                }
+            }
+            if installed.is_none() {
+                visit(&node.dependencies, node.id, db, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(nodes, root_forge_mod_id, db, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn extract_planned_dependencies(
+    metadata: Option<&str>,
+    root_forge_mod_id: i64,
+) -> Vec<(i64, i64, String)> {
+    metadata
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|v| v.get("planned_dependencies")?.as_array().cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("parent_forge_mod_id")
+                            .and_then(|value| value.as_i64())
+                            .unwrap_or(root_forge_mod_id),
+                        item.get("forge_mod_id")?.as_i64()?,
+                        item.get("version")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_installed_version(
+    installed: &crate::db::mods::InstalledMod,
+    metadata: Option<&str>,
+    expected_version_id: Option<i64>,
+) -> Result<()> {
+    let expected =
+        extract_version_from_metadata(metadata).context("queued install has no pinned version")?;
+    anyhow::ensure!(
+        installed.version == expected,
+        "queued mod version mismatch: expected {expected}, found {}",
+        installed.version
+    );
+    anyhow::ensure!(
+        installed.forge_version_id == expected_version_id,
+        "queued Forge version ID mismatch: expected {:?}, found {:?}",
+        expected_version_id,
+        installed.forge_version_id
+    );
+    Ok(())
 }
 
 /// Build metadata for a dependency op. `queued_for` is an array of parent
 /// forge_mod_ids that caused this dep to be queued. When cancelling a parent,
 /// its ID is removed from the array; the dep is only cancelled when the array
 /// is empty.
+pub(crate) fn add_queued_for(metadata: Option<&str>, parent_forge_mod_id: i64) -> Result<String> {
+    let mut value: serde_json::Value = metadata
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_else(|| serde_json::json!({}));
+    let parents = value
+        .as_object_mut()
+        .context("queued dependency metadata must be an object")?
+        .entry("queued_for")
+        .or_insert_with(|| serde_json::json!([]));
+    let parents = parents
+        .as_array_mut()
+        .context("queued_for metadata must be an array")?;
+    if !parents
+        .iter()
+        .any(|value| value.as_i64() == Some(parent_forge_mod_id))
+    {
+        parents.push(serde_json::json!(parent_forge_mod_id));
+    }
+    Ok(value.to_string())
+}
+
 pub(crate) fn build_dep_metadata(version: &str, parent_forge_mod_id: i64) -> String {
     serde_json::json!({
         "version": version,
@@ -220,6 +492,10 @@ async fn stage_mod_inner(
 
     let mut deps_to_install = Vec::new();
     let mut skipped_conflicts = Vec::new();
+    let planned_dependencies = {
+        let db_guard = db.lock();
+        planned_dependency_versions(&dep_nodes, req.forge_mod_id, &db_guard)?
+    };
     {
         let db_guard = db.lock();
         crate::cli::install::collect_deps_to_install(
@@ -332,7 +608,12 @@ async fn stage_mod_inner(
     forge.download_file(download_url, &dest).await?;
     downloaded.push(dest.clone());
 
-    let main_metadata = build_metadata(&version.version, req.metadata);
+    let main_metadata = build_metadata_with_dependencies(
+        &version.version,
+        req.metadata,
+        req.forge_mod_id,
+        &planned_dependencies,
+    );
 
     staged_ops.push(StagedOp {
         action: QueueAction::Install,
@@ -365,6 +646,16 @@ async fn stage_mod_inner(
                 source: "forge",
                 source_url: Some(&op.source_url),
             })?;
+        }
+        if let Some(metadata) = req.metadata {
+            let value: serde_json::Value = serde_json::from_str(metadata)?;
+            if let Some(request_id) = value.get("request_id").and_then(|value| value.as_i64()) {
+                let actor_id = value
+                    .get("queued_by_user_id")
+                    .and_then(|value| value.as_i64())
+                    .context("queued request metadata is missing actor ID")?;
+                transition_approved_request_to_queued(&tx, request_id, req.forge_mod_id, actor_id)?;
+            }
         }
         tx.commit()?;
     }
@@ -446,6 +737,10 @@ async fn stage_update_inner(
 
     let mut deps_to_install = Vec::new();
     let mut skipped = Vec::new();
+    let planned_dependencies = {
+        let db_guard = db.lock();
+        planned_dependency_versions(&dep_nodes, forge_mod_id, &db_guard)?
+    };
     {
         let db_guard = db.lock();
         crate::cli::install::collect_deps_to_install(
@@ -535,7 +830,12 @@ async fn stage_update_inner(
     forge.download_file(download_url, &dest).await?;
     downloaded.push(dest.clone());
 
-    let update_metadata = build_metadata(&version.version, None);
+    let update_metadata = build_metadata_with_dependencies(
+        &version.version,
+        None,
+        forge_mod_id,
+        &planned_dependencies,
+    );
 
     staged_ops.push(StagedOp {
         action: QueueAction::Update,
@@ -675,6 +975,303 @@ mod tests {
             .unwrap();
         let result = rt.block_on(should_queue(&config, true, &dirs, None));
         assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn metadata_round_trips_planned_dependencies() {
+        let metadata =
+            build_metadata_with_dependencies("2.0.0", None, 10, &[(11, 42, "1.4.0".to_string())]);
+        assert_eq!(
+            extract_planned_dependencies(Some(&metadata), 10),
+            vec![(11, 42, "1.4.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn planned_dependencies_keep_immediate_parent_and_stop_at_installed_nodes() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_mod(Some(20), Some(200), "B", None, "1.0.0", "forge", None, None)
+            .unwrap();
+        let nodes: Vec<crate::forge::models::DependencyNode> =
+            serde_json::from_value(serde_json::json!([{
+                "id": 20,
+                "guid": null,
+                "name": "B",
+                "slug": null,
+                "latest_compatible_version": {"id": 200, "version": "1.0.0"},
+                "dependencies": [{
+                    "id": 30,
+                    "guid": null,
+                    "name": "C",
+                    "slug": null,
+                    "latest_compatible_version": {"id": 300, "version": "3.0.0"},
+                    "dependencies": [],
+                    "conflict": false
+                }],
+                "conflict": false
+            }]))
+            .unwrap();
+
+        assert_eq!(
+            planned_dependency_versions(&nodes, 10, &db).unwrap(),
+            vec![(10, 20, "1.0.0".to_string())]
+        );
+        db.conn()
+            .execute("DELETE FROM installed_mods WHERE forge_mod_id = 20", [])
+            .unwrap();
+        assert_eq!(
+            planned_dependency_versions(&nodes, 10, &db).unwrap(),
+            vec![(10, 20, "1.0.0".to_string()), (20, 30, "3.0.0".to_string()),]
+        );
+    }
+
+    #[test]
+    fn add_queued_for_preserves_metadata_and_adds_distinct_parent_once() {
+        let first = add_queued_for(Some(r#"{"version":"1.0.0","queued_for":[10]}"#), 20).unwrap();
+        let second = add_queued_for(Some(&first), 20).unwrap();
+        assert_eq!(extract_queued_for(Some(&second)), vec![10, 20]);
+        assert_eq!(
+            extract_version_from_metadata(Some(&second)).as_deref(),
+            Some("1.0.0")
+        );
+    }
+
+    #[test]
+    fn queued_parent_finalization_records_planned_dependency_edge() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_mod(
+            Some(10),
+            Some(100),
+            "Parent",
+            None,
+            "2.0.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        db.insert_mod(
+            Some(20),
+            Some(200),
+            "Dependency",
+            None,
+            "1.4.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        db.insert_mod(
+            Some(30),
+            Some(300),
+            "Nested dependency",
+            None,
+            "3.0.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        let metadata = build_metadata_with_dependencies(
+            "2.0.0",
+            None,
+            10,
+            &[(10, 20, "1.4.0".into()), (20, 30, "3.0.0".into())],
+        );
+        let op_id = db
+            .insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: Some(10),
+                forge_version_id: Some(100),
+                mod_name: "Parent",
+                metadata: Some(&metadata),
+                queued_by: None,
+                item_type: "mod",
+                forge_addon_id: None,
+                archive_path: None,
+                source: "forge",
+                source_url: None,
+            })
+            .unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE installed_mods SET version = '1.5.0' WHERE forge_mod_id = 20",
+                [],
+            )
+            .unwrap();
+        assert!(finalize_queued_install(&db, op_id, None, Some(10), Some(&metadata)).is_err());
+        assert_eq!(db.list_pending_ops().unwrap().len(), 1);
+        db.conn()
+            .execute(
+                "UPDATE installed_mods SET version = '1.4.0' WHERE forge_mod_id = 20",
+                [],
+            )
+            .unwrap();
+        finalize_queued_install(&db, op_id, None, Some(10), Some(&metadata)).unwrap();
+
+        let edge_count: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM mod_dependencies d JOIN installed_mods p ON p.id = d.mod_id JOIN installed_mods c ON c.id = d.depends_on_mod_id WHERE (p.forge_mod_id = 10 AND c.forge_mod_id = 20) OR (p.forge_mod_id = 20 AND c.forge_mod_id = 30)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(edge_count, 2);
+        assert!(db.list_pending_ops().unwrap().is_empty());
+    }
+
+    #[test]
+    fn request_queue_transition_validates_forge_identity_and_logs_actor() {
+        let db = Database::open_in_memory().unwrap();
+        let user_id = db.insert_user("admin", None, None, "admin", false).unwrap();
+        let request_id = db
+            .create_mod_request(user_id, 10, "Parent", None, None, "unknown", None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE mod_requests SET status='approved' WHERE id=?1",
+                [request_id],
+            )
+            .unwrap();
+
+        let tx = db.conn().unchecked_transaction().unwrap();
+        assert!(transition_approved_request_to_queued(&tx, request_id, 11, user_id).is_err());
+        drop(tx);
+        assert_eq!(
+            db.get_mod_request(request_id).unwrap().unwrap().status,
+            "approved"
+        );
+
+        let tx = db.conn().unchecked_transaction().unwrap();
+        transition_approved_request_to_queued(&tx, request_id, 10, user_id).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            db.get_mod_request(request_id).unwrap().unwrap().status,
+            "queued"
+        );
+        let (from_status, to_status, changed_by): (String, String, i64) = db
+            .conn()
+            .query_row(
+                "SELECT from_status, to_status, changed_by FROM request_status_log WHERE request_id=?1",
+                [request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (from_status.as_str(), to_status.as_str(), changed_by),
+            ("approved", "queued", user_id)
+        );
+    }
+
+    #[test]
+    fn queued_addon_install_finalizes_only_at_pinned_version() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_mod(
+            Some(10),
+            Some(100),
+            "Parent",
+            None,
+            "1.0.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        db.insert_addon(77, 1, 701, "Addon", None, "1.0.0", None)
+            .unwrap();
+        let metadata = r#"{"version":"1.0.0","parent_forge_mod_id":10}"#;
+        let op_id = db
+            .insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: None,
+                forge_version_id: Some(701),
+                mod_name: "Addon",
+                metadata: Some(metadata),
+                queued_by: None,
+                item_type: "addon",
+                forge_addon_id: Some(77),
+                archive_path: None,
+                source: "forge",
+                source_url: None,
+            })
+            .unwrap();
+        finalize_queued_install(&db, op_id, None, None, Some(metadata)).unwrap();
+        assert!(db.list_pending_ops().unwrap().is_empty());
+
+        let wrong_pin = r#"{"version":"2.0.0","parent_forge_mod_id":10}"#;
+        let op_id = db
+            .insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: None,
+                forge_version_id: Some(702),
+                mod_name: "Addon",
+                metadata: Some(wrong_pin),
+                queued_by: None,
+                item_type: "addon",
+                forge_addon_id: Some(77),
+                archive_path: None,
+                source: "forge",
+                source_url: None,
+            })
+            .unwrap();
+        assert!(finalize_queued_install(&db, op_id, None, None, Some(wrong_pin)).is_err());
+        assert_eq!(db.list_pending_ops().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queued_local_install_needs_no_forge_identity() {
+        let db = Database::open_in_memory().unwrap();
+        let op_id = db
+            .insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: None,
+                forge_version_id: None,
+                mod_name: "Local",
+                metadata: None,
+                queued_by: None,
+                item_type: "mod",
+                forge_addon_id: None,
+                archive_path: None,
+                source: "file",
+                source_url: None,
+            })
+            .unwrap();
+        finalize_queued_install(&db, op_id, None, None, None).unwrap();
+        assert!(db.list_pending_ops().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_parent_version_mismatch_retains_operation() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_mod(
+            Some(10),
+            Some(100),
+            "Parent",
+            None,
+            "3.0.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        let metadata = build_metadata("2.0.0", None);
+        let op_id = db
+            .insert_pending_op(&InsertPendingOp {
+                action: QueueAction::Install,
+                forge_mod_id: Some(10),
+                forge_version_id: Some(100),
+                mod_name: "Parent",
+                metadata: Some(&metadata),
+                queued_by: None,
+                item_type: "mod",
+                forge_addon_id: None,
+                archive_path: None,
+                source: "forge",
+                source_url: None,
+            })
+            .unwrap();
+
+        assert!(finalize_queued_install(&db, op_id, None, Some(10), Some(&metadata)).is_err());
+        assert_eq!(db.list_pending_ops().unwrap().len(), 1);
     }
 
     #[test]

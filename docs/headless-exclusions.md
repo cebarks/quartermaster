@@ -1,5 +1,13 @@
 # Headless preparation and exclusion reconciliation
 
+This page describes the default native private-copy backend. The opt-in
+`headless.immutable_generations` backend instead shares a verified read-only mod
+generation and keeps each client's configuration and Wine state private. See
+[Immutable headless generations](headless-immutable-generations.md) for its
+commands, prerequisites and outstanding native qualification requirements. A
+client with an existing immutable-generation receipt cannot silently fall back to
+the private-copy backend when the option is disabled.
+
 ## Cold private preparation
 
 Before the first configuration boot and again before the final boot or a stopped

@@ -799,6 +799,120 @@ async fn restart_drain_reuses_transition_without_deadlock() {
 }
 
 #[tokio::test]
+async fn cli_forge_update_rejects_owner_drift_during_archive_download() {
+    use spt_quartermaster::{
+        cli::{common::CliContext, update::apply_update_by_version},
+        forge::client::ForgeClient,
+        spt::detect::SptInfo,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_legacy(root.path().into());
+    std::fs::create_dir_all(dirs.spt_server.join("SPT")).unwrap();
+    std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
+    std::fs::write(
+        dirs.spt_server.join("SPT/SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dirs.spt_server.join("SPT/SPT_Data/configs")).unwrap();
+    std::fs::write(
+        dirs.spt_server.join("SPT/SPT_Data/configs/core.json"),
+        r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+    )
+    .unwrap();
+    let config = Config {
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let old = archive(b"old");
+    let mod_id = install_mod(&ops::InstallRequest {
+        db: &db,
+        dirs: &dirs,
+        config: &config,
+        forge_mod_id: Some(100),
+        version_id: Some(200),
+        name: "TestMod",
+        slug: None,
+        version: "1",
+        archive_path: old.path(),
+        source: ops::ModSource::Forge,
+        source_url: None,
+        guid: None,
+    })
+    .await
+    .unwrap();
+    let installed = db.get_mod(mod_id).unwrap().unwrap();
+    let archive_bytes = std::fs::read(archive(b"new").path()).unwrap();
+    let server = MockServer::start().await;
+    let download_url = format!("{}/archive.zip", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/mod/100/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data":[{"id":201,"version":"2","link":download_url}]
+        })))
+        .mount(&server)
+        .await;
+    let db_path = dirs.db_path();
+    Mock::given(method("GET"))
+        .and(path("/archive.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            let db = Database::open(&db_path).unwrap();
+            let current = db.get_mod(mod_id).unwrap().unwrap();
+            db.update_mod(mod_id, 999, "changed-during-download")
+                .unwrap();
+            assert_eq!(current.version, "1");
+            ResponseTemplate::new(200).set_body_bytes(archive_bytes.clone())
+        })
+        .mount(&server)
+        .await;
+    let ctx = CliContext {
+        dirs: dirs.clone(),
+        config,
+        db,
+        spt_info: SptInfo {
+            root: dirs.spt_server.clone(),
+            spt_version: "3.10.0".into(),
+            tarkov_version: "test".into(),
+        },
+        forge: ForgeClient::with_base_url(server.uri()).unwrap(),
+        container_mgr: None,
+    };
+
+    let error = apply_update_by_version(&ctx, &installed, 201)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stale update"), "{error:#}");
+    let current = ctx.db.get_mod(mod_id).unwrap().unwrap();
+    assert_eq!(current.version, "changed-during-download");
+    assert_eq!(current.forge_mod_id, Some(100));
+    assert_eq!(current.forge_version_id, Some(999));
+    assert!(ctx.db.list_pending_updates().unwrap().is_empty());
+    assert!(ctx.db.list_all_backups().unwrap().is_empty());
+    let active_intents: i64 = ctx
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM headless_publication_intents WHERE phase = 'active'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_intents, 0);
+    assert_eq!(
+        std::fs::read(
+            dirs.mod_overlay()
+                .join("SPT/user/mods/TestMod/package.json")
+        )
+        .unwrap(),
+        b"old"
+    );
+}
+
+#[tokio::test]
 async fn runtime_update_missing_queue_archive_is_not_consumed() {
     let (_root, archive, ctx) = queued_context().await;
     std::fs::remove_file(archive.path()).unwrap();
@@ -1119,6 +1233,104 @@ async fn stale_parent_during_download_refuses_dependency_and_parent_effects() {
         .join("SPT/user/mods/TestMod/package.json")
         .exists());
     assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+}
+
+#[actix_web::test]
+async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let download_url = format!("{}/parent.zip", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/mods/updates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {
+            "spt_version":"3.10.0", "blocked_updates":[], "up_to_date":[], "incompatible_with_spt":[],
+            "updates":[{"current_version":{"id":200,"mod_id":100,"guid":null,"name":"TestMod","slug":null,"version":"1"},"recommended_version":{"id":201,"version":"2","link":download_url},"update_reason":"new_version"}]
+        }})))
+        .mount(&server)
+        .await;
+    let new = archive(b"new");
+    let bytes = std::fs::read(new.path()).unwrap();
+    let db_witness = Arc::new(parking_lot::Mutex::new(
+        None::<Arc<parking_lot::Mutex<spt_quartermaster::db::Database>>>,
+    ));
+    let observed_db = db_witness.clone();
+    Mock::given(method("GET"))
+        .and(path("/parent.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            let db = observed_db.lock().as_ref().unwrap().clone();
+            let db = db.lock();
+            let installed = db.get_mod_by_forge_id(100).unwrap().unwrap();
+            db.update_mod(installed.id, 999, "changed-during-download")
+                .unwrap();
+            ResponseTemplate::new(200).set_body_bytes(bytes.clone())
+        })
+        .mount(&server)
+        .await;
+    let mut app = common::TestAppBuilder::new()
+        .with_user("admin", "pass", "admin")
+        .with_mod(100, "TestMod", "1")
+        .with_mock_server(server)
+        .build()
+        .await;
+    *db_witness.lock() = Some(app.db.clone());
+    app.app_state.config.write().server_port = Some(1);
+    std::fs::write(
+        app.dirs().spt_server.join("SPT/SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.dirs().spt_server.join("SPT/SPT_Data/configs/core.json"),
+        r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+    )
+    .unwrap();
+    let old_file = app
+        .dirs()
+        .mod_overlay()
+        .join("SPT/user/mods/TestMod/package.json");
+    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    std::fs::write(&old_file, b"old").unwrap();
+    let id = app.db.lock().get_mod_by_forge_id(100).unwrap().unwrap().id;
+    app.db
+        .lock()
+        .insert_file(
+            id,
+            "SPT/user/mods/TestMod/package.json",
+            Some(&spt_quartermaster::spt::mods::compute_hash_public(b"old")),
+            Some(3),
+        )
+        .unwrap();
+
+    app.login_as("admin", "pass").await;
+    let csrf = app.csrf_token_from("/quma/mods").await;
+    let mut events = app.app_state.events.subscribe();
+    let response = app
+        .post_form("/quma/mods/update-all", &format!("csrf_token={csrf}"))
+        .await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::SEE_OTHER);
+    let message = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(task) = app.app_state.tasks.task_views().first() {
+                if !task.is_running {
+                    return task.message.clone();
+                }
+            }
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(message.contains("All 1 updates failed"), "{message}");
+    let db = app.db.lock();
+    let current = db.get_mod_by_forge_id(100).unwrap().unwrap();
+    assert_eq!(current.version, "changed-during-download");
+    assert_eq!(current.forge_version_id, Some(999));
+    assert!(db.list_pending_updates().unwrap().is_empty());
+    assert!(db.list_all_backups().unwrap().is_empty());
+    drop(db);
+    assert_eq!(std::fs::read(old_file).unwrap(), b"old");
 }
 
 #[actix_web::test]

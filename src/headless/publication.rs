@@ -470,14 +470,48 @@ pub(crate) async fn capture_with_prior(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PriorCertification {
     pub stamp: Stamp,
     pub locators: BTreeMap<PathBuf, String>,
     pub locator_roles: BTreeMap<PathBuf, String>,
+    #[serde(with = "owner_key_map")]
     pub owners: BTreeMap<inventory::OwnerKey, inventory::OwnerFact>,
+    #[serde(with = "owner_key_map")]
     pub owner_metadata: BTreeMap<inventory::OwnerKey, inventory::OwnerMetadata>,
     pub tracked: BTreeMap<PathBuf, inventory::TrackedFact>,
+}
+
+mod owner_key_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub(super) fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize + Ord,
+        V: Serialize,
+        S: Serializer,
+    {
+        map.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(K, V)>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for (key, value) in entries {
+            if map.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom(
+                    "duplicate owner key in prior certification",
+                ));
+            }
+        }
+        Ok(map)
+    }
 }
 
 impl PriorCertification {
@@ -1013,7 +1047,7 @@ fn observed_locator_roles(observation: &Observation) -> BTreeMap<PathBuf, String
     roles
 }
 
-fn digest_observation(state: &SourceState, observation: &Observation) -> Result<Digest> {
+pub(crate) fn digest_observation(state: &SourceState, observation: &Observation) -> Result<Digest> {
     let mut h = Sha256::new();
     frame(&mut h, b"quma-b1-source-certification-v2");
     frame(&mut h, state.stamp.lineage.as_bytes());

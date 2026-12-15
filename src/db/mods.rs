@@ -629,6 +629,18 @@ impl Database {
         )
     }
 
+    pub(crate) fn rename_file_path_if_matches(
+        &self,
+        file_id: i64,
+        expected_path: &str,
+        new_path: &str,
+    ) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE installed_files SET file_path = ?1 WHERE id = ?2 AND file_path = ?3",
+            params![new_path, file_id, expected_path],
+        )
+    }
+
     // ── Dependency CRUD ───────────────────────────────────────────────
 
     pub fn insert_dependency(
@@ -703,6 +715,7 @@ impl Database {
     }
 
     #[allow(dead_code)] // Used by linked recovery mismatch fixtures
+    #[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
     pub(crate) fn insert_linked_pending_addon_update(
         &self,
         publication_id: &str,

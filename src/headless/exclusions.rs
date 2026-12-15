@@ -83,6 +83,13 @@ fn private_metadata(metadata: &Identity, private: bool) -> Result<()> {
     Ok(())
 }
 
+impl Drop for PolicyOperationGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        let _ = self.file.unlock();
+    }
+}
+
 impl PolicyOperationGuard {
     /// Mutating operations only. Read-only checks must not acquire/create a lock.
     pub fn acquire(dirs: &crate::dirs::QumaDirs, client: u32) -> Result<Self> {
@@ -321,23 +328,10 @@ mod tests {
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
         std::fs::remove_dir_all(dirs.headless_overlay(1)).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
+        // A forked child can still hold the same open file description until exec.
+        let _inherited = guard.file.try_clone().unwrap();
         drop(guard);
-        // Other parallel tests may be between fork and exec and briefly inherit
-        // this CLOEXEC fd. Only retry real busy, never namespace/permission errors.
-        let mut acquired = None;
-        for _ in 0..100 {
-            match super::PolicyOperationGuard::acquire(&dirs, 1) {
-                Ok(g) => {
-                    acquired = Some(g);
-                    break;
-                }
-                Err(e) if e.to_string().contains("busy") => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => panic!("unexpected guard reacquisition failure: {e:#}"),
-            }
-        }
-        assert!(acquired.is_some());
+        let _next = super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 0).is_err());
     }
 

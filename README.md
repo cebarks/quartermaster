@@ -137,6 +137,8 @@ Interrupted-update recovery and necessary legacy disabled-file migration run bef
 
 ### Headless mod exclusions
 
+The behavior below is the default. [Experimental immutable generations](docs/headless-immutable-generations.md) instead share verified read-only mod files between independent client overlays. This opt-in path is for isolated qualification only, not in-place migration.
+
 With `[headless] restart_policy = "auto"`, a new Quma session starts existing configured clients once SPT’s loaded-mod endpoint is ready. A successful Quma Stop keeps a client stopped for the rest of that daemon session unless you explicitly start it. Use `manual` to opt out across daemon restarts. This policy does not enable SPT server auto-start or change the container engine’s restart policy.
 
 Mod groups marked `exclude_headless` are reconciled in each managed client's private overlay before its next safe first boot, start, restart or recovery. Saving a group does not interrupt a running client. Player/server payloads and per-client configuration are not removed; re-inclusion uses verified current published files rather than an obsolete quarantined copy.

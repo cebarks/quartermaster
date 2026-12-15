@@ -6,12 +6,16 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Added
 
-- Add durable headless source-publication lineage, revision, boot-fence and write-intent records, with startup recovery and local `quma headless verify-publication <write-id>` sealing of restored evidence.
-- Certify read-only `quma headless prepare <client> --check --full` diagnostics against independently enumerated effective bundle declarations, two complete live manifests, stable managed-server boot/loaded-mod evidence and a coherent ownership snapshot. Report publication completeness separately from Fika launch eligibility; refuse incomplete or unverifiable evidence without writing client, policy or database state. Preparation and actual Start retain their existing behavior.
+- Add experimental opt-in [immutable headless generations](docs/headless-immutable-generations.md) for isolated nested installations. Stopped clients can share verified mod files while retaining private settings and Wine state. Running clients keep their selected generation. Native host and gameplay qualification remain pending.
+- Add durable headless source-publication lineage, revision, boot-fence and write-intent records, with startup recovery and local `quma headless verify-publication <write-id>` sealing of restored evidence. Finish pending addon updates on the previous binary before migration 026.
+- Certify read-only `quma headless prepare <client> --check --full` diagnostics against independently enumerated effective bundle declarations, two complete live manifests, stable managed-server boot/loaded-mod evidence and a coherent ownership snapshot. Report publication completeness separately from Fika launch eligibility; refuse incomplete or unverifiable evidence without writing client, policy or database state. The default native backend remains available for clients not managed by immutable generations.
 - SQLite maintenance and recovery guidance: unsafe v0.6.0 rollback warning, explicit backup-connection closure, evidence-preserving capture and isolated analysis boundaries. Add a temp-only Python backup-peer lock-loss model with required Linux CI safety checks; this is not a new application fix or database repair.
 
 ### Fixed
 
+- Preserve reviewed dependency edges when queued installs finish, including replay after installation; refuse completion when pinned versions no longer match.
+- Fence config, backup, reindex, install, update, disabled-stash and queue operations against incomplete headless source publications instead of silently admitting changed bytes.
+- Validate the selected SPT release before stopping or backing up the server, and reuse the staged bytes during the prepared update.
 - With headless restart policy `auto`, `quma serve` now starts existing configured clients that are stopped when the daemon starts. Failed automatic starts count toward `max_restart_attempts`; waiting for SPT or a busy lifecycle lock does not.
 
 ## [0.7.1] - 2026-12-08

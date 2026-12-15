@@ -309,10 +309,22 @@ pub(super) async fn drain_under_transition(
         Some(state.svm.clone()),
     )
     .await?;
+    let recovery_prepared = prepared.clone();
+    let recovery_db = state.db.clone();
+    let recovery_dirs = state.dirs.clone();
+    web::block(move || {
+        crate::server_transition::recover_and_require_clean_shared(
+            &recovery_prepared,
+            &recovery_db,
+            &recovery_dirs,
+        )
+    })
+    .await??;
     let db = state.db.clone();
     let ops = web::block(move || db.lock().list_pending_ops()).await??;
     let state_clone = state;
     let mut failures: Vec<String> = Vec::new();
+    let mut completed = 0usize;
     let total = ops.len();
 
     for op in &ops {
@@ -330,12 +342,27 @@ pub(super) async fn drain_under_transition(
 
         match result {
             Ok(()) => {
-                crate::queue::cleanup_queued_archive(op);
                 let db = state_clone.db.clone();
                 let op_id = op.id;
+                let request_id = extract_request_id(op.metadata.as_deref());
+                let forge_mod_id = op.forge_mod_id;
+                let metadata = op.metadata.clone();
+                let is_install = op.action == crate::db::users::QueueAction::Install;
                 if let Err(e) = web::block(move || {
                     let db = db.lock();
-                    db.delete_pending_op(op_id)
+                    if is_install {
+                        crate::queue::finalize_queued_install(
+                            &db,
+                            op_id,
+                            request_id,
+                            forge_mod_id,
+                            metadata.as_deref(),
+                        )
+                    } else {
+                        db.delete_pending_op(op_id)
+                            .map(|_| ())
+                            .map_err(anyhow::Error::from)
+                    }
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))
@@ -353,29 +380,14 @@ pub(super) async fn drain_under_transition(
                     break;
                 }
 
-                // Transition linked request on install
-                if op.action == crate::db::users::QueueAction::Install {
-                    if let Some(request_id) = extract_request_id(op.metadata.as_deref()) {
-                        let db = state_clone.db.clone();
-                        let _ = web::block(move || {
-                            let db = db.lock();
-                            db.transition_request_status(
-                                request_id,
-                                &[crate::db::requests::RequestStatus::Queued],
-                                crate::db::requests::RequestStatus::Installed,
-                                None,
-                                Some("Installed via queue"),
-                            )
-                        })
-                        .await;
-                    }
-                }
+                crate::queue::cleanup_queued_archive(op);
+                completed += 1;
 
                 // Transition linked request on remove (installed → approved)
                 if op.action == crate::db::users::QueueAction::Remove {
                     if let Some(forge_mod_id) = op.forge_mod_id {
                         let db = state_clone.db.clone();
-                        let _ = web::block(move || {
+                        web::block(move || {
                             let db = db.lock();
                             db.transition_request_by_forge_mod_id(
                                 forge_mod_id,
@@ -385,7 +397,7 @@ pub(super) async fn drain_under_transition(
                                 Some("Mod removed via queue"),
                             )
                         })
-                        .await;
+                        .await??;
                     }
                 }
             }
@@ -410,13 +422,14 @@ pub(super) async fn drain_under_transition(
     if !failures.is_empty() {
         return Err(QueueApplyFailures(format!(
             "Queue: {} succeeded, {} failed — {}",
-            total - failures.len(),
+            completed,
             failures.len(),
             failures.join("; ")
         ))
         .into());
     }
-    Ok(total)
+    debug_assert_eq!(completed, total);
+    Ok(completed)
 }
 
 pub(super) async fn apply_install(
@@ -433,10 +446,6 @@ pub(super) async fn apply_install(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("queued install for {} has no archive_path", op.mod_name))?;
     let archive = std::path::Path::new(archive_path);
-    if !archive.exists() {
-        anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
     let forge_mod_id = op.forge_mod_id;
     let version_id = op.forge_version_id;
     let source = crate::ops::ModSource::parse(&op.source).unwrap_or(crate::ops::ModSource::Forge);
@@ -444,7 +453,12 @@ pub(super) async fn apply_install(
     // Skip if already installed (dep may have been installed by a previous op in this batch)
     if let Some(fid) = forge_mod_id {
         let db = state.db.lock();
-        if db.get_mod_by_forge_id(fid)?.is_some() {
+        if let Some(installed) = db.get_mod_by_forge_id(fid)? {
+            crate::queue::validate_installed_version(
+                &installed,
+                op.metadata.as_deref(),
+                op.forge_version_id,
+            )?;
             return Ok(());
         }
     }
@@ -452,6 +466,10 @@ pub(super) async fn apply_install(
     let version_str = crate::queue::extract_version_from_metadata(op.metadata.as_deref())
         .unwrap_or_else(|| "unknown".to_string());
 
+    anyhow::ensure!(
+        archive.exists(),
+        "queued archive not found at {archive_path}"
+    );
     let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
 
     let app_db = state.db.clone();
@@ -468,7 +486,7 @@ pub(super) async fn apply_install(
             let original = app_db.lock();
             original.open_worker_from(&dirs.db_path())?
         };
-        crate::ops::install_mod_from_archive_prepared(
+        crate::ops::install_mod_from_archive_under_transition(
             &prepared,
             &crate::ops::InstallRequest {
                 db: &db,
@@ -637,6 +655,21 @@ async fn apply_addon_install(
         .forge_version_id
         .ok_or_else(|| anyhow::anyhow!("addon install op missing version_id"))?;
 
+    // Already-installed retries can finalize without the archive, but only for the exact pin.
+    {
+        let db = state.db.lock();
+        if let Some(installed) = db.get_addon_by_forge_id(forge_addon_id)? {
+            anyhow::ensure!(
+                Some(installed.forge_version_id) == Some(version_id)
+                    && crate::queue::extract_version_from_metadata(op.metadata.as_deref())
+                        .as_deref()
+                        == Some(installed.version.as_str()),
+                "queued addon version mismatch"
+            );
+            return Ok(());
+        }
+    }
+
     let archive_path = op.archive_path.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "queued addon install for {} has no archive_path",
@@ -646,14 +679,6 @@ async fn apply_addon_install(
     let archive = std::path::Path::new(archive_path);
     if !archive.exists() {
         anyhow::bail!("queued archive not found at {archive_path}");
-    }
-
-    // Check if already installed
-    {
-        let db = state.db.lock();
-        if db.get_addon_by_forge_id(forge_addon_id)?.is_some() {
-            return Ok(());
-        }
     }
 
     // Extract parent_forge_mod_id from metadata (stored at staging time)

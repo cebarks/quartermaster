@@ -367,6 +367,11 @@ async fn b1_certification_legacy_pending_refuses_before_observation() {
     assert_eq!(f.snapshot(), before, "refusal mutated source state");
 }
 
+#[path = "manifest/b1_boot.rs"]
+mod b1_boot;
+#[path = "manifest/b1_switch.rs"]
+mod b1_switch;
+
 async fn certification_fixture() -> B1Publication {
     let fixture = B1Publication::new("SPT_Runtime").await;
     fixture.fresh("SPT_Runtime");
@@ -384,6 +389,136 @@ async fn certification_fixture() -> B1Publication {
     )
     .unwrap();
     fixture
+}
+
+#[tokio::test]
+async fn b1_reviewed_untracked_retirement_seals_and_recertifies() {
+    use crate::headless::b1::{self, generation, retirement};
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, ResponseTemplate,
+    };
+    let mut f = certification_fixture().await;
+    for name in ["Core", "Headless"] {
+        f.write(
+            &format!("BepInEx/plugins/Fika/Fika.{name}.dll"),
+            name.as_bytes(),
+        );
+    }
+    let source = f.dirs.mod_overlay().join("BepInEx/plugins/Optional.dll");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"optional").unwrap();
+    let config = crate::config::Config {
+        server_container: Some("configured-server".into()),
+        headless: Some(crate::config::HeadlessConfig {
+            immutable_generations: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let context = |db| b1::Context {
+        dirs: &f.dirs,
+        manager: &f.manager,
+        db,
+        spt: &f.spt,
+        config: &config,
+    };
+    let t = crate::server_transition::acquire(&f.dirs).await.unwrap();
+    let old = generation::publish(context(&f.db), &t).await.unwrap();
+    drop(t);
+    let ids = retirement::units(&f.dirs).unwrap();
+    assert_eq!(ids.len(), 1);
+    let preview = retirement::preview(&f.dirs, &f.db.lock(), &ids[0]).unwrap();
+    let review = preview["review_digest"].as_str().unwrap();
+    let offline = wiremock::MockServer::start().await;
+    let stopped = crate::container::ContainerManager::with_test_connection(
+        bollard::Docker::connect_with_http(&offline.uri(), 10, bollard::API_DEFAULT_VERSION)
+            .unwrap(),
+        Default::default(),
+        Default::default(),
+    );
+    Mock::given(method("GET")).and(path_regex(r"/containers/configured-server/json$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"exited","Running":false}})))
+        .expect(1).mount(&offline).await;
+    let db = std::sync::Arc::get_mut(&mut f.db).unwrap().get_mut();
+    retirement::apply(&f.dirs, &config, &stopped, db, &ids[0], review)
+        .await
+        .unwrap();
+    assert!(!source.exists());
+    assert!(db.headless_publication().unwrap().active.is_none());
+    drop(stopped);
+    let t = crate::server_transition::acquire(&f.dirs).await.unwrap();
+    let next = generation::publish(
+        b1::Context {
+            dirs: &f.dirs,
+            manager: &f.manager,
+            db: &f.db,
+            spt: &f.spt,
+            config: &config,
+        },
+        &t,
+    )
+    .await
+    .unwrap();
+    assert_ne!(old.id, next.id);
+    assert!(next.files.iter().all(|e| !e.path.ends_with("Optional.dll")));
+}
+
+#[tokio::test]
+async fn b1_generation_publishes_reopens_and_reuses_one_tree_for_two_clients() {
+    use crate::headless::b1::{self, generation, private};
+    let f = certification_fixture().await;
+    for name in ["Core", "Headless"] {
+        f.write(
+            &format!("BepInEx/plugins/Fika/Fika.{name}.dll"),
+            name.as_bytes(),
+        );
+    }
+    f.write("BepInEx/config/Example.cfg", b"default");
+    let config = crate::config::Config {
+        server_container: Some("configured-server".into()),
+        headless: Some(crate::config::HeadlessConfig {
+            immutable_generations: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ctx = b1::Context {
+        dirs: &f.dirs,
+        manager: &f.manager,
+        db: &f.db,
+        spt: &f.spt,
+        config: &config,
+    };
+    let t = crate::server_transition::acquire(&f.dirs).await.unwrap();
+    let g = generation::publish(ctx, &t).await.unwrap();
+    generation::revalidate(ctx, &t, &g).await.unwrap();
+    assert_eq!(generation::desired(&f.dirs).unwrap().unwrap(), g);
+    assert_eq!(generation::publish(ctx, &t).await.unwrap().id, g.id);
+    let root = b1::tree(&f.dirs, &g.id);
+    assert_eq!(
+        std::fs::read(root.join("BepInEx/plugins/Fika/Fika.Core.dll")).unwrap(),
+        b"Core"
+    );
+    assert!(!root.join("BepInEx/config/Example.cfg").exists());
+    std::fs::create_dir_all(&f.dirs.headless_base).unwrap();
+    for i in [1, 2] {
+        let mut v = b1::View::new(i);
+        let upper = b1::upper(&f.dirs, i);
+        private::prepare(&f.dirs, &f.dirs.headless_base, &mut v, &g).unwrap();
+        assert!(!upper.join("BepInEx/plugins").exists());
+        let cfg = upper.join("BepInEx/config/Example.cfg");
+        assert_eq!(std::fs::read(&cfg).unwrap(), b"default");
+        std::fs::write(&cfg, [i as u8]).unwrap();
+        private::prepare(&f.dirs, &f.dirs.headless_base, &mut v, &g).unwrap();
+        assert_eq!(std::fs::read(cfg).unwrap(), [i as u8]);
+    }
+    f.write("BepInEx/plugins/new.dll", b"next");
+    assert!(generation::revalidate(ctx, &t, &g).await.is_err());
+    let next = generation::publish(ctx, &t).await.unwrap();
+    assert_ne!(next.id, g.id);
+    assert!(!root.join("BepInEx/plugins/new.dll").exists());
+    assert_eq!(generation::reopen(&f.dirs, &g.id).unwrap(), g);
 }
 
 #[tokio::test]

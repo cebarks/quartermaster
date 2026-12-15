@@ -86,15 +86,17 @@ fn with_update_db<T>(
 
 #[cfg(test)]
 struct TestBulkPause {
-    root: PathBuf,
-    phase: &'static str,
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-static TEST_BULK_PAUSE: std::sync::OnceLock<parking_lot::Mutex<Option<TestBulkPause>>> =
-    std::sync::OnceLock::new();
+type TestBulkPauseKey = (PathBuf, &'static str);
+
+#[cfg(test)]
+static TEST_BULK_PAUSES: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<TestBulkPauseKey, TestBulkPause>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn install_test_bulk_pause(
@@ -103,26 +105,22 @@ fn install_test_bulk_pause(
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 ) {
-    *TEST_BULK_PAUSE
-        .get_or_init(|| parking_lot::Mutex::new(None))
-        .lock() = Some(TestBulkPause {
-        root: root.to_path_buf(),
-        phase,
-        entered,
-        release,
-    });
+    let previous = TEST_BULK_PAUSES
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .insert(
+            (root.to_path_buf(), phase),
+            TestBulkPause { entered, release },
+        );
+    assert!(previous.is_none(), "duplicate test bulk pause registration");
 }
 
 #[cfg(test)]
 fn pause_test_bulk_phase(root: &Path, phase: &'static str) {
-    let mut pending = TEST_BULK_PAUSE
-        .get_or_init(|| parking_lot::Mutex::new(None))
-        .lock();
-    let matches = pending
-        .as_ref()
-        .is_some_and(|pause| pause.root == root && pause.phase == phase);
-    let pause = matches.then(|| pending.take().unwrap());
-    drop(pending);
+    let pause = TEST_BULK_PAUSES
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .remove(&(root.to_path_buf(), phase));
     if let Some(pause) = pause {
         pause.entered.send(()).unwrap();
         pause
@@ -363,7 +361,23 @@ pub fn install_mod_from_archive_prepared(
     prepared.validate(req.dirs)?;
     #[cfg(test)]
     pause_test_bulk_phase(&req.dirs.root, "prepared-install");
-    install_mod_from_archive_under_transition(prepared, req)
+    let db_id = install_mod_from_archive_under_transition(prepared, req)?;
+    if let Some(id) = req.forge_mod_id {
+        complete_matching_requests(req.db, id)?;
+    }
+    Ok(db_id)
+}
+
+pub(crate) fn complete_matching_requests(db: &Database, forge_mod_id: i64) -> Result<()> {
+    use crate::db::requests::RequestStatus::*;
+    db.transition_request_by_forge_mod_id(
+        forge_mod_id,
+        &[Approved, Queued],
+        Installed,
+        None,
+        Some("Mod installed"),
+    )?;
+    Ok(())
 }
 
 fn publication_facts_for_paths(
@@ -374,11 +388,11 @@ fn publication_facts_for_paths(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let layer = if root == &dirs.disabled_dir() {
+    let layer = if root == dirs.disabled_dir() {
         crate::headless::publication::SourceLayer::Disabled
-    } else if root == &dirs.runtime_upper() {
+    } else if root == dirs.runtime_upper() {
         crate::headless::publication::SourceLayer::RuntimeUpper
-    } else if root == &dirs.mod_overlay() {
+    } else if root == dirs.mod_overlay() {
         crate::headless::publication::SourceLayer::ModOverlay
     } else {
         crate::headless::publication::SourceLayer::Installed
@@ -704,6 +718,7 @@ fn update_boot_requirement(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
 fn begin_update_publication(
     transition: &crate::server_transition::TransitionGuard,
     db: &Database,
@@ -826,6 +841,7 @@ fn begin_install_publication(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
 fn begin_publication_for_files_with_pending(
     transition: &crate::server_transition::TransitionGuard,
     db: &Database,
@@ -973,19 +989,6 @@ pub(crate) fn install_mod_from_archive_under_transition(
         "mod installed, files recorded"
     );
 
-    // Transition matching request to installed
-    if let Some(forge_mod_id) = req.forge_mod_id {
-        let _ = req.db.transition_request_by_forge_mod_id(
-            forge_mod_id,
-            &[
-                crate::db::requests::RequestStatus::Approved,
-                crate::db::requests::RequestStatus::Queued,
-            ],
-            crate::db::requests::RequestStatus::Installed,
-            None,
-            Some("Mod installed"),
-        );
-    }
     publication.seal(req.db, transition)?;
 
     Ok(db_id)
@@ -1603,10 +1606,10 @@ async fn apply_mod_update_with_stage_owner(
                 .map(|file| file.file_path.clone())
                 .collect();
             let boot_requirement =
-                update_boot_requirement(&db, &current_paths, &metadata_extracted)?;
+                update_boot_requirement(db, &current_paths, &metadata_extracted)?;
             let publication = begin_publication_for_files_with_pending(
                 &transition,
-                &db,
+                db,
                 &dirs_for_publication,
                 "mod-async-update",
                 before_facts,
@@ -2009,10 +2012,10 @@ async fn apply_addon_update_with_stage_owner(
                 .map(|file| file.file_path.clone())
                 .collect();
             let boot_requirement =
-                update_boot_requirement(&db, &current_paths, &metadata_extracted)?;
+                update_boot_requirement(db, &current_paths, &metadata_extracted)?;
             let publication = begin_publication_for_files_with_pending(
                 &transition,
-                &db,
+                db,
                 &dirs_for_publication,
                 "addon-async-update",
                 before_facts,
@@ -2678,15 +2681,15 @@ fn same_owner_snapshot(left: &PendingRecoveryEvidence, right: &PendingRecoveryEv
         && file_claims(&left.db_files) == file_claims(&right.db_files)
 }
 
-fn file_claims(
-    files: &[crate::db::mods::InstalledFile],
-) -> Vec<(
+type FileClaim = (
     String,
     Option<String>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
-)> {
+);
+
+fn file_claims(files: &[crate::db::mods::InstalledFile]) -> Vec<FileClaim> {
     let mut claims: Vec<_> = files
         .iter()
         .map(|f| {
@@ -3075,7 +3078,7 @@ pub fn resolve_mod_root(dirs: &QumaDirs, disabled: bool) -> PathBuf {
 /// Addon-only migration is available only to prepared web/serve startup.
 #[cfg(test)]
 fn migrate_disabled_to_stash(db: &Database, dirs: &QumaDirs) -> Result<()> {
-    migrate_disabled_to_stash_inner(db, dirs, false)
+    migrate_disabled_to_stash_inner(db, dirs, false, None)
 }
 
 /// Migrate legacy disabled files, including addon-only installations, while
@@ -3086,14 +3089,156 @@ pub(crate) fn migrate_disabled_to_stash_prepared(
     dirs: &QumaDirs,
 ) -> Result<()> {
     prepared.validate(dirs)?;
-    migrate_disabled_to_stash_inner(db, dirs, true)
+    migrate_disabled_to_stash_inner(db, dirs, true, Some(prepared.transition_guard()))
+}
+
+fn migrate_disabled_owners_with_publication(
+    db: &Database,
+    dirs: &QumaDirs,
+    transition: &crate::server_transition::TransitionGuard,
+) -> Result<()> {
+    transition.validate(dirs)?;
+    for owner in db.list_mods()?.into_iter().filter(|owner| owner.disabled) {
+        let files = db.get_files_for_mod(owner.id)?;
+        if files
+            .iter()
+            .any(|file| file.file_path.contains(".disabled"))
+        {
+            migrate_disabled_owner_with_publication(
+                db,
+                dirs,
+                transition,
+                metadata_mod(&owner, &files),
+                files,
+            )?;
+        }
+    }
+    for owner in db.list_addons()?.into_iter().filter(|owner| owner.disabled) {
+        let files = db.get_files_for_addon(owner.id)?;
+        if files
+            .iter()
+            .any(|file| file.file_path.contains(".disabled"))
+        {
+            migrate_disabled_owner_with_publication(
+                db,
+                dirs,
+                transition,
+                metadata_addon(&owner, &files),
+                files,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_disabled_owner_with_publication(
+    db: &Database,
+    dirs: &QumaDirs,
+    transition: &crate::server_transition::TransitionGuard,
+    before_metadata: crate::headless::publication::MetadataOwner,
+    files: Vec<InstalledFile>,
+) -> Result<()> {
+    use crate::headless::publication::{
+        MetadataEvidence, MetadataState, SourceLayer, SourceProvenance,
+    };
+
+    let source_layer = if dirs.mod_overlay() == dirs.spt_server {
+        SourceLayer::ModOverlay
+    } else {
+        SourceLayer::Installed
+    };
+    let mut moves = Vec::new();
+    let mut before = Vec::new();
+    let mut targets = Vec::new();
+    let mut after_metadata = before_metadata.clone();
+    for file in files
+        .iter()
+        .filter(|file| file.file_path.contains(".disabled"))
+    {
+        crate::spt::scoped::relative_path(&file.file_path)?;
+        let canonical = file
+            .file_path
+            .replace(".disabled/", "/")
+            .replace(".disabled", "");
+        crate::spt::scoped::relative_path(&canonical)?;
+        let old = crate::headless::publication::source_fact_from_file_at_layer(
+            dirs,
+            source_layer.clone(),
+            &file.file_path,
+        )?;
+        let absent = crate::headless::publication::source_fact_absent(&canonical);
+        before.push(old.clone());
+        before.push(absent);
+        let mut target = old.clone();
+        target.path = canonical.clone();
+        target.provenance = SourceProvenance::Present {
+            layer: SourceLayer::Disabled,
+            identity: None,
+        };
+        targets.push(target);
+        moves.push((file.id, file.file_path.clone(), canonical));
+        for metadata_file in &mut after_metadata.files {
+            if metadata_file.path == file.file_path {
+                metadata_file.path = moves.last().expect("inserted migration path").2.clone();
+            }
+        }
+    }
+    anyhow::ensure!(
+        !moves.is_empty(),
+        "legacy disabled owner has no migration paths"
+    );
+    let publication = begin_server_publication_for_files(
+        transition,
+        db,
+        dirs,
+        "disabled-stash-migration",
+        before,
+        targets,
+        MetadataEvidence::new(
+            MetadataState::Present(before_metadata),
+            MetadataState::Present(after_metadata),
+        ),
+    )?;
+
+    let stash = dirs.disabled_dir();
+    for (_, old, canonical) in &moves {
+        let source = dirs.spt_server.join(old);
+        let target = stash.join(canonical);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&source, &target).with_context(|| {
+            format!(
+                "move legacy disabled source {} into stash",
+                source.display()
+            )
+        })?;
+        for parent in [source.parent(), target.parent()].into_iter().flatten() {
+            crate::spt::scoped::ScopedDir::open(parent)?.sync_all()?;
+        }
+    }
+
+    let tx = db.begin_transaction()?;
+    for (file_id, old, canonical) in &moves {
+        anyhow::ensure!(
+            db.rename_file_path_if_matches(*file_id, old, canonical)? == 1,
+            "legacy disabled file claim changed during migration"
+        );
+    }
+    tx.commit()?;
+    publication.seal(db, transition)?;
+    Ok(())
 }
 
 fn migrate_disabled_to_stash_inner(
     db: &Database,
     dirs: &QumaDirs,
     include_addon_only: bool,
+    transition: Option<&crate::server_transition::TransitionGuard>,
 ) -> Result<()> {
+    if let Some(transition) = transition {
+        return migrate_disabled_owners_with_publication(db, dirs, transition);
+    }
     let all_mods = db.list_mods()?;
     let disabled_mods: Vec<_> = all_mods.into_iter().filter(|m| m.disabled).collect();
     if disabled_mods.is_empty() && !include_addon_only {
@@ -3330,6 +3475,23 @@ fn undo_renames(completed: &[(PathBuf, PathBuf)]) {
     }
 }
 
+fn ensure_rename_targets_absent(renames: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (_, target) in renames {
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => bail!(
+                "stash target already exists; refusing to replace {}",
+                target.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect stash target {}", target.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Perform a batch of filesystem renames, returning the completed renames.
 /// On failure, automatically undoes all completed renames before returning the error.
 fn rename_batch(renames: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -3384,6 +3546,29 @@ pub fn disable_mod_under_transition(
 
     tracing::info!(mod_db_id, mod_name = %mod_info.name, "disabling mod");
 
+    let (exclusive_dirs, shared_dirs) = filter_shared_dirs(db, mod_db_id, &top_dirs);
+    let shared_files: Vec<&str> = files
+        .iter()
+        .filter(|f| {
+            shared_dirs
+                .iter()
+                .any(|d| f.file_path.starts_with(d.as_str()))
+        })
+        .map(|f| f.file_path.as_str())
+        .collect();
+    let stash = dirs.disabled_dir();
+    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for dir in &exclusive_dirs {
+        renames.push((dirs.mod_overlay().join(dir), stash.join(dir)));
+    }
+    for loose_path in &loose {
+        renames.push((dirs.mod_overlay().join(loose_path), stash.join(loose_path)));
+    }
+    for file_path in &shared_files {
+        renames.push((dirs.mod_overlay().join(file_path), stash.join(file_path)));
+    }
+    ensure_rename_targets_absent(&renames)?;
+
     let publication = if file_paths.is_empty() {
         None
     } else {
@@ -3410,45 +3595,6 @@ pub fn disable_mod_under_transition(
 
     // Backup runs before the move — files are still at canonical paths
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_disable")?;
-
-    // Detect shared directories — move individual files instead of whole dirs
-    let (exclusive_dirs, shared_dirs) = filter_shared_dirs(db, mod_db_id, &top_dirs);
-
-    // For shared dirs, collect individual files to move
-    let shared_files: Vec<&str> = files
-        .iter()
-        .filter(|f| {
-            shared_dirs
-                .iter()
-                .any(|d| f.file_path.starts_with(d.as_str()))
-        })
-        .map(|f| f.file_path.as_str())
-        .collect();
-
-    // Build rename list: exclusive dirs as whole dirs, shared as individual files
-    let stash = dirs.disabled_dir();
-    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for dir in &exclusive_dirs {
-        renames.push((dirs.mod_overlay().join(dir), stash.join(dir)));
-    }
-    for loose_path in &loose {
-        renames.push((dirs.mod_overlay().join(loose_path), stash.join(loose_path)));
-    }
-    for file_path in &shared_files {
-        renames.push((dirs.mod_overlay().join(file_path), stash.join(file_path)));
-    }
-
-    // Handle stash collisions: remove stale stash entries before moving
-    for (_, dst) in &renames {
-        if dst.exists() {
-            tracing::warn!(path = %dst.display(), "removing stale stash entry before disable");
-            if dst.is_dir() {
-                std::fs::remove_dir_all(dst)?;
-            } else {
-                std::fs::remove_file(dst)?;
-            }
-        }
-    }
 
     // Create parent directories in stash
     for (_, dst) in &renames {
@@ -3510,10 +3656,19 @@ pub fn enable_mod_under_transition(
 
     let files = db.get_files_for_mod(mod_db_id)?;
     let file_paths: Vec<String> = files.iter().map(|f| f.file_path.clone()).collect();
-    let top_dirs = find_top_level_mod_dirs(&file_paths);
-    let loose = find_loose_files(&file_paths, &top_dirs);
-
     tracing::info!(mod_db_id, mod_name = %mod_info.name, "enabling mod");
+
+    let stash = dirs.disabled_dir();
+    let renames: Vec<(PathBuf, PathBuf)> = files
+        .iter()
+        .map(|file| {
+            (
+                stash.join(&file.file_path),
+                dirs.mod_overlay().join(&file.file_path),
+            )
+        })
+        .collect();
+    ensure_rename_targets_absent(&renames)?;
 
     let publication = if file_paths.is_empty() {
         None
@@ -3540,31 +3695,6 @@ pub fn enable_mod_under_transition(
     };
     crate::backup::auto_backup_mod(db, dirs, config, mod_db_id, "auto_enable")?;
 
-    let stash = dirs.disabled_dir();
-
-    // Build renames: try whole-dir for top_dirs, fall back to per-file
-    // if the stash doesn't have a whole directory (was disabled per-file)
-    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for dir in &top_dirs {
-        let stash_dir = stash.join(dir);
-        if stash_dir.is_dir() {
-            renames.push((stash_dir, dirs.mod_overlay().join(dir)));
-        } else {
-            // Per-file fallback: move individual files that belong to this dir
-            for file in &files {
-                if file.file_path.starts_with(dir.as_str()) {
-                    let src = stash.join(&file.file_path);
-                    if src.exists() {
-                        renames.push((src, dirs.mod_overlay().join(&file.file_path)));
-                    }
-                }
-            }
-        }
-    }
-    for loose_path in &loose {
-        renames.push((stash.join(loose_path), dirs.mod_overlay().join(loose_path)));
-    }
-
     // Create parent directories at canonical locations
     for (_, dst) in &renames {
         if let Some(parent) = dst.parent() {
@@ -3582,13 +3712,7 @@ pub fn enable_mod_under_transition(
         return Err(e.into());
     }
 
-    // Clean up empty stash directories
-    let all_paths: Vec<String> = top_dirs
-        .iter()
-        .cloned()
-        .chain(loose.iter().map(|s| s.to_string()))
-        .collect();
-    cleanup_empty_stash_dirs(dirs, &all_paths);
+    cleanup_empty_stash_dirs(dirs, &file_paths);
 
     tracing::info!(mod_db_id, mod_name = %mod_info.name, "mod enabled");
     if let Some(publication) = publication {
@@ -3631,6 +3755,18 @@ pub fn disable_addon_under_transition(
 
     tracing::info!(addon_db_id, addon_name = %addon_info.name, "disabling addon");
 
+    let stash = dirs.disabled_dir();
+    let renames: Vec<(PathBuf, PathBuf)> = files
+        .iter()
+        .map(|file| {
+            (
+                dirs.mod_overlay().join(&file.file_path),
+                stash.join(&file.file_path),
+            )
+        })
+        .collect();
+    ensure_rename_targets_absent(&renames)?;
+
     let publication = if file_paths.is_empty() {
         None
     } else {
@@ -3661,28 +3797,6 @@ pub fn disable_addon_under_transition(
         addon_info.parent_mod_id,
         "auto_disable_addon",
     )?;
-
-    // For addons, always move individual files since the parent mod likely
-    // shares the same top-level directory
-    let stash = dirs.disabled_dir();
-    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for file in &files {
-        let src = dirs.mod_overlay().join(&file.file_path);
-        let dst = stash.join(&file.file_path);
-        renames.push((src, dst));
-    }
-
-    // Handle stash collisions: remove stale stash entries before moving
-    for (_, dst) in &renames {
-        if dst.exists() {
-            tracing::warn!(path = %dst.display(), "removing stale stash entry before addon disable");
-            if dst.is_dir() {
-                std::fs::remove_dir_all(dst)?;
-            } else {
-                std::fs::remove_file(dst)?;
-            }
-        }
-    }
 
     for (_, dst) in &renames {
         if let Some(parent) = dst.parent() {
@@ -3738,6 +3852,15 @@ pub fn enable_addon_under_transition(
     let files = db.get_files_for_addon(addon_db_id)?;
     let file_paths: Vec<String> = files.iter().map(|f| f.file_path.clone()).collect();
 
+    let stash = dirs.disabled_dir();
+    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for file in &files {
+        let src = stash.join(&file.file_path);
+        let dst = dirs.mod_overlay().join(&file.file_path);
+        renames.push((src, dst));
+    }
+
+    ensure_rename_targets_absent(&renames)?;
     tracing::info!(addon_db_id, addon_name = %addon_info.name, "enabling addon");
 
     let publication = if file_paths.is_empty() {
@@ -3770,14 +3893,6 @@ pub fn enable_addon_under_transition(
         addon_info.parent_mod_id,
         "auto_enable_addon",
     )?;
-
-    let stash = dirs.disabled_dir();
-    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for file in &files {
-        let src = stash.join(&file.file_path);
-        let dst = dirs.mod_overlay().join(&file.file_path);
-        renames.push((src, dst));
-    }
 
     for (_, dst) in &renames {
         if let Some(parent) = dst.parent() {
@@ -4239,6 +4354,30 @@ mod tests {
                 .await
                 .unwrap()
         })
+    }
+
+    #[test]
+    fn bulk_pauses_are_independent_by_root_and_phase() {
+        let root = setup_spt_dir();
+        let (entered_a_tx, entered_a_rx) = std::sync::mpsc::channel();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel();
+        let (entered_b_tx, entered_b_rx) = std::sync::mpsc::channel();
+        let (release_b_tx, release_b_rx) = std::sync::mpsc::channel();
+        install_test_bulk_pause(root.path(), "auto-backup", entered_a_tx, release_a_rx);
+        install_test_bulk_pause(root.path(), "publication-begin", entered_b_tx, release_b_rx);
+
+        let a_root = root.path().to_path_buf();
+        let a = std::thread::spawn(move || pause_test_bulk_phase(&a_root, "auto-backup"));
+        let b_root = root.path().to_path_buf();
+        let b = std::thread::spawn(move || pause_test_bulk_phase(&b_root, "publication-begin"));
+        let entered_a = entered_a_rx.recv_timeout(std::time::Duration::from_millis(100));
+        let entered_b = entered_b_rx.recv_timeout(std::time::Duration::from_millis(100));
+        release_a_tx.send(()).unwrap();
+        release_b_tx.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert!(entered_a.is_ok(), "auto-backup pause was overwritten");
+        assert!(entered_b.is_ok(), "publication pause was overwritten");
     }
 
     #[test]
@@ -7242,6 +7381,178 @@ mod tests {
     }
 
     #[test]
+    fn removal_refuses_missing_tracked_bytes_without_clearing_owner_or_publication() {
+        let spt_dir = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
+        let db = Database::open_in_memory().unwrap();
+        let mod_id = db
+            .insert_mod(
+                Some(100),
+                Some(200),
+                "TestMod",
+                None,
+                "1.0.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let missing = "SPT/user/mods/TestMod/package.json";
+        db.insert_file(mod_id, missing, Some("abc"), Some(2))
+            .unwrap();
+        let before = db.headless_publication().unwrap();
+
+        let result = remove_mod_by_id(
+            &test_prepared(&dirs),
+            &db,
+            &dirs,
+            &Config::default(),
+            mod_id,
+        );
+
+        assert!(
+            result.is_err(),
+            "removal must not treat missing bytes as deleted"
+        );
+        assert!(db.get_mod(mod_id).unwrap().is_some());
+        assert_eq!(db.get_files_for_mod(mod_id).unwrap()[0].file_path, missing);
+        let after = db.headless_publication().unwrap();
+        assert_eq!(after.stamp, before.stamp);
+        assert!(after.active.is_none());
+        assert!(!dirs.headless_policy_publication_dir().exists());
+    }
+
+    #[test]
+    fn prepared_disabled_stash_migration_refuses_missing_source_without_rewriting_claims() {
+        let spt_dir = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
+        let db = Database::open_in_memory().unwrap();
+        let mod_id = db
+            .insert_mod(
+                Some(100),
+                Some(200),
+                "TestMod",
+                None,
+                "1.0.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let old_path = "SPT/user/mods/TestMod.disabled/package.json";
+        db.insert_file(mod_id, old_path, Some("abc"), Some(2))
+            .unwrap();
+        db.set_mod_disabled(mod_id, true).unwrap();
+
+        let result = migrate_disabled_to_stash_prepared(&test_prepared(&dirs), &db, &dirs);
+
+        assert!(
+            result.is_err(),
+            "missing legacy bytes must refuse migration"
+        );
+        assert_eq!(db.get_files_for_mod(mod_id).unwrap()[0].file_path, old_path);
+        assert!(!dirs
+            .disabled_dir()
+            .join("SPT/user/mods/TestMod/package.json")
+            .exists());
+    }
+
+    #[test]
+    fn prepared_disabled_stash_migration_refuses_existing_target_without_mutation() {
+        let spt_dir = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
+        let db = Database::open_in_memory().unwrap();
+        let mod_id = db
+            .insert_mod(
+                Some(100),
+                Some(200),
+                "TestMod",
+                None,
+                "1.0.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let old_path = "SPT/user/mods/TestMod.disabled/package.json";
+        let old_source = dirs.spt_server.join(old_path);
+        let stash_target = dirs
+            .disabled_dir()
+            .join("SPT/user/mods/TestMod/package.json");
+        std::fs::create_dir_all(old_source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(stash_target.parent().unwrap()).unwrap();
+        std::fs::write(&old_source, b"old").unwrap();
+        std::fs::write(&stash_target, b"unclaimed target").unwrap();
+        db.insert_file(mod_id, old_path, Some("abc"), Some(2))
+            .unwrap();
+        db.set_mod_disabled(mod_id, true).unwrap();
+
+        let result = migrate_disabled_to_stash_prepared(&test_prepared(&dirs), &db, &dirs);
+
+        assert!(
+            result.is_err(),
+            "an existing stash path is not migration proof"
+        );
+        assert_eq!(std::fs::read(&old_source).unwrap(), b"old");
+        assert_eq!(std::fs::read(&stash_target).unwrap(), b"unclaimed target");
+        assert_eq!(db.get_files_for_mod(mod_id).unwrap()[0].file_path, old_path);
+        assert!(db.headless_publication().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn prepared_disabled_stash_migration_seals_verified_move() {
+        use sha2::Digest;
+
+        let spt_dir = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
+        let db = Database::open_in_memory().unwrap();
+        let mod_id = db
+            .insert_mod(
+                Some(100),
+                Some(200),
+                "TestMod",
+                None,
+                "1.0.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let old_path = "SPT/user/mods/TestMod.disabled/package.json";
+        let old_source = dirs.spt_server.join(old_path);
+        let stash_target = dirs
+            .disabled_dir()
+            .join("SPT/user/mods/TestMod/package.json");
+        std::fs::create_dir_all(old_source.parent().unwrap()).unwrap();
+        std::fs::write(&old_source, b"legacy bytes").unwrap();
+        db.insert_file(mod_id, old_path, Some("stale-legacy-hash"), Some(999))
+            .unwrap();
+        db.set_mod_disabled(mod_id, true).unwrap();
+        let before = db.headless_publication().unwrap().stamp;
+
+        migrate_disabled_to_stash_prepared(&test_prepared(&dirs), &db, &dirs).unwrap();
+
+        assert!(!old_source.exists());
+        assert_eq!(std::fs::read(&stash_target).unwrap(), b"legacy bytes");
+        assert_eq!(
+            db.get_files_for_mod(mod_id).unwrap()[0].file_path,
+            "SPT/user/mods/TestMod/package.json"
+        );
+        let after = db.headless_publication().unwrap();
+        assert!(after.stamp.revision > before.revision);
+        assert!(after.active.is_none());
+        let retirements = db
+            .headless_retirements_since(&before.lineage, before.revision, after.stamp.revision)
+            .unwrap();
+        assert_eq!(retirements.len(), 1);
+        assert_eq!(retirements[0].path, old_path);
+        assert_eq!(
+            retirements[0].sha256,
+            format!("{:x}", sha2::Sha256::digest(b"legacy bytes"))
+        );
+    }
+
+    #[test]
     fn migrate_disabled_to_stash_moves_old_scheme_files() {
         let spt_dir = setup_spt_dir();
         let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
@@ -7293,6 +7604,42 @@ mod tests {
     }
 
     #[test]
+    fn enabling_addon_refuses_existing_destination_without_replacing_it() {
+        let spt_dir = setup_spt_dir();
+        let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
+        let db = Database::open_in_memory().unwrap();
+        let parent = db
+            .insert_mod(Some(1), Some(1), "Parent", None, "1", "forge", None, None)
+            .unwrap();
+        let addon = db
+            .insert_addon(2, parent, 1, "Addon", None, "1", None)
+            .unwrap();
+        let path = "BepInEx/plugins/Addon/plugin.dll";
+        let source = dirs.mod_overlay().join(path);
+        let target = dirs.disabled_dir().join(path);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"owned addon bytes").unwrap();
+        db.insert_addon_file(addon, path, Some(&"a".repeat(32)), Some(17))
+            .unwrap();
+        let prepared = test_prepared(&dirs);
+        disable_addon_under_transition(&prepared, &db, &dirs, &Config::default(), addon).unwrap();
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"unowned replacement").unwrap();
+
+        let result =
+            enable_addon_under_transition(&prepared, &db, &dirs, &Config::default(), addon);
+
+        assert!(
+            result.is_err(),
+            "enable must refuse an occupied effective destination"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"unowned replacement");
+        assert_eq!(std::fs::read(&target).unwrap(), b"owned addon bytes");
+        assert!(db.get_addon(addon).unwrap().unwrap().disabled);
+        assert!(db.headless_publication().unwrap().active.is_none());
+    }
+
+    #[test]
     fn disable_mod_handles_stash_collision() {
         let spt_dir = setup_spt_dir();
         let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
@@ -7322,18 +7669,19 @@ mod tests {
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("old_file.txt"), b"stale").unwrap();
 
-        // Disable should succeed despite collision
-        disable_mod(&test_prepared(&dirs), &db, &dirs, &Config::default(), db_id).unwrap();
+        let result = disable_mod(&test_prepared(&dirs), &db, &dirs, &Config::default(), db_id);
 
-        // Stale file should be gone, current file should be in stash
-        assert!(!spt_dir
-            .path()
-            .join("quartermaster/disabled/SPT/user/mods/TestMod/old_file.txt")
-            .exists());
-        assert!(spt_dir
-            .path()
-            .join("quartermaster/disabled/SPT/user/mods/TestMod/package.json")
-            .exists());
+        assert!(
+            result.is_err(),
+            "disable must not replace an unowned stash target"
+        );
+        assert_eq!(std::fs::read(stale.join("old_file.txt")).unwrap(), b"stale");
+        assert_eq!(
+            std::fs::read(spt_dir.path().join("SPT/user/mods/TestMod/package.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!db.get_mod(db_id).unwrap().unwrap().disabled);
+        assert!(db.headless_publication().unwrap().active.is_none());
     }
 
     #[test]

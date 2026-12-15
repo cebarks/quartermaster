@@ -48,6 +48,14 @@ async fn prepare_server_for_startup(
             crate::web::repair_mod_files_under_transition(db.clone(), dirs, prepared.clone())
                 .await?;
         }
+        if crate::headless::b1::enabled(config) {
+            crate::server_transition::activate_fika_release_shared(
+                dirs,
+                db.clone(),
+                prepared.clone(),
+            )
+            .await?;
+        }
         crate::server_transition::start_prepared(prepared, dirs, mgr, container).await
     }
     .await;
@@ -332,9 +340,16 @@ pub async fn run(bind: Option<&str>, port: Option<u16>, cli: &Cli) -> Result<()>
         }
     };
 
-    prepare_server_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
-
     let forge = ForgeClient::new()?;
+    if crate::headless::b1::enabled(&config)
+        && config
+            .headless
+            .as_ref()
+            .is_some_and(|h| h.client_count() > 0)
+    {
+        crate::headless::b1::release::discover_for_start(&dirs, &forge).await;
+    }
+    prepare_server_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
 
     let fika_installed = is_fika_installed(&dirs);
     let converging = Arc::new(AtomicBool::new(false));
