@@ -122,7 +122,19 @@ fn validate_owner_metadata(
     let actual_files: Vec<(String, Option<String>, Option<i64>, String)> = match owner.kind.as_str()
     {
         "mod" => {
-            let actual: (Option<i64>, Option<i64>, String, Option<String>, String, i64, String, Option<String>, Option<String>, Option<i64>) = conn.query_row(
+            type ModRow = (
+                Option<i64>,
+                Option<i64>,
+                String,
+                Option<String>,
+                String,
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+            );
+            let actual: ModRow = conn.query_row(
                 "SELECT forge_mod_id, forge_version_id, name, slug, version, disabled, source, source_url, guid, group_id FROM installed_mods WHERE id = ?1",
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)),
@@ -147,7 +159,17 @@ fn validate_owner_metadata(
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         }
         "addon" => {
-            let actual: (i64, i64, Option<i64>, String, Option<String>, String, Option<String>, i64) = conn.query_row(
+            type AddonRow = (
+                i64,
+                i64,
+                Option<i64>,
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                i64,
+            );
+            let actual: AddonRow = conn.query_row(
                 "SELECT forge_addon_id, parent_mod_id, forge_version_id, name, slug, version, mod_version_constraint, disabled FROM installed_addons WHERE id = ?1",
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
@@ -714,6 +736,89 @@ impl Database {
             lineage: state.0,
             revision: state.1,
         })
+    }
+
+    pub(crate) fn register_pending_fika(
+        &self,
+        expected: &Stamp,
+        expected_pending: Option<&str>,
+        write_id: &str,
+    ) -> rusqlite::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE headless_publication SET pending_fika_id = ?1
+             WHERE id = 1 AND lineage = ?2 AND revision = ?3
+               AND pending_fika_id IS ?4 AND active_id IS NULL AND active_kind IS NULL",
+            params![
+                write_id,
+                expected.lineage,
+                expected.revision,
+                expected_pending
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn seal_fika_activation(
+        &self,
+        expected: &Stamp,
+        write_id: &str,
+    ) -> rusqlite::Result<Option<Stamp>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = tx.query_row(
+            "SELECT lineage, revision, pending_fika_id, activated_fika_id,
+                    active_id, active_kind, boot_fence
+             FROM headless_publication WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )?;
+        if current.0 != expected.lineage || current.1 != expected.revision {
+            return Err(conflict("Fika activation source stamp changed"));
+        }
+        if current.2.is_none() && current.3.as_deref() == Some(write_id) {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if current.2.as_deref() != Some(write_id) || current.4.is_some() || current.5.is_some() {
+            return Err(conflict(
+                "Fika activation no longer owns the pending candidate",
+            ));
+        }
+        let stopped = serde_json::to_string(&BootFence::Stopped).map_err(json_error)?;
+        let changed = tx.execute(
+            "UPDATE headless_publication
+             SET revision = revision + 1, activated_fika_id = ?1,
+                 pending_fika_id = NULL, boot_fence = COALESCE(boot_fence, ?2)
+             WHERE id = 1 AND lineage = ?3 AND revision = ?4
+               AND pending_fika_id = ?1 AND activated_fika_id IS ?5
+               AND active_id IS NULL AND active_kind IS NULL",
+            params![
+                write_id,
+                stopped,
+                expected.lineage,
+                expected.revision,
+                current.3
+            ],
+        )?;
+        if changed != 1 {
+            return Err(conflict("Fika activation compare-and-swap failed"));
+        }
+        let (lineage, revision) = tx.query_row(
+            "SELECT lineage, revision FROM headless_publication WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok(Some(Stamp { lineage, revision }))
     }
 
     pub(crate) fn clear_boot_fence(

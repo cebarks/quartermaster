@@ -85,6 +85,7 @@ pub async fn run(
             source_url: String,
         }
         let mut staged: Vec<StagedCliOp> = Vec::new();
+        let mut existing_dependency_ops = Vec::new();
         let mut downloaded: Vec<std::path::PathBuf> = Vec::new();
 
         let stage_result: anyhow::Result<()> = async {
@@ -94,6 +95,12 @@ pub async fn run(
                     .db
                     .has_pending_op(dep.mod_id, crate::db::users::QueueAction::Install)?
                 {
+                    if let Some(existing) = ctx.db.get_pending_op_by_forge_id(
+                        dep.mod_id,
+                        crate::db::users::QueueAction::Install,
+                    )? {
+                        existing_dependency_ops.push(existing);
+                    }
                     continue;
                 }
                 let dep_versions = ctx.forge.get_versions(dep.mod_id, None).await?;
@@ -145,7 +152,14 @@ pub async fn run(
             ctx.forge.download_file(download_url, &dest).await?;
             downloaded.push(dest.clone());
 
-            let main_metadata = crate::queue::build_metadata(&selected_version.version, None);
+            let planned_dependencies =
+                crate::queue::planned_dependency_versions(&dep_nodes, forge_mod.id, &ctx.db)?;
+            let main_metadata = crate::queue::build_metadata_with_dependencies(
+                &selected_version.version,
+                None,
+                forge_mod.id,
+                &planned_dependencies,
+            );
             staged.push(StagedCliOp {
                 forge_mod_id: Some(forge_mod.id),
                 forge_version_id: Some(selected_version.id),
@@ -169,6 +183,10 @@ pub async fn run(
         // All downloads succeeded — batch-insert in a single transaction
         let dep_count = staged.len().saturating_sub(1);
         let tx = ctx.db.conn().unchecked_transaction()?;
+        for existing in &existing_dependency_ops {
+            let updated = crate::queue::add_queued_for(existing.metadata.as_deref(), forge_mod.id)?;
+            ctx.db.update_pending_op_metadata(existing.id, &updated)?;
+        }
         for op in &staged {
             ctx.db
                 .insert_pending_op(&crate::db::users::InsertPendingOp {
@@ -970,6 +988,31 @@ pub(crate) async fn install_owned_archive_with_prepared(
     config: &Config,
     params: &ModInstallParams<'_>,
 ) -> Result<i64> {
+    let id = params.forge_mod_id;
+    install_owned_archive_then(
+        prepared,
+        archive_owner,
+        archive_path,
+        db,
+        dirs,
+        config,
+        params,
+        move |db, _| crate::ops::complete_matching_requests(db, id),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn install_owned_archive_then(
+    prepared: crate::server_transition::PreparedUpdate,
+    archive_owner: tempfile::TempDir,
+    archive_path: std::path::PathBuf,
+    db: &std::sync::Arc<parking_lot::Mutex<Database>>,
+    dirs: &QumaDirs,
+    config: &Config,
+    params: &ModInstallParams<'_>,
+    finish: impl FnOnce(&Database, i64) -> Result<()> + Send + 'static,
+) -> Result<i64> {
     prepared.validate(dirs)?;
     let ModInstallParams {
         forge_mod_id,
@@ -1017,7 +1060,10 @@ pub(crate) async fn install_owned_archive_with_prepared(
             source_url: None,
             guid: guid.as_deref(),
         };
-        crate::ops::install_mod_from_archive_prepared(&prepared, &request)
+        let id = crate::ops::install_mod_from_archive_under_transition(&prepared, &request)?;
+        prepared.validate(&dirs)?;
+        finish(&db, id)?;
+        Ok::<_, anyhow::Error>(id)
     })
     .await??;
 

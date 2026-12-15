@@ -57,23 +57,6 @@ fn validate_backup_tree(root: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn source_facts_for_paths(
-    root: &Path,
-    paths: &[String],
-    layer: crate::headless::publication::SourceLayer,
-) -> Result<Vec<crate::headless::publication::SourceFact>> {
-    paths
-        .iter()
-        .map(|relative| {
-            crate::headless::publication::source_fact_from_staged_file(
-                root,
-                relative,
-                layer.clone(),
-            )
-        })
-        .collect()
-}
-
 /// Manifest entry for a single mod in a full backup.
 #[derive(Debug, Serialize, Deserialize)]
 struct ManifestMod {
@@ -1096,7 +1079,7 @@ pub(crate) fn restore_full_backup_prepared(
         anyhow::ensure!(
             manifest.mods.is_empty()
                 && manifest.addons.is_empty()
-                && manifest.dependencies.as_ref().map_or(true, Vec::is_empty),
+                && manifest.dependencies.as_ref().is_none_or(Vec::is_empty),
             "full backup is missing its mods directory but contains owner metadata"
         );
     }

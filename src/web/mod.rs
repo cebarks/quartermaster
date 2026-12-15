@@ -1015,6 +1015,109 @@ where
 
 /// Also used after auto-start acquires fresh ownership: pending work may have
 /// appeared since the initial no-work probe. The capability stays in the worker.
+pub(crate) async fn import_modsync_before_consumers(
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &crate::dirs::QumaDirs,
+    config: &crate::config::Config,
+    manager: Option<&crate::container::ContainerManager>,
+    prepared: Option<crate::server_transition::PreparedUpdate>,
+) -> Result<()> {
+    let transition = match &prepared {
+        Some(prepared) => prepared.retained_transition(),
+        None => crate::server_transition::acquire(dirs).await?,
+    };
+    transition.validate(dirs)?;
+    let mut ready = prepared;
+    let (startup_work, file_work) = startup_import_probe(db.clone(), dirs).await?;
+    if startup_work || file_work {
+        if ready.is_none() {
+            ready = Some(
+                crate::server_transition::prepare_update(
+                    Arc::clone(&transition),
+                    config,
+                    dirs,
+                    manager,
+                    None,
+                )
+                .await?,
+            );
+        }
+        if startup_work {
+            repair_mod_files_under_transition(
+                db.clone(),
+                dirs,
+                ready
+                    .as_ref()
+                    .context("startup repair requires prepared authority")?
+                    .clone(),
+            )
+            .await?;
+        }
+    }
+    let (startup_work, file_work) = startup_import_probe(db.clone(), dirs).await?;
+    anyhow::ensure!(
+        !startup_work,
+        "startup import repair did not reach a clean state; preserve evidence and retry"
+    );
+    let policy_dirs = dirs.clone();
+    let policy_guards = tokio::task::spawn_blocking(move || {
+        crate::headless::exclusions::lifecycle::acquire_all(&policy_dirs)
+    })
+    .await??;
+    let config = config.clone();
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if file_work {
+            let original = db.lock();
+            let worker = original.open_worker_from(&dirs.db_path())?;
+            drop(original);
+            crate::convoy::migrate::migrate_modsync_to_convoy_under_transition_with_dirs(
+                &config,
+                &worker,
+                &dirs,
+                &transition,
+                ready.as_ref(),
+                true,
+                policy_guards,
+            )?;
+        } else {
+            let db = db.lock();
+            crate::convoy::migrate::migrate_modsync_to_convoy_under_transition_with_dirs(
+                &config,
+                &db,
+                &dirs,
+                &transition,
+                ready.as_ref(),
+                false,
+                policy_guards,
+            )?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn startup_import_probe(
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &crate::dirs::QumaDirs,
+) -> Result<(bool, bool)> {
+    let dirs_for_db = dirs.clone();
+    let (startup_work, groups_empty) = tokio::task::spawn_blocking(move || {
+        let db = db.lock();
+        Ok::<_, anyhow::Error>((startup_file_work_needed(&db)?, db.list_groups()?.is_empty()))
+    })
+    .await??;
+    let file_work = if groups_empty {
+        tokio::task::spawn_blocking(move || {
+            crate::convoy::migrate::has_legacy_group_directories(&dirs_for_db)
+        })
+        .await??
+    } else {
+        false
+    };
+    Ok((startup_work, file_work))
+}
+
 pub(crate) async fn repair_mod_files_under_transition(
     db: Arc<parking_lot::Mutex<crate::db::Database>>,
     dirs: &crate::dirs::QumaDirs,
@@ -1602,68 +1705,16 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
         None
     };
 
-    // Migrate the source inventory before the publisher takes its first snapshot.
-    // This is a guarded producer mutation; failures abort startup rather than
-    // allowing the first consumer to observe a partially imported source.
+    // Finish startup repair and source publication before the publisher snapshots state.
     let config_snapshot = config_handle.read().clone();
-    if let Some(prepared) = startup_prepared.as_ref() {
-        let prepared = prepared.clone();
-        let dirs_for_import = dirs.clone();
-        let db_for_import = db_arc.clone();
-        tokio::task::spawn_blocking(move || {
-            prepared.validate(&dirs_for_import)?;
-            let db = db_for_import.lock();
-            crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
-                &config_snapshot,
-                &db,
-                &dirs_for_import.spt_server,
-                prepared.transition_guard(),
-            )
-        })
-        .await??;
-    } else {
-        let guard = crate::server_transition::acquire(&dirs).await?;
-        let probe = db_arc.clone();
-        let work_arrived =
-            tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await??;
-        if work_arrived {
-            let prepared = crate::server_transition::prepare_update(
-                guard,
-                &config_snapshot,
-                &dirs,
-                container_mgr.as_deref(),
-                None,
-            )
-            .await?;
-            repair_mod_files_under_transition(db_arc.clone(), &dirs, prepared.clone()).await?;
-            let dirs_for_import = dirs.clone();
-            let db_for_import = db_arc.clone();
-            tokio::task::spawn_blocking(move || {
-                prepared.validate(&dirs_for_import)?;
-                let db = db_for_import.lock();
-                crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
-                    &config_snapshot,
-                    &db,
-                    &dirs_for_import.spt_server,
-                    prepared.transition_guard(),
-                )
-            })
-            .await??;
-        } else {
-            let dirs_for_import = dirs.clone();
-            let db_for_import = db_arc.clone();
-            tokio::task::spawn_blocking(move || {
-                let db = db_for_import.lock();
-                crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
-                    &config_snapshot,
-                    &db,
-                    &dirs_for_import.spt_server,
-                    &guard,
-                )
-            })
-            .await??;
-        }
-    }
+    import_modsync_before_consumers(
+        db_arc.clone(),
+        &dirs,
+        &config_snapshot,
+        container_mgr.as_deref(),
+        startup_prepared.clone(),
+    )
+    .await?;
     drop(startup_prepared);
     let convoy_publisher = web::Data::new(crate::convoy::publisher::Publisher::start(
         dirs.clone(),

@@ -20,6 +20,9 @@
         <span class="text-muted">{{ client.state.index }}</span>
         {% call badges::container_status(client.state.container_status) %}{% endcall %}
         {% call badges::fika_status(client.state.fika_status) %}{% endcall %}
+        <span class="badge">Sync {{ client.sync.state }}</span>
+        {% if let Some(retry) = client.sync.retry_secs %}<small class="text-muted">Retry in {{ retry }}s</small>{% endif %}
+        {% if let Some(true) = client.sync.fika_update_staged %}<small class="text-muted">Fika update staged</small>{% endif %}
         {% if !client.players.is_empty() %}
         <span>{% for player in client.players %}{% if !loop.first %}, {% endif %}{{ player.name }}{% endfor %}</span>
         {% endif %}

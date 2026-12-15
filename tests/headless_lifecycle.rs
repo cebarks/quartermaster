@@ -686,3 +686,140 @@ fn explicit_lifecycle_enforces_current_policy_before_start() {
         "lifecycle fixture failures: {failures:#?}"
     );
 }
+
+#[cfg(test)]
+mod b1_cutover_isolation_checker {
+    use std::{fs, process::Command};
+
+    const LEFT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RIGHT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn report(
+        host: &str,
+        uid: u32,
+        socket: &str,
+        ids: &[&str],
+        peers: &[&str],
+        state: &str,
+    ) -> String {
+        let ids = ids
+            .iter()
+            .map(|id| format!("\"{id}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let peers = peers
+            .iter()
+            .map(|id| format!("\"{id}\":\"{state}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"host_id":"{host}","uid":{uid},"socket":"{socket}","graphroot":"/run/user/{uid}/graph","runroot":"/run/user/{uid}/run","managed_ids":[{ids}],"local_inspect_ok":true,"peer_inspect":{{{peers}}}}}"#
+        )
+    }
+
+    fn invoke(left: &str, right: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.json");
+        let b = dir.path().join("b.json");
+        fs::write(&a, left).unwrap();
+        fs::write(&b, right).unwrap();
+        let checker =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/check-headless-isolation.py");
+        Command::new("python3")
+            .arg(checker)
+            .arg(a)
+            .arg(b)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    use std::path::Path;
+
+    #[test]
+    fn b1_cutover_accepts_separate_same_host_rootless_isolation() {
+        assert!(invoke(
+            &report(
+                "host",
+                1001,
+                "/run/user/1001/podman.sock",
+                &[LEFT],
+                &[RIGHT],
+                "not_found"
+            ),
+            &report(
+                "host",
+                1002,
+                "/run/user/1002/podman.sock",
+                &[RIGHT],
+                &[LEFT],
+                "not_found"
+            )
+        ));
+    }
+
+    #[test]
+    fn b1_cutover_accepts_different_hosts() {
+        assert!(invoke(
+            &report("host-a", 1001, "sock-a", &[LEFT], &[RIGHT], "not_found"),
+            &report("host-b", 1001, "sock-b", &[RIGHT], &[LEFT], "not_found")
+        ));
+    }
+
+    #[test]
+    fn b1_cutover_rejects_ambiguous_storage_and_duplicate_fields() {
+        let a = report("host", 1001, "/a", &[LEFT], &[RIGHT], "not_found");
+        let b = report("host", 1002, "/b", &[RIGHT], &[LEFT], "not_found");
+        assert!(!invoke(
+            &a,
+            &b.replace("/run/user/1002/graph", "/run/user/1001/run/sub")
+        ));
+        assert!(!invoke(
+            &a,
+            &b.replace("\"uid\":1002", "\"uid\":1001,\"uid\":1002")
+        ));
+    }
+
+    #[test]
+    fn b1_cutover_rejects_shared_inventory() {
+        assert!(!invoke(
+            &report("a", 1, "a", &[LEFT], &[RIGHT], "not_found"),
+            &report("b", 2, "b", &[LEFT], &[LEFT], "not_found")
+        ));
+    }
+
+    #[test]
+    fn b1_cutover_rejects_failed_or_missing_peer_inspection() {
+        assert!(!invoke(
+            &report("a", 1, "a", &[LEFT], &[RIGHT], "transport_error"),
+            &report("b", 2, "b", &[RIGHT], &[LEFT], "not_found")
+        ));
+        assert!(!invoke(
+            &report("a", 1, "a", &[LEFT], &[], "not_found"),
+            &report("b", 2, "b", &[RIGHT], &[LEFT], "not_found")
+        ));
+    }
+
+    #[test]
+    fn b1_cutover_rejects_same_host_uid_endpoint_and_storage_collisions() {
+        for (uid, socket) in [
+            (0, "/run/root.sock"),
+            (1001, "/run/user/1001/other.sock"),
+            (1001, "/run/user/1001/podman.sock"),
+            (1002, "/run/user/1001/podman.sock"),
+        ] {
+            assert!(!invoke(
+                &report(
+                    "host",
+                    1001,
+                    "/run/user/1001/podman.sock",
+                    &[LEFT],
+                    &[RIGHT],
+                    "not_found"
+                ),
+                &report("host", uid, socket, &[RIGHT], &[LEFT], "not_found")
+            ));
+        }
+    }
+}

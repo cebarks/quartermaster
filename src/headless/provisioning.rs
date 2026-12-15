@@ -328,7 +328,9 @@ pub struct PublicationDiagnosis {
     pub live_reads: usize,
     pub bundles: usize,
     pub defaults: usize,
+    /// Candidate loadable paths before the eligibility filter.
     pub payloads: usize,
+    pub included_payloads: usize,
     pub expected_absences: usize,
     pub verified_witnesses: usize,
 }
@@ -347,6 +349,21 @@ impl From<&inventory::Observation> for PublicationDiagnosis {
             live_reads: observation.responses.len(),
             bundles: observation.declarations.len(),
             defaults: observation.defaults.len(),
+            included_payloads: observation
+                .inventory
+                .files
+                .keys()
+                .filter(|path| {
+                    matches!(
+                        observation.roles.get(*path),
+                        Some(
+                            inventory::Role::Plugin
+                                | inventory::Role::Patcher
+                                | inventory::Role::Managed
+                        )
+                    )
+                })
+                .count(),
             payloads: observation
                 .roles
                 .values()

@@ -22,6 +22,21 @@ impl std::error::Error for ClientInRaidError {}
 
 #[derive(Subcommand)]
 pub enum HeadlessAction {
+    /// Resume one interrupted first boot after reviewing the local attempt
+    ResumeBootstrap {
+        #[arg(value_parser=clap::value_parser!(u32).range(1..=16))]
+        client: u32,
+        #[arg(long)]
+        attempt: String,
+    },
+    /// Review or quarantine an exact certified, untracked publication unit
+    RetireUntracked {
+        unit_id: String,
+        #[arg(long, conflicts_with = "confirm", required_unless_present = "confirm")]
+        check: bool,
+        #[arg(long, required_unless_present = "check")]
+        confirm: Option<String>,
+    },
     /// Inspect a running/stopped client or backfill a stopped client's private payload
     Prepare {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
@@ -261,6 +276,35 @@ pub async fn run(
     dirs: &crate::dirs::QumaDirs,
     config_path: Option<&std::path::Path>,
 ) -> Result<()> {
+    use crate::headless::b1;
+    // Native exclusion repair is config-independent, including with broken TOML.
+    if let HeadlessAction::ReconcileExclusions { client, check } = action {
+        if b1::read_view(dirs, *client)?.is_none() {
+            return cmd_reconcile_exclusions(dirs, *client, *check).await;
+        }
+    }
+    if matches!(
+        action,
+        HeadlessAction::Prepare { .. }
+            | HeadlessAction::ReconcileExclusions { .. }
+            | HeadlessAction::ResumeBootstrap { .. }
+            | HeadlessAction::RetireUntracked { .. }
+    ) {
+        let path = crate::config::Config::resolve_path(config_path, Some(&dirs.root));
+        let config = crate::config::Config::load_read_only_with_env(&path)?;
+        if b1::enabled(&config) {
+            return generation_action(action, dirs, &config).await;
+        }
+        if let HeadlessAction::Prepare { client, .. }
+        | HeadlessAction::ReconcileExclusions { client, .. } = action
+        {
+            if b1::read_view(dirs, *client)?.is_some() {
+                bail!("immutable client cannot be prepared through the native backend");
+            }
+        } else {
+            bail!("enable immutable_generations in a qualified headless installation first");
+        }
+    }
     if let HeadlessAction::Prepare {
         client,
         check,
@@ -301,12 +345,89 @@ pub async fn run(
         HeadlessAction::Rename { client, name } => cmd_rename(&api, *client, name).await,
         HeadlessAction::Logs { client, follow } => cmd_logs(&api, *client, *follow).await,
         HeadlessAction::Rebuild => cmd_rebuild(&api).await,
-        HeadlessAction::ReconcileExclusions { .. }
+        HeadlessAction::ResumeBootstrap { .. }
+        | HeadlessAction::RetireUntracked { .. }
+        | HeadlessAction::ReconcileExclusions { .. }
         | HeadlessAction::Prepare { .. }
         | HeadlessAction::VerifyPublication { .. } => {
             bail!("offline command dispatch invariant")
         }
     }
+}
+
+async fn generation_action(
+    action: &HeadlessAction,
+    dirs: &crate::dirs::QumaDirs,
+    config: &crate::config::Config,
+) -> Result<()> {
+    use crate::{db::Database, headless::b1};
+    let check = matches!(
+        action,
+        HeadlessAction::Prepare { check: true, .. }
+            | HeadlessAction::ReconcileExclusions { check: true, .. }
+            | HeadlessAction::RetireUntracked { check: true, .. }
+    );
+    let db = if check {
+        Database::open_read_only(&dirs.db_path())?
+    } else {
+        Database::open_existing_without_migration(&dirs.db_path())?
+    };
+    if let HeadlessAction::RetireUntracked {
+        unit_id,
+        check: true,
+        confirm: None,
+    } = action
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&b1::retirement::preview(dirs, &db, unit_id)?)?
+        );
+        return Ok(());
+    }
+    if let HeadlessAction::RetireUntracked {
+        unit_id,
+        check: false,
+        confirm: Some(review),
+    } = action
+    {
+        let manager = crate::container::ContainerManager::new(config.container_stop_timeout)?;
+        return b1::retirement::apply(dirs, config, &manager, &db, unit_id, review).await;
+    }
+    let db = parking_lot::Mutex::new(db);
+    let (host, port) = crate::server_detect::resolve_server_addr(config, dirs);
+    let spt = crate::spt::server::SptClient::new(&host, port)?;
+    let manager = crate::container::ContainerManager::new(config.container_stop_timeout)?;
+    let ctx = b1::Context {
+        dirs,
+        manager: &manager,
+        db: &db,
+        spt: &spt,
+        config,
+    };
+    ctx.headless()?;
+    match action {
+        HeadlessAction::Prepare { client, .. }
+        | HeadlessAction::ReconcileExclusions { client, .. } => {
+            if check {
+                let report = b1::switch::diagnose(ctx, *client).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if report["ready"] != true {
+                    bail!("headless view not ready; see diagnostic report");
+                }
+            } else {
+                let selected = b1::switch::prepare(ctx, *client).await?;
+                println!(
+                    "Prepared client {client} at revision {} on generation {:.12}",
+                    selected.revision, selected.id
+                );
+            }
+        }
+        HeadlessAction::ResumeBootstrap { client, attempt } => {
+            b1::bootstrap::resume(ctx, *client, attempt).await?
+        }
+        _ => bail!("invalid generation command"),
+    }
+    Ok(())
 }
 
 async fn cmd_prepare(
@@ -489,13 +610,46 @@ async fn cmd_reconcile_exclusions(
 
 async fn cmd_status(api: &HeadlessApiClient, client: Option<u32>) -> Result<()> {
     let resp = api.get("/quma/api/headless/status").await?;
-    let states: Vec<ClientState> = resp.json().await?;
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(flatten)]
+        client: ClientState,
+        #[serde(default)]
+        sync: Option<crate::headless::b1::status::SyncStatus>,
+    }
+    let rows: Vec<Row> = resp.json().await?;
+    let states: Vec<_> = rows.iter().map(|r| &r.client).collect();
+    let sync = |index| {
+        rows.iter()
+            .find(|r| r.client.index == index)
+            .and_then(|r| r.sync.as_ref())
+            .map(|s| {
+                format!(
+                    "{} selected={} desired={} revision={}/{} pins={} retry={} {}",
+                    s.state,
+                    s.generation.as_deref().unwrap_or("-"),
+                    s.desired_generation.as_deref().unwrap_or("-"),
+                    s.applied_revision
+                        .map_or_else(|| "-".into(), |v| v.to_string()),
+                    s.source_revision
+                        .map_or_else(|| "-".into(), |v| v.to_string()),
+                    s.pin_reasons.join(","),
+                    s.retry_secs.map_or_else(|| "-".into(), |v| format!("{v}s")),
+                    match (s.fika_update_staged, &s.reason) {
+                        (Some(true), Some(reason)) => format!("{reason} fika_update_staged"),
+                        (Some(true), None) => "fika_update_staged".to_owned(),
+                        _ => s.reason.clone().unwrap_or_default(),
+                    }
+                )
+            })
+            .unwrap_or_default()
+    };
 
     match client {
         None => {
             // Table of all clients
             println!(
-                "{:<8} {:<20} {:<20} {:<15} {:<10}",
+                "{:<8} {:<20} {:<20} {:<15} {:<10} SYNC",
                 "CLIENT", "CONTAINER", "STATUS", "HEALTH", "FIKA STATE"
             );
             println!("{}", "-".repeat(80));
@@ -519,8 +673,13 @@ async fn cmd_status(api: &HeadlessApiClient, client: Option<u32>) -> Result<()> 
                     None => "no data".to_string(),
                 };
                 println!(
-                    "{:<8} {:<20} {:<20} {:<15} {:<10}",
-                    cs.index, cs.container_name, container_status_str, health_str, fika_str
+                    "{:<8} {:<20} {:<20} {:<15} {:<10} {}",
+                    cs.index,
+                    cs.container_name,
+                    container_status_str,
+                    health_str,
+                    fika_str,
+                    sync(cs.index)
                 );
             }
         }
@@ -532,6 +691,7 @@ async fn cmd_status(api: &HeadlessApiClient, client: Option<u32>) -> Result<()> 
                 .ok_or_else(|| anyhow::anyhow!("Client {} not found", index))?;
 
             println!("Client {}", cs.index);
+            println!("  Sync: {}", sync(cs.index));
             println!("  Container: {}", cs.container_name);
             println!(
                 "  Status: {}",

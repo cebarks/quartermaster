@@ -164,6 +164,7 @@ pub async fn run(dry_run: bool, ctx: &CliContext) -> Result<()> {
 
 /// Validate downloaded selection after HTTP, collect confined live facts without SQL,
 /// then conditionally publish them in one short transaction.
+#[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
 fn reindex_selected_owner(
     db: &crate::db::Database,
     dirs: &crate::dirs::QumaDirs,
@@ -463,7 +464,7 @@ fn has_overlay_opaque_xattr(directory: &Path) -> Result<bool> {
     let length = unsafe {
         libc::getxattr(
             path.as_ptr(),
-            b"user.overlay.opaque\0".as_ptr().cast(),
+            c"user.overlay.opaque".as_ptr(),
             value.as_mut_ptr().cast(),
             value.len(),
         )

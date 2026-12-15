@@ -37,12 +37,14 @@ struct ClientView {
     state: ClientState,
     players: Vec<PlayerInfo>,
     alias: Option<String>,
+    sync: crate::headless::b1::status::SyncStatus,
 }
 
 fn resolve_clients(
     clients: Vec<ClientState>,
     names: &HashMap<String, String>,
     aliases: &HashMap<String, String>,
+    dirs: &QumaDirs,
 ) -> Vec<ClientView> {
     clients
         .into_iter()
@@ -59,10 +61,12 @@ fn resolve_clients(
                 .profile_id
                 .as_ref()
                 .and_then(|pid| aliases.get(pid).cloned());
+            let sync = crate::headless::b1::status::SyncStatus::read(dirs, state.index);
             ClientView {
                 state,
                 players,
                 alias,
+                sync,
             }
         })
         .collect()
@@ -260,7 +264,7 @@ pub async fn headless_page(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let headless_clients = resolve_clients(headless_clients, &profile_names, &aliases);
+    let headless_clients = resolve_clients(headless_clients, &profile_names, &aliases, &dirs);
     let tmpl = HeadlessPageTemplate {
         user,
         flash,
@@ -307,7 +311,7 @@ pub async fn client_detail(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let client = resolve_clients(vec![client], &profile_names, &aliases)
+    let client = resolve_clients(vec![client], &profile_names, &aliases, &dirs)
         .into_iter()
         .next()
         .ok_or(WebError::NotFound)?;
@@ -846,7 +850,7 @@ pub async fn client_status_partial(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let clients = resolve_clients(clients, &profile_names, &aliases);
+    let clients = resolve_clients(clients, &profile_names, &aliases, &dirs);
     let tmpl = ClientsStatusPartialTemplate {
         clients,
         user,
@@ -1210,7 +1214,7 @@ pub async fn dashboard_clients_status_partial(
     let dirs = Arc::clone(&state.dirs);
     let names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let clients = resolve_clients(raw_clients.clone(), &names, &aliases);
+    let clients = resolve_clients(raw_clients.clone(), &names, &aliases, &dirs);
 
     let healthy_count = raw_clients
         .iter()

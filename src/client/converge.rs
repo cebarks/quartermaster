@@ -162,6 +162,13 @@ pub async fn remove_all_managed_containers(
     dirs: &crate::dirs::QumaDirs,
     guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
 ) -> Result<u32> {
+    for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+        if crate::headless::b1::read_view(dirs, index)?.is_some() {
+            bail!(
+                "B1 instances require exact guarded retirement; refusing native container cleanup"
+            );
+        }
+    }
     if guards.len() != crate::config::MAX_HEADLESS_CLIENTS as usize {
         bail!("incomplete destructive headless guard set");
     }
@@ -469,6 +476,52 @@ fn apply_fika_overlay_config(
         write_fika_last_version(overlay_dir, ver)?;
     }
     Ok(())
+}
+
+/// Render the existing Fika setting edits in an isolated temporary directory.
+/// B1 installs the complete result via its durable atomic patch path; these
+/// legacy writers never touch B1 backing.
+pub(crate) fn render_b1_fika_config(
+    input: Option<&[u8]>,
+    port: u16,
+    force_ip: Option<&str>,
+    use_upnp: bool,
+    fika_version: Option<String>,
+) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(input.context("Fika did not generate a config")?)?;
+    let port = port.to_string();
+    let upnp = use_upnp.to_string();
+    let mut edits = std::collections::BTreeMap::from([
+        ("UDP Port", Some(port.as_str())),
+        ("Use UPnP", Some(upnp.as_str())),
+        ("Force IP", force_ip),
+        ("Last Version", fika_version.as_deref()),
+    ]);
+    let mut output = String::with_capacity(text.len());
+    let mut seen = std::collections::HashSet::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some((key, value)) = body.split_once('=') {
+            if let Some(replacement) = edits.get_mut(key.trim()) {
+                anyhow::ensure!(
+                    seen.insert(key.trim()),
+                    "duplicate Fika setting: {}",
+                    key.trim()
+                );
+                if let Some(next) = replacement.take() {
+                    anyhow::ensure!(!next.contains(['\r', '\n']), "invalid multiline Fika value");
+                    let start = body.len() - value.trim_start().len();
+                    output.push_str(&body[..start]);
+                    output.push_str(next);
+                    output.push_str(&line[body.len()..]);
+                    continue;
+                }
+            }
+        }
+        output.push_str(line);
+    }
+    anyhow::ensure!(seen.contains("UDP Port"), "missing Fika UDP Port");
+    Ok(output.into_bytes())
 }
 
 /// Poll for Fika config generation after first boot.
@@ -808,7 +861,7 @@ pub fn client_container_name(index: u32) -> String {
 /// - index 1 → base_udp_port
 /// - index 2 → base_udp_port + 1
 /// - index 3 → base_udp_port + 2
-pub fn client_port(base: u16, index: u32) -> Result<u16> {
+pub(crate) fn client_port(base: u16, index: u32) -> Result<u16> {
     let offset = u16::try_from(index.checked_sub(1).context("client index must be >= 1")?)
         .context("client index too large for u16 port offset")?;
     base.checked_add(offset)
@@ -868,8 +921,69 @@ pub fn find_name_conflicts(
 /// The `converging` flag is an Arc<AtomicBool> that prevents concurrent convergence
 /// operations and signals to the supervisor that state is in flux.
 pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
+    let b1_enabled = crate::headless::b1::enabled(ctx.config);
+    let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
+        .map(|index| crate::headless::b1::read_view(ctx.dirs, index))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .any(|view| view.is_some());
+    anyhow::ensure!(
+        b1_enabled || !has_b1_views,
+        "B1 client state exists while immutable generations are disabled; refusing native mutation"
+    );
+    if b1_enabled {
+        anyhow::ensure!(
+            !ctx.dirs.is_legacy(),
+            "B1 requires the nested installation layout"
+        );
+        if ctx.headless_config.client_count() > 0 {
+            crate::headless::b1::release::discover_for_start(ctx.dirs, ctx.forge).await;
+        }
+    }
     let transition = crate::server_transition::acquire(ctx.dirs).await?;
-    converge_locked(ctx, transition).await
+    let previous_attempts = if b1_enabled {
+        (1..=crate::config::MAX_HEADLESS_CLIENTS)
+            .map(|index| {
+                Ok(crate::headless::b1::read_view(ctx.dirs, index)?
+                    .and_then(|view| view.bootstrap.map(|attempt| attempt.id)))
+            })
+            .collect::<Result<Vec<Option<String>>>>()?
+    } else {
+        Vec::new()
+    };
+
+    converge_locked(ctx, transition).await?;
+
+    // Continue only attempts created by this successful convergence call. If
+    // that call is interrupted, the durable attempt predates the next run and
+    // only explicit resume-bootstrap may continue it.
+    if b1_enabled {
+        for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            let Some(attempt) =
+                crate::headless::b1::read_view(ctx.dirs, index)?.and_then(|view| view.bootstrap)
+            else {
+                continue;
+            };
+            let prior = previous_attempts
+                .get((index - 1) as usize)
+                .and_then(|value| value.as_deref());
+            if prior != Some(attempt.id.as_str()) && attempt.phase == "config_running" {
+                crate::headless::b1::bootstrap::resume(
+                    crate::headless::b1::Context {
+                        dirs: ctx.dirs,
+                        manager: ctx.container_mgr,
+                        db: ctx.db.as_ref(),
+                        spt: ctx.spt_client,
+                        config: ctx.config,
+                    },
+                    index,
+                    &attempt.id,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(deprecated)]
@@ -1048,7 +1162,7 @@ pub(crate) async fn converge_locked(
     // The mod overlay publishes inputs to guarded private preparation; it is
     // not a lower layer in a headless client's game mount. Changes become
     // visible only after a stopped client's next successful preparation.
-    if desired_count > 0 {
+    if desired_count > 0 && !crate::headless::b1::enabled(ctx.config) {
         // Ensure Fika.Headless plugin is installed (GitHub-only, not on Forge).
         // Publish to mod_overlay for the SPT server and for private headless
         // preparation without modifying the base headless installation.
@@ -1088,6 +1202,9 @@ pub(crate) async fn converge_locked(
     // pre-existing ones can be stale.
     let pre_existing_count = current_count.min(desired_count);
     for i in 1..=pre_existing_count {
+        if crate::headless::b1::enabled(ctx.config) {
+            continue;
+        }
         let name = client_container_name(i);
         let client_index = (i - 1) as usize;
         let (desired_cpus, desired_mems) =
@@ -1156,16 +1273,18 @@ pub(crate) async fn converge_locked(
         .await?;
     }
 
-    // Update overlays for all defined clients
-    for (i, _client_def) in headless_config.clients.iter().enumerate() {
-        let index = (i + 1) as u32;
-        let overlay_dir = dirs.headless_overlay(index);
-        setup_client_overlay(
-            &dirs.headless_base,
-            &overlay_dir,
-            index,
-            headless_config.physical_cores_only,
-        )?;
+    // Native overlay preparation is never run against B1-owned view roots.
+    if !crate::headless::b1::enabled(ctx.config) {
+        for (i, _client_def) in headless_config.clients.iter().enumerate() {
+            let index = (i + 1) as u32;
+            let overlay_dir = dirs.headless_overlay(index);
+            setup_client_overlay(
+                &dirs.headless_base,
+                &overlay_dir,
+                index,
+                headless_config.physical_cores_only,
+            )?;
+        }
     }
 
     info!("Convergence complete");
@@ -1202,6 +1321,54 @@ async fn restart_running_clients(
     count: u32,
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
+    if crate::headless::b1::enabled(ctx.config) {
+        for index in 1..=count {
+            let mut view = crate::headless::b1::read_view(ctx.dirs, index)?
+                .context("B1 client has no durable view receipt")?;
+            anyhow::ensure!(
+                view.bootstrap.is_none(),
+                "bootstrap_incomplete: refusing convergence restart"
+            );
+            if !crate::headless::b1::binding::inspect(
+                crate::headless::b1::Context {
+                    dirs: ctx.dirs,
+                    manager: ctx.container_mgr,
+                    db: ctx.db.as_ref(),
+                    spt: ctx.spt_client,
+                    config: ctx.config,
+                },
+                &view,
+            )
+            .await?
+            {
+                continue;
+            }
+            let guard = &guards[(index - 1) as usize];
+            let t = guard.transition().clone();
+            let p = guard.policy().clone();
+            let b1_ctx = crate::headless::b1::Context {
+                dirs: ctx.dirs,
+                manager: ctx.container_mgr,
+                db: ctx.db.as_ref(),
+                spt: ctx.spt_client,
+                config: ctx.config,
+            };
+            let id = view
+                .binding
+                .as_ref()
+                .context("B1 binding missing")?
+                .id
+                .clone();
+            info!("Restarting B1 client {index} against the ready SPT server");
+            let generation = crate::headless::b1::generation::publish(b1_ctx, &t).await?;
+            ctx.container_mgr.stop(&id).await?;
+            crate::headless::b1::switch::unmount(b1_ctx, &t, &p, &mut view).await?;
+            crate::headless::b1::switch::mount_target(b1_ctx, &t, &p, &mut view, &generation)
+                .await?;
+            crate::headless::b1::switch::launch(b1_ctx, &t, &p, &mut view, &generation).await?;
+        }
+        return Ok(());
+    }
     let container_mgr = ctx.container_mgr;
     let futs: Vec<_> = (1..=count)
         .map(|i| {
@@ -1311,10 +1478,34 @@ async fn ensure_clients(
         .context("failed to stop SPT server for headless config update")?;
 
     info!("Starting SPT server");
-    ctx.container_mgr
-        .start(container)
-        .await
-        .context("failed to start SPT server after headless config update")?;
+    if crate::headless::b1::enabled(ctx.config) {
+        let prepared = crate::server_transition::prepare_update(
+            Arc::clone(
+                guards
+                    .first()
+                    .context("missing convergence authority")?
+                    .transition(),
+            ),
+            ctx.config,
+            ctx.dirs,
+            Some(ctx.container_mgr),
+            None,
+        )
+        .await?;
+        crate::server_transition::activate_fika_release_shared(
+            ctx.dirs,
+            Arc::clone(ctx.db),
+            prepared.clone(),
+        )
+        .await?;
+        crate::server_transition::start_prepared(prepared, ctx.dirs, ctx.container_mgr, container)
+            .await?;
+    } else {
+        ctx.container_mgr
+            .start(container)
+            .await
+            .context("failed to start SPT server after headless config update")?;
+    }
 
     info!(
         "Waiting for SPT server to become ready (timeout: {}s)",
@@ -1374,6 +1565,9 @@ async fn remove_excess_clients(
     desired_count: u32,
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
+    if crate::headless::b1::enabled(ctx.config) {
+        bail!("B1 scale-down is allowed only through the explicit guarded service operation");
+    }
     info!("Removing excess clients: {current_count} → {desired_count}");
 
     // 1. Remove containers for clients above desired_count
@@ -1538,26 +1732,24 @@ async fn create_client_container(
     let name = client_container_name(index);
     let overlay_dir = dirs.headless_overlay(index);
 
-    // Set up overlay directory
-    setup_client_overlay(
-        &dirs.headless_base,
-        &overlay_dir,
-        index,
-        headless_config.physical_cores_only,
-    )?;
-
+    let b1_enabled = crate::headless::b1::enabled(ctx.config);
     let upper_dir = overlay_dir.join("upper");
     let work_dir = overlay_dir.join("work");
-    apply_private_affinity(
-        &dirs.headless_base,
-        &upper_dir,
-        headless_config.physical_cores_only,
-    )?;
-
-    // Workdir must be empty before overlayfs mount — clean it here,
-    // not in setup_client_overlay, because the overlay update loop in
-    // converge() also calls setup_client_overlay for running containers.
-    crate::overlay::prepare_work_dir(&work_dir)?;
+    if !b1_enabled {
+        setup_client_overlay(
+            &dirs.headless_base,
+            &overlay_dir,
+            index,
+            headless_config.physical_cores_only,
+        )?;
+        apply_private_affinity(
+            &dirs.headless_base,
+            &upper_dir,
+            headless_config.physical_cores_only,
+        )?;
+        // Native overlay workdirs must be empty before their first mount.
+        crate::overlay::prepare_work_dir(&work_dir)?;
+    }
 
     // Build volume mounts — wine prefix only (game dir uses overlay mount)
     let volumes = vec![VolumeMount {
@@ -1582,7 +1774,7 @@ async fn create_client_container(
     )];
 
     info!("Assigning profile {profile_id} to client {index}");
-    env.push(("PROFILE_ID".to_string(), profile_id));
+    env.push(("PROFILE_ID".to_string(), profile_id.clone()));
 
     // Route through quma's HTTPS proxy.
     // Host-networked containers are on the host's network stack directly,
@@ -1640,6 +1832,25 @@ async fn create_client_container(
         cpuset_mems,
         network_mode: Some("host".to_string()),
     };
+
+    if b1_enabled {
+        let b1_ctx = crate::headless::b1::Context {
+            dirs,
+            manager: container_mgr,
+            db: ctx.db.as_ref(),
+            spt: ctx.spt_client,
+            config: ctx.config,
+        };
+        return crate::headless::b1::bootstrap::create_locked(
+            b1_ctx,
+            index,
+            opts,
+            &profile_id,
+            guard.transition(),
+            guard.policy(),
+        )
+        .await;
+    }
 
     let created = crate::headless::exclusions::runtime::create_owned_client(
         container_mgr,
@@ -1734,6 +1945,128 @@ async fn create_client_container(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    #[tokio::test]
+    async fn b1_scale_up_verifies_local_release_before_spt_start() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let docker = MockServer::start().await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let observed = stopped.clone();
+        Mock::given(method("POST"))
+            .and(path_regex("/containers/server/stop$"))
+            .respond_with(move |_: &wiremock::Request| {
+                observed.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(204)
+            })
+            .expect(1)
+            .mount(&docker)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/containers/server/json$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"State":{"Status":"exited","Running":false}}),
+                ),
+            )
+            .mount(&docker)
+            .await;
+        let manager = crate::container::tests::manager(&docker.uri());
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.mod_overlay()).unwrap();
+        let fika = dirs.fika_config().unwrap();
+        std::fs::create_dir_all(fika.parent().unwrap()).unwrap();
+        std::fs::write(&fika, r#"{"headless":{"profiles":{"amount":0}}}"#).unwrap();
+        let marker = dirs.mod_overlay().join(".fika-headless-version");
+        std::fs::write(&marker, "invalid/local-release").unwrap();
+        // Even a regression must fail directory preparation before executing FUSE.
+        let runtime = dirs.spt_runtime();
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(runtime, b"mount forbidden in this fixture").unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(
+            crate::db::Database::open(&dirs.db_path()).unwrap(),
+        ));
+        db.lock()
+            .conn()
+            .execute(
+                "UPDATE headless_publication SET pending_fika_id = ?1",
+                ["invalid/local-release"],
+            )
+            .unwrap();
+        let hc = crate::config::HeadlessConfig {
+            immutable_generations: true,
+            ..Default::default()
+        };
+        let config = crate::config::Config {
+            server_container: Some("server".into()),
+            headless: Some(hc.clone()),
+            ..Default::default()
+        };
+        let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
+        let forge = crate::forge::client::ForgeClient::new().unwrap();
+        let converging = Arc::new(AtomicBool::new(false));
+        let ctx = super::ConvergeContext {
+            container_mgr: &manager,
+            headless_config: &hc,
+            config: &config,
+            dirs: &dirs,
+            spt_client: &spt,
+            forge: &forge,
+            converging: &converging,
+            db: &db,
+        };
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        let guards = crate::headless::exclusions::lifecycle::acquire_all(&dirs)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                crate::headless::exclusions::PreparationGuard::from_held(
+                    &dirs,
+                    i as u32 + 1,
+                    transition.clone(),
+                    p,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let result = super::ensure_clients(
+            &ctx,
+            0,
+            1,
+            false,
+            &crate::numa::NumaTopology::empty(),
+            None,
+            &guards,
+        )
+        .await;
+        let error = result.expect_err("bad local release was admitted");
+        assert!(
+            error.to_string().contains("invalid Fika candidate ID"),
+            "unexpected failure: {error:#}"
+        );
+        assert!(stopped.load(Ordering::SeqCst));
+        let requests = docker.received_requests().await.unwrap();
+        assert!(
+            requests.iter().any(|r| r.url.path().ends_with("/json")),
+            "stopped state was not inspected"
+        );
+        assert!(
+            !requests.iter().any(|r| r.url.path().ends_with("/start")),
+            "SPT started before release verification"
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "invalid/local-release"
+        );
+    }
+
     /// Real consumer with an explicit private provider and fixture-owned guard.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn native_create(
@@ -2929,6 +3262,26 @@ pub(crate) mod tests {
         std::fs::write(plugins.join("Fika.Compat.dll"), b"compat mod").unwrap();
 
         assert!(!is_fika_client_present(tmp.path()));
+    }
+
+    #[test]
+    fn b1_boot_render_preserves_unknown_fika_settings() {
+        let input = b"[Network]\nForce IP = \nUDP Port = 25565\nUse UPnP = false\n[Hidden]\nLast Version = old\n[Unknown]\nKeep = yes\n";
+        let output = render_b1_fika_config(
+            Some(input),
+            25567,
+            Some("192.0.2.4"),
+            true,
+            Some("1.2.3".into()),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("UDP Port = 25567"));
+        assert!(rendered.contains("Force IP = 192.0.2.4"));
+        assert!(rendered.contains("Use UPnP = true"));
+        assert!(rendered.contains("Last Version = 1.2.3"));
+        assert!(rendered.contains("Keep = yes"));
+        assert!(!rendered.contains("UDP Port = 25565"));
     }
 
     #[test]

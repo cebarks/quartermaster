@@ -38,6 +38,19 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let target_version = (i + 1) as i32;
         if current_version < target_version {
+            if target_version == 26 {
+                let has_legacy_pending_addon: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_updates WHERE item_type = 'addon')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_legacy_pending_addon {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                        Some("Cannot upgrade with a pending addon update lacking target constraint evidence; drain it using the previous binary, then retry the upgrade.".into()),
+                    ));
+                }
+            }
             let tx = conn.unchecked_transaction()?;
             if target_version == 23 {
                 // Migration 023 clears old hashes. Preserve them before it runs;
@@ -83,6 +96,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v26_refuses_legacy_pending_addon_update_without_constraint_evidence() -> rusqlite::Result<()>
+    {
+        let db = database_at_version(25);
+        db.conn().execute(
+            "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, forge_addon_id)
+             VALUES (404, 2, '2', '[]', '[]', 'addon', 900)",
+            [],
+        )?;
+
+        let error = run_migrations(db.conn()).unwrap_err();
+        assert!(error.to_string().contains("pending addon update"));
+        assert!(error.to_string().contains("previous binary"));
+        let version: i32 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 25, "refusal must happen before migration 026");
+        assert_eq!(
+            db.conn().query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='headless_publication'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            0,
+            "migration 026 must not have started"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn headless_publication_is_one_migration_after_025_with_required_metadata_columns(
     ) -> rusqlite::Result<()> {
         let fresh = Database::open_in_memory()?;
@@ -94,7 +136,7 @@ pub(crate) mod tests {
         let pre_26 = database_at_version(25);
         pre_26.conn().execute(
             "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, forge_addon_id)
-             VALUES (404, 2, '2', '[]', '[]', 'addon', 900)",
+             VALUES (404, 2, '2', '[]', '[]', 'mod', NULL)",
             [],
         )?;
         assert!(pre_26.conn().query_row(
@@ -150,7 +192,7 @@ pub(crate) mod tests {
         assert_eq!(
             legacy,
             (None, None),
-            "pre-026 addon constraint remains unknown"
+            "legacy update constraint remains unknown"
         );
         let unique_link_index: i64 = pre_26.conn().query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='pending_updates_publication_id'",

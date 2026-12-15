@@ -19,6 +19,18 @@ use crate::headless::{HeadlessError, OperationTracker};
 use crate::spt::headless::EHeadlessStatus;
 use crate::web::sse::ServerEvent;
 
+struct ConvergingServiceGuard(Arc<AtomicBool>);
+
+impl Drop for ConvergingServiceGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn native_mutation_allowed(b1_enabled: bool, has_b1_views: bool) -> bool {
+    b1_enabled || !has_b1_views
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum LifecycleAction {
     Start,
@@ -173,6 +185,41 @@ impl HeadlessService {
                 .ok_or(HeadlessError::ClientNotFound(index))?
         };
 
+        let config = self.config.read().clone();
+        if crate::headless::b1::enabled(&config) {
+            let spt = self.spt_client();
+            let ctx = crate::headless::b1::Context {
+                dirs: &self.dirs,
+                manager: &self.container_mgr,
+                db: &self.db,
+                spt: &spt,
+                config: &config,
+            };
+            let result = match action {
+                LifecycleAction::Start => crate::headless::b1::switch::start(ctx, index).await,
+                LifecycleAction::Stop => crate::headless::b1::switch::stop(ctx, index).await,
+                LifecycleAction::Restart => {
+                    let timeout = config.headless.as_ref().map_or(u32::MAX, |headless| {
+                        u32::try_from(headless.server_ready_timeout).unwrap_or(u32::MAX)
+                    });
+                    crate::headless::b1::switch::restart(ctx, index, timeout).await
+                }
+            };
+            result.map_err(|e| HeadlessError::ContainerError(e.to_string()))?;
+            let mut states = self.client_states.write().await;
+            if let Some(client) = states.iter_mut().find(|client| client.index == index) {
+                match action {
+                    LifecycleAction::Start | LifecycleAction::Restart => {
+                        client.consecutive_failures = 0;
+                        client.health = ClientHealth::Degraded;
+                        client.manually_stopped = false;
+                    }
+                    LifecycleAction::Stop => client.manually_stopped = true,
+                }
+            }
+            return Ok(());
+        }
+
         let transition = if matches!(action, LifecycleAction::Stop) {
             None
         } else {
@@ -248,7 +295,78 @@ impl HeadlessService {
         Ok(())
     }
 
+    async fn graceful_restart_b1(&self, index: u32) -> Result<GracefulResult, HeadlessError> {
+        let (profile_id, fika_status, manually_stopped) = {
+            let states = self.client_states.read().await;
+            let client = states
+                .iter()
+                .find(|client| client.index == index)
+                .ok_or(HeadlessError::ClientNotFound(index))?;
+            (
+                client.profile_id.clone(),
+                client.fika_status.clone(),
+                client.manually_stopped,
+            )
+        };
+        if fika_status == Some(EHeadlessStatus::InRaid) {
+            return Err(HeadlessError::ClientInRaid {
+                clients: vec![index],
+            });
+        }
+        let profile_id = profile_id
+            .filter(|profile| !profile.is_empty())
+            .ok_or_else(|| HeadlessError::Internal(anyhow::anyhow!("No profile ID")))?;
+        self.fika_client
+            .as_ref()
+            .ok_or(HeadlessError::NoFikaClient)?
+            .shutdown_headless(&profile_id)
+            .await
+            .map_err(|error| HeadlessError::FikaError(error.to_string()))?;
+
+        let name = crate::client::converge::client_container_name(index);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if !self.container_mgr.is_running(&name).await.unwrap_or(true) {
+                let config = self.config.read().clone();
+                let auto = config.headless.as_ref().is_some_and(|headless| {
+                    headless.restart_policy == crate::config::RestartPolicy::Auto
+                });
+                if !auto || manually_stopped {
+                    return Ok(GracefulResult::Exited);
+                }
+                let spt = self.spt_client();
+                let ctx = crate::headless::b1::Context {
+                    dirs: &self.dirs,
+                    manager: &self.container_mgr,
+                    db: &self.db,
+                    spt: &spt,
+                    config: &config,
+                };
+                crate::headless::b1::switch::start(ctx, index)
+                    .await
+                    .map_err(HeadlessError::Internal)?;
+                if let Some(client) = self
+                    .client_states
+                    .write()
+                    .await
+                    .iter_mut()
+                    .find(|client| client.index == index)
+                {
+                    client.consecutive_failures = 0;
+                    client.health = ClientHealth::Degraded;
+                    client.manually_stopped = false;
+                }
+                return Ok(GracefulResult::Exited);
+            }
+        }
+        Ok(GracefulResult::Timeout)
+    }
+
     pub async fn graceful_restart(&self, index: u32) -> Result<GracefulResult, HeadlessError> {
+        if crate::headless::b1::enabled(&self.config.read()) {
+            return self.graceful_restart_b1(index).await;
+        }
         let transition = crate::server_transition::acquire(&self.dirs)
             .await
             .map_err(HeadlessError::Internal)?;
@@ -518,6 +636,175 @@ impl HeadlessService {
             })
     }
 
+    fn spawn_b1_retirement(
+        &self,
+        updated_config: crate::config::HeadlessConfig,
+        indices: Vec<u32>,
+        force: bool,
+    ) -> crate::headless::OperationId {
+        let op_id = self.operations.start();
+        let mgr = self.container_mgr.clone();
+        let config = self.config.read().clone();
+        let config_path = self.config_path.clone();
+        let config_lock = Arc::clone(&self.config_lock);
+        let config_handle = Arc::clone(&self.config);
+        let dirs = Arc::clone(&self.dirs);
+        let spt = self.spt_client();
+        let db = Arc::clone(&self.db);
+        let converging = Arc::clone(&self.converging);
+        let forge = self.forge.clone();
+        let ops = self.operations.clone();
+        let events = self.events.clone();
+        let client_states = Arc::clone(&self.client_states);
+
+        tokio::spawn(async move {
+            let fail = |error: String| {
+                ops.fail(&op_id, error);
+                let _ = events.send(ServerEvent::HeadlessChanged);
+            };
+            if converging
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::Acquire,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                fail("Convergence already in progress".into());
+                return;
+            }
+            let _converging = ConvergingServiceGuard(converging.clone());
+            let transition = match crate::server_transition::acquire(&dirs).await {
+                Ok(transition) => transition,
+                Err(error) => {
+                    fail(format!("Server transition is busy or unsafe: {error}"));
+                    return;
+                }
+            };
+            let policies = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
+                Ok(guards) => guards,
+                Err(error) => {
+                    fail(format!("Headless lifecycle is busy or unsafe: {error}"));
+                    return;
+                }
+            };
+            if !crate::headless::b1::enabled(&config) {
+                fail("B1 client state requires immutable generations to remain enabled".into());
+                return;
+            }
+            if !force {
+                let states = client_states.read().await;
+                let in_raid = states
+                    .iter()
+                    .filter(|client| {
+                        indices.contains(&client.index)
+                            && matches!(client.fika_status, Some(EHeadlessStatus::InRaid))
+                    })
+                    .map(|client| client.index)
+                    .collect::<Vec<_>>();
+                if !in_raid.is_empty() {
+                    fail(format!("Clients in raid cannot be retired: {in_raid:?}"));
+                    return;
+                }
+            }
+            let b1 = crate::headless::b1::Context {
+                dirs: &dirs,
+                manager: &mgr,
+                db: &db,
+                spt: &spt,
+                config: &config,
+            };
+            // Do not stop or archive any client before proving the replacement
+            // inventory, including both required Fika plugins, is available.
+            if let Err(error) = crate::headless::b1::generation::publish(b1, &transition).await {
+                fail(format!(
+                    "Cannot certify the active headless release: {error}"
+                ));
+                return;
+            }
+            for &index in &indices {
+                let view = match crate::headless::b1::read_view(&dirs, index) {
+                    Ok(Some(view)) => view,
+                    Ok(None) => {
+                        fail(format!("B1 client {index} has no durable view"));
+                        return;
+                    }
+                    Err(error) => {
+                        fail(format!("Cannot read B1 client {index} view: {error}"));
+                        return;
+                    }
+                };
+                let t = transition.clone();
+                let p = policies[(index - 1) as usize].clone();
+                match crate::headless::b1::binding::inspect(b1, &view).await {
+                    Ok(true) => {
+                        let Some(binding) = view.binding.as_ref() else {
+                            fail(format!("B1 client {index} binding missing"));
+                            return;
+                        };
+                        if let Err(error) = mgr.stop(&binding.id).await {
+                            fail(format!("Failed to stop exact B1 client {index}: {error}"));
+                            return;
+                        }
+                    }
+                    Ok(false) => (),
+                    Err(error) => {
+                        fail(format!(
+                            "Cannot prove B1 client {index} identity/state: {error}"
+                        ));
+                        return;
+                    }
+                }
+                if let Err(error) =
+                    crate::headless::b1::switch::retire_locked(b1, index, &t, &p).await
+                {
+                    fail(format!("Failed to retire B1 client {index}: {error}"));
+                    return;
+                }
+            }
+            {
+                let _lock = config_lock.lock();
+                match crate::config::Config::load_with_env(&config_path) {
+                    Ok(mut fresh) => {
+                        fresh.headless = Some(updated_config.clone());
+                        if let Err(error) = fresh.save(&config_path) {
+                            fail(format!("Failed to save config: {error}"));
+                            return;
+                        }
+                        *config_handle.write() = fresh;
+                    }
+                    Err(error) => {
+                        fail(format!("Failed to reload config: {error}"));
+                        return;
+                    }
+                }
+            }
+            drop(policies);
+            drop(transition);
+            drop(_converging);
+            let config = config_handle.read().clone();
+            let ctx = crate::client::converge::ConvergeContext {
+                container_mgr: &mgr,
+                headless_config: &updated_config,
+                config: &config,
+                dirs: &dirs,
+                spt_client: &spt,
+                forge: &forge,
+                converging: &converging,
+                db: &db,
+            };
+            match crate::client::converge::converge(&ctx).await {
+                Ok(()) => {
+                    ops.complete(&op_id);
+                    let _ = events.send(ServerEvent::HeadlessChanged);
+                }
+                Err(error) => fail(error.to_string()),
+            }
+        });
+        op_id
+    }
+
     pub async fn scale(
         &self,
         target: u32,
@@ -535,6 +822,18 @@ impl HeadlessService {
             .ok_or(HeadlessError::NotConfigured)?;
 
         let current = headless_config.client_count();
+        let b1_enabled = crate::headless::b1::enabled(&self.config.read());
+        let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
+            .map(|index| crate::headless::b1::read_view(&self.dirs, index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(HeadlessError::Internal)?
+            .into_iter()
+            .any(|view| view.is_some());
+        if has_b1_views && !b1_enabled {
+            return Err(HeadlessError::Internal(anyhow::anyhow!(
+                "B1 client state exists while immutable generations are disabled; refusing native mutation"
+            )));
+        }
         let current_state_count = self.client_states.read().await.len() as u32;
 
         if target < current_state_count && !force {
@@ -566,6 +865,13 @@ impl HeadlessService {
         }
 
         let updated_config = headless_config.clone();
+        if target < current && b1_enabled {
+            return Ok(self.spawn_b1_retirement(
+                updated_config,
+                (target + 1..=current).collect(),
+                force,
+            ));
+        }
         self.persist_config(|cfg| {
             if let Some(ref mut headless) = cfg.headless {
                 let current = headless.client_count();
@@ -627,6 +933,24 @@ impl HeadlessService {
         if index == 0 || index > headless_config.client_count() {
             return Err(HeadlessError::ClientNotFound(index));
         }
+        let b1_enabled = crate::headless::b1::enabled(&self.config.read());
+        let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
+            .map(|client| crate::headless::b1::read_view(&self.dirs, client))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(HeadlessError::Internal)?
+            .into_iter()
+            .any(|view| view.is_some());
+        if has_b1_views && !b1_enabled {
+            return Err(HeadlessError::Internal(anyhow::anyhow!(
+                "B1 client state exists while immutable generations are disabled; refusing native mutation"
+            )));
+        }
+
+        if !native_mutation_allowed(b1_enabled, has_b1_views) {
+            return Err(HeadlessError::Internal(anyhow::anyhow!(
+                "B1 client state exists while immutable generations are disabled; refusing native mutation"
+            )));
+        }
 
         if !force {
             let states = self.client_states.read().await;
@@ -639,6 +963,16 @@ impl HeadlessService {
                     });
                 }
             }
+        }
+
+        if b1_enabled {
+            let mut updated = headless_config.clone();
+            updated.clients.remove((index - 1) as usize);
+            return Ok(self.spawn_b1_retirement(
+                updated,
+                (1..=headless_config.client_count()).collect(),
+                force,
+            ));
         }
 
         let op_id = self.operations.start();
@@ -759,6 +1093,25 @@ impl HeadlessService {
             return Err(HeadlessError::NotConfigured);
         }
 
+        let b1_enabled = crate::headless::b1::enabled(&self.config.read());
+        let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
+            .map(|index| crate::headless::b1::read_view(&self.dirs, index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(HeadlessError::Internal)?
+            .into_iter()
+            .any(|view| view.is_some());
+        if has_b1_views && !b1_enabled {
+            return Err(HeadlessError::Internal(anyhow::anyhow!(
+                "B1 client state exists while immutable generations are disabled; refusing native mutation"
+            )));
+        }
+
+        if !native_mutation_allowed(b1_enabled, has_b1_views) {
+            return Err(HeadlessError::Internal(anyhow::anyhow!(
+                "B1 client state exists while immutable generations are disabled; refusing native mutation"
+            )));
+        }
+
         if !force {
             let in_raid_clients: Vec<u32> = self
                 .client_states
@@ -774,6 +1127,14 @@ impl HeadlessService {
                     clients: in_raid_clients,
                 });
             }
+        }
+
+        if b1_enabled {
+            return Ok(self.spawn_b1_retirement(
+                headless_config.clone(),
+                (1..=headless_config.client_count()).collect(),
+                force,
+            ));
         }
 
         let op_id = self.operations.start();
@@ -885,6 +1246,13 @@ impl HeadlessService {
 #[allow(clippy::unwrap_used)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn known_b1_views_never_fall_through_to_native_mutation() {
+        assert!(native_mutation_allowed(false, false));
+        assert!(native_mutation_allowed(true, true));
+        assert!(!native_mutation_allowed(false, true));
+    }
 
     #[test]
     fn destructive_service_paths_retire_only_destroyed_generations_before_reuse() {

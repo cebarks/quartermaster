@@ -1665,7 +1665,6 @@ pub async fn install_mod(
     let forge = state.forge.clone();
     let dirs = Arc::clone(&state.dirs);
     let db = state.db.clone();
-    let db_edges = db.clone();
     let config = state.config_cloned();
     let container_mgr = state.container_mgr.clone();
     let version = version.clone();
@@ -1677,21 +1676,12 @@ pub async fn install_mod(
 
     tokio::spawn(async move {
         let result = async {
-            // Install dependencies first
-            let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
-                &forge,
-                &db,
-                &dirs,
-                &config,
-                container_mgr.as_deref(),
-                mod_id,
-                &version,
-            )
-            .await?;
+            tasks.update_message(
+                task_id,
+                format!("Resolving dependencies and downloading {mod_name}…"),
+            );
 
-            tasks.update_message(task_id, format!("Downloading {mod_name}…"));
-
-            let db_id = crate::web::install::web_download_extract_and_record(
+            crate::web::install::install_forge_mod_batch(
                 &forge,
                 &db,
                 &dirs,
@@ -1701,14 +1691,9 @@ pub async fn install_mod(
                 &mod_name,
                 mod_slug.as_deref(),
                 &version,
+                None,
             )
             .await?;
-
-            // Record dependency edges under the installation transition lease.
-            let prepared = prepare_runtime_update(&state_clone).await?;
-            crate::ops::record_dep_edges_from_tree_prepared(
-                &prepared, &db_edges, &dirs, db_id, &dep_nodes,
-            )?;
 
             // Regenerate convoy catalog if enabled
             state_clone.regenerate_convoy();
@@ -1866,6 +1851,37 @@ async fn update_mod_from_github(
 ) -> actix_web::Result<HttpResponse> {
     let mod_db_id = installed.id;
     let back = format!("/quma/mods/{mod_db_id}");
+    let db_for_claim = state.db.clone();
+    let expected_identity = web::block(move || {
+        let db = db_for_claim.lock();
+        db.read_snapshot(|| {
+            let current = db
+                .get_mod(mod_db_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let files = db.get_files_for_mod(mod_db_id)?;
+            Ok(crate::ops::metadata_mod(&current, &files))
+        })
+        .map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    let source_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+        .map_err(WebError::from)?
+        .spt_version;
+    let source_layout =
+        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
+    if expected_identity.id != Some(installed.id)
+        || expected_identity.forge_id != installed.forge_mod_id
+        || expected_identity.version != installed.version
+        || expected_identity.source.as_deref() != Some(installed.source.as_str())
+        || expected_identity.source_url != installed.source_url
+    {
+        return Err(WebError::BadRequest(
+            "stale GitHub update: installed mod changed before download".into(),
+        )
+        .into());
+    }
 
     let Some(rel) = github_update(installed).await else {
         set_flash(session, "Already up to date", FlashType::Warning);
@@ -1894,6 +1910,20 @@ async fn update_mod_from_github(
         apply_github_archive_under_svm(&prepared, &dirs, &state_guard.svm, || {
             let _archive_owner = tmp_dir;
             let db_owned = open_writer_database(&state_guard, &dirs)?;
+            let current = db_owned
+                .get_mod(mod_db_id)?
+                .ok_or_else(|| anyhow::anyhow!("stale GitHub update: mod was removed"))?;
+            let files = db_owned.get_files_for_mod(mod_db_id)?;
+            anyhow::ensure!(
+                crate::ops::metadata_mod(&current, &files) == expected_identity,
+                "stale GitHub update: mod owner or file claims changed during download"
+            );
+            anyhow::ensure!(
+                crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version
+                    == source_spt_version
+                    && crate::spt::layout::detect_layout(&dirs.spt_server)? == source_layout,
+                "stale GitHub update: SPT version or runtime layout changed during download"
+            );
             crate::ops::update_mod_from_archive(
                 &prepared,
                 &db_owned,
@@ -2014,11 +2044,34 @@ pub async fn update_mod(
     let state_clone = state.clone();
     let parent_identity = {
         let db = db.lock();
-        let files = db
-            .get_files_for_mod(installed.id)
-            .map_err(anyhow::Error::from);
-        files.map(|files| crate::ops::metadata_mod(&installed, &files))
+        db.read_snapshot(|| {
+            let current = db
+                .get_mod(installed.id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let files = db.get_files_for_mod(installed.id)?;
+            Ok(crate::ops::metadata_mod(&current, &files))
+        })
+        .map_err(anyhow::Error::from)
     };
+    let initial_identity = parent_identity
+        .as_ref()
+        .map_err(|e| WebError::from(anyhow::anyhow!("failed to capture update owner: {e:#}")))?;
+    if initial_identity.id != Some(installed.id)
+        || initial_identity.forge_id != installed.forge_mod_id
+        || initial_identity.version != installed.version
+        || initial_identity.source.as_deref() != Some(installed.source.as_str())
+        || initial_identity.source_url != installed.source_url
+    {
+        return Err(WebError::BadRequest(
+            "stale update: installed mod changed before download".into(),
+        )
+        .into());
+    }
+    let source_spt_version = crate::spt::detect::read_spt_version(&dirs.spt_server)
+        .map_err(WebError::from)?
+        .spt_version;
+    let source_layout =
+        crate::spt::layout::detect_layout(&dirs.spt_server).map_err(WebError::from)?;
 
     tokio::spawn(async move {
         let result = async {
@@ -2056,7 +2109,9 @@ pub async fn update_mod(
             }
             let current_spt = crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version;
             let current_layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-            anyhow::ensure!(current_spt == dependency_plan.spt_version
+            anyhow::ensure!(current_spt == source_spt_version
+                && current_spt == dependency_plan.spt_version
+                && current_layout == source_layout
                 && current_layout == dependency_plan.layout,
                 "stale update: SPT version or runtime layout changed during download; retry the update");
             let (dep_db_ids, dep_nodes) = crate::ops::apply_prefetched_web_update_dependencies(
@@ -2314,6 +2369,29 @@ pub async fn update_all_mods(
         return Err(WebError::Forbidden.into());
     }
     let installed = list_installed_mods(state.db.clone()).await?;
+    let initial_claims = {
+        let db = state.db.clone();
+        web::block(move || {
+            let db = db.lock();
+            db.read_snapshot(|| {
+                let mut claims = std::collections::HashMap::new();
+                for owner in db.list_mods()? {
+                    let files = db.get_files_for_mod(owner.id)?;
+                    claims.insert(owner.id, crate::ops::metadata_mod(&owner, &files));
+                }
+                Ok(claims)
+            })
+            .map_err(anyhow::Error::from)
+        })
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?
+    };
+    let initial_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+        .map_err(WebError::from)?
+        .spt_version;
+    let initial_layout =
+        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
     let installed: Vec<InstalledMod> = if state.config_cloned().update_disabled_mods {
         installed
     } else {
@@ -2426,6 +2504,7 @@ pub async fn update_all_mods(
     let db = state.db.clone();
     let config = state.config_cloned();
     let installed = installed.clone();
+    let initial_claims = Arc::new(initial_claims);
     let update_cache = state.update_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
@@ -2450,6 +2529,26 @@ pub async fn update_all_mods(
                 None => continue,
             };
             let mod_db_id = mod_db.id;
+            let Some(expected_owner) = initial_claims.get(&mod_db_id) else {
+                tracing::error!(mod_db_id, "missing pre-download update claim");
+                continue;
+            };
+            if expected_owner.forge_id != mod_db.forge_mod_id
+                || expected_owner.version != mod_db.version
+                || expected_owner.name != mod_db.name
+                || expected_owner.slug != mod_db.slug
+                || expected_owner.guid != mod_db.guid
+                || expected_owner.disabled != mod_db.disabled
+                || expected_owner.group_id != mod_db.group_id
+                || expected_owner.source.as_deref() != Some(mod_db.source.as_str())
+                || expected_owner.source_url != mod_db.source_url
+            {
+                tracing::error!(
+                    mod_db_id,
+                    "stale update: update result no longer matches installed owner"
+                );
+                continue;
+            }
 
             let result = async {
                 tasks.update_message(
@@ -2480,6 +2579,31 @@ pub async fn update_all_mods(
                 .await??;
 
                 let prepared = prepare_runtime_update(&state_clone).await?;
+                let db_check = db.clone();
+                let expected = initial_claims
+                    .get(&mod_db_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing pre-download owner claim"))?;
+                actix_web::web::block(move || {
+                    let db = db_check.lock();
+                    let current = db.get_mod(mod_db_id)?.ok_or_else(|| {
+                        anyhow::anyhow!("stale update: mod was removed during download")
+                    })?;
+                    let files = db.get_files_for_mod(mod_db_id)?;
+                    anyhow::ensure!(
+                        crate::ops::metadata_mod(&current, &files) == expected,
+                        "stale update: mod owner or file claims changed during download"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                let current_spt =
+                    crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version;
+                let current_layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
+                anyhow::ensure!(
+                    current_spt == initial_spt_version && current_layout == initial_layout,
+                    "stale update: SPT version or runtime layout changed during download"
+                );
                 crate::ops::apply_mod_update_owned_stage(
                     prepared,
                     db.clone(),
@@ -3126,6 +3250,45 @@ pub async fn update_addon(
         }
     };
 
+    let claim_db = state.db.clone();
+    let (addon_identity, parent_identity) = web::block(move || {
+        let db = claim_db.lock();
+        db.read_snapshot(|| {
+            let current_addon = db
+                .get_addon(addon_db_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let addon_files = db.get_files_for_addon(addon_db_id)?;
+            let parent = db
+                .get_mod(current_addon.parent_mod_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let parent_files = db.get_files_for_mod(parent.id)?;
+            Ok((
+                crate::ops::metadata_addon(&current_addon, &addon_files),
+                crate::ops::metadata_mod(&parent, &parent_files),
+            ))
+        })
+        .map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    let source_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+        .map_err(WebError::from)?
+        .spt_version;
+    let source_layout =
+        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
+    if addon_identity.id != Some(addon.id)
+        || addon_identity.forge_id != Some(addon.forge_addon_id)
+        || addon_identity.version != addon.version
+        || addon_identity.parent_mod_id != Some(addon.parent_mod_id)
+        || addon_identity.mod_version_constraint != addon.mod_version_constraint
+    {
+        return Err(WebError::BadRequest(
+            "stale addon update: owner changed before version lookup".into(),
+        )
+        .into());
+    }
+
     // Look up parent mod's forge_mod_id for staging
     let parent_mod_db_id = addon.parent_mod_id;
     let parent_forge_mod_id_opt = {
@@ -3148,6 +3311,12 @@ pub async fn update_addon(
                 .finish());
         }
     };
+    if parent_identity.forge_id != Some(parent_forge_mod_id) {
+        return Err(WebError::BadRequest(
+            "stale addon update: parent identity changed before version lookup".into(),
+        )
+        .into());
+    }
 
     // Fetch latest version
     let versions = match state.forge.get_addon_versions(addon.forge_addon_id).await {
@@ -3261,6 +3430,32 @@ pub async fn update_addon(
             .await??;
 
             let prepared = prepare_runtime_update(&state_clone).await?;
+            let db_check = db.clone();
+            let expected_addon = addon_identity.clone();
+            let expected_parent = parent_identity.clone();
+            actix_web::web::block(move || {
+                let db = db_check.lock();
+                let current_addon = db.get_addon(addon_db_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("stale addon update: addon was removed during download")
+                })?;
+                let addon_files = db.get_files_for_addon(addon_db_id)?;
+                let current_parent = db.get_mod(current_addon.parent_mod_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("stale addon update: parent was removed during download")
+                })?;
+                let parent_files = db.get_files_for_mod(current_parent.id)?;
+                anyhow::ensure!(
+                    crate::ops::metadata_addon(&current_addon, &addon_files) == expected_addon
+                        && crate::ops::metadata_mod(&current_parent, &parent_files) == expected_parent,
+                    "stale addon update: addon, parent, constraint, or file claims changed during download"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            anyhow::ensure!(
+                crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version == source_spt_version
+                    && crate::spt::layout::detect_layout(&dirs.spt_server)? == source_layout,
+                "stale addon update: SPT version or runtime layout changed during download"
+            );
             crate::ops::apply_addon_update_owned_stage(
                 prepared,
                 db,
