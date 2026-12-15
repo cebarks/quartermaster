@@ -55,6 +55,8 @@ async fn check(ctx: &CliContext) -> Result<()> {
 }
 
 async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
+    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+    transition.validate(&ctx.dirs)?;
     let installed = &ctx.spt_info.spt_version;
     let latest = releases::get_latest_release().await?;
 

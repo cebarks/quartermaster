@@ -310,6 +310,7 @@ async fn trigger_install_for_request(
         let dirs = Arc::clone(&state.dirs);
         let db = state.db.clone();
         let db_edges = db.clone();
+        let container_mgr = state.container_mgr.clone();
         let version = version.clone();
         let mod_name = request.mod_name.clone();
         let mod_slug = request.mod_slug.clone();
@@ -325,6 +326,7 @@ async fn trigger_install_for_request(
                     &db,
                     &dirs,
                     &config,
+                    container_mgr.as_deref(),
                     forge_mod_id,
                     &version,
                 )
@@ -337,6 +339,7 @@ async fn trigger_install_for_request(
                     &db,
                     &dirs,
                     &config,
+                    container_mgr.as_deref(),
                     forge_mod_id,
                     &mod_name,
                     mod_slug.as_deref(),
@@ -344,8 +347,19 @@ async fn trigger_install_for_request(
                 )
                 .await?;
 
-                // Record dependency edges from full tree
-                crate::ops::record_dep_edges_from_tree(&db_edges, db_id, &dep_nodes);
+                // Record dependency edges under the installation transition lease.
+                let guard = crate::server_transition::acquire(&dirs).await?;
+                let prepared = crate::server_transition::prepare_update(
+                    guard,
+                    &config,
+                    &dirs,
+                    container_mgr.as_deref(),
+                    None,
+                )
+                .await?;
+                crate::ops::record_dep_edges_from_tree_prepared(
+                    &prepared, &db_edges, &dirs, db_id, &dep_nodes,
+                )?;
 
                 state_clone.regenerate_convoy();
 

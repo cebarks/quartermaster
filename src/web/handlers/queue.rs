@@ -350,6 +350,7 @@ pub(super) async fn drain_under_transition(
                         "{}: completed but queue entry not removed: {}",
                         op.mod_name, e
                     ));
+                    break;
                 }
 
                 // Transition linked request on install
@@ -396,6 +397,7 @@ pub(super) async fn drain_under_transition(
                     "queue apply failed"
                 );
                 failures.push(format!("{}: {e:#}", op.mod_name));
+                break;
             }
         }
     }
@@ -452,7 +454,7 @@ pub(super) async fn apply_install(
 
     let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let mod_name = op.mod_name.clone();
@@ -462,21 +464,27 @@ pub(super) async fn apply_install(
     let installed_db_id = web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        crate::ops::install_mod_from_archive(&crate::ops::InstallRequest {
-            db: &db,
-            dirs: &dirs,
-            config: &config,
-            forge_mod_id,
-            version_id,
-            name: &mod_name,
-            slug: None,
-            version: &version_str,
-            archive_path: &archive_owned,
-            source,
-            source_url: source_url.as_deref(),
-            guid: None,
-        })
+        let db = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        crate::ops::install_mod_from_archive_prepared(
+            &prepared,
+            &crate::ops::InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id,
+                version_id,
+                name: &mod_name,
+                slug: None,
+                version: &version_str,
+                archive_path: &archive_owned,
+                source,
+                source_url: source_url.as_deref(),
+                guid: None,
+            },
+        )
     })
     .await??;
 
@@ -541,7 +549,7 @@ pub(super) async fn apply_update(
     let version_str = crate::queue::extract_version_from_metadata(op.metadata.as_deref())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let archive_owned = archive.to_path_buf();
@@ -549,13 +557,16 @@ pub(super) async fn apply_update(
     web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let installed = db
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        let installed = db_owned
             .get_mod_by_forge_id(forge_mod_id)?
             .ok_or_else(|| anyhow::anyhow!("mod not found for forge_id {forge_mod_id}"))?;
         crate::ops::update_mod_from_archive(
             &prepared,
-            &db,
+            &db_owned,
             &dirs,
             &config,
             installed.id,
@@ -583,31 +594,28 @@ pub(super) async fn apply_remove(
     let forge_mod_id = op
         .forge_mod_id
         .expect("mod operation must have forge_mod_id");
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
 
     web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let installed = db
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        let installed = db_owned
             .get_mod_by_forge_id(forge_mod_id)?
             .ok_or_else(|| anyhow::anyhow!("mod not found for forge_id {forge_mod_id}"))?;
 
         // Collect and remove reverse dependencies (same as CLI drain_all)
-        let reverse_deps = crate::ops::collect_all_reverse_deps(&db, installed.id)?;
+        let reverse_deps = crate::ops::collect_all_reverse_deps(&db_owned, installed.id)?;
         for dep in reverse_deps.iter().rev() {
-            crate::ops::remove_mod_by_id(prepared.transition_guard(), &db, &dirs, &config, dep.id)?;
+            crate::ops::remove_mod_by_id(&prepared, &db_owned, &dirs, &config, dep.id)?;
         }
 
-        crate::ops::remove_mod_by_id(
-            prepared.transition_guard(),
-            &db,
-            &dirs,
-            &config,
-            installed.id,
-        )
+        crate::ops::remove_mod_by_id(&prepared, &db_owned, &dirs, &config, installed.id)
     })
     .await??;
 
@@ -677,7 +685,7 @@ async fn apply_addon_install(
         parent_mod.id
     };
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let addon_name = op.mod_name.clone();
@@ -686,9 +694,12 @@ async fn apply_addon_install(
     web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
         let req = crate::ops::InstallAddonRequest {
-            db: &db,
+            db: &db_owned,
             dirs: &dirs,
             config: &config,
             forge_addon_id: Some(forge_addon_id),
@@ -702,7 +713,7 @@ async fn apply_addon_install(
             source: crate::ops::ModSource::Forge,
             source_url: None,
         };
-        crate::ops::install_addon_from_archive(&req)?;
+        crate::ops::install_addon_from_archive_prepared(&prepared, &req)?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;
@@ -751,7 +762,7 @@ async fn apply_addon_update(
         .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
         .and_then(|v| v.get("mod_version_constraint")?.as_str().map(String::from));
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let archive_owned = archive.to_path_buf();
@@ -759,10 +770,13 @@ async fn apply_addon_update(
     web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
         crate::ops::update_addon_from_archive(
             &prepared,
-            &db,
+            &db_owned,
             &dirs,
             &config,
             addon_db_id,
@@ -786,18 +800,21 @@ async fn apply_addon_remove(
         .forge_addon_id
         .ok_or_else(|| anyhow::anyhow!("addon operation missing forge_addon_id"))?;
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
 
     web::block(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        let addon = db
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        let addon = db_owned
             .get_addon_by_forge_id(forge_addon_id)?
             .ok_or_else(|| anyhow::anyhow!("addon not found for forge_id {forge_addon_id}"))?;
-        crate::ops::remove_addon_by_id(prepared.transition_guard(), &db, &dirs, &config, addon.id)
+        crate::ops::remove_addon_by_id(&prepared, &db_owned, &dirs, &config, addon.id)
     })
     .await??;
 

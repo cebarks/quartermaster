@@ -1,5 +1,8 @@
 //! Private, additive headless payload preparation. Receipts prove verification,
 //! never grant deletion or overwrite authority over an unowned client file.
+mod declarations;
+pub(crate) mod inventory;
+
 use crate::{
     dirs::QumaDirs,
     headless::exclusions::{PolicySnapshot, PreparationGuard},
@@ -298,7 +301,7 @@ struct FileDigests {
 #[derive(Debug, Clone)]
 pub struct PreparationInventory {
     pub(crate) files: BTreeMap<PathBuf, PublishedFile>,
-    identity: String,
+    pub(crate) identity: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -309,6 +312,66 @@ pub struct PreparationReport {
     pub source_bytes_read: u64,
     pub destination_bytes_read: u64,
     pub cached: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationDiagnosis>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PublicationDiagnosis {
+    pub complete: bool,
+    pub launch_eligible: bool,
+    pub missing_keys: Vec<String>,
+    pub unavailable: Vec<String>,
+    pub boot_verified: bool,
+    pub loaded_mods: usize,
+    pub tracked_owners: usize,
+    pub live_reads: usize,
+    pub bundles: usize,
+    pub defaults: usize,
+    pub payloads: usize,
+    pub expected_absences: usize,
+    pub verified_witnesses: usize,
+}
+
+impl From<&inventory::Observation> for PublicationDiagnosis {
+    fn from(observation: &inventory::Observation) -> Self {
+        Self {
+            complete: observation.complete,
+            launch_eligible: observation.launch_eligible,
+            missing_keys: observation.missing_keys.clone(),
+            unavailable: observation.unavailable.clone(),
+            boot_verified: !observation.boot.id.is_empty()
+                && !observation.boot.started_at.is_empty(),
+            loaded_mods: observation.loaded.len(),
+            tracked_owners: observation.facts.owners.len(),
+            live_reads: observation.responses.len(),
+            bundles: observation.declarations.len(),
+            defaults: observation.defaults.len(),
+            payloads: observation
+                .roles
+                .values()
+                .filter(|role| {
+                    matches!(
+                        role,
+                        inventory::Role::Plugin
+                            | inventory::Role::Patcher
+                            | inventory::Role::Managed
+                    )
+                })
+                .count(),
+            expected_absences: observation
+                .availability
+                .values()
+                .filter(|availability| {
+                    matches!(
+                        availability,
+                        inventory::Availability::Exclude | inventory::Availability::Removed
+                    )
+                })
+                .count(),
+            verified_witnesses: observation.witnesses.len(),
+        }
+    }
 }
 
 impl PreparationReport {

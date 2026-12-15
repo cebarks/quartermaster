@@ -103,6 +103,10 @@ impl PreparedUpdate {
     pub(crate) fn transition_guard(&self) -> &TransitionGuard {
         &self.guard
     }
+
+    pub(crate) fn retained_transition(&self) -> Arc<TransitionGuard> {
+        Arc::clone(&self.guard)
+    }
 }
 
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.
@@ -331,7 +335,7 @@ mod tests {
             staging.path().into(),
             vec![crate::spt::mods::ExtractedFile {
                 path: path.into(),
-                hash: "new-hash".into(),
+                hash: crate::spt::mods::compute_hash_public(b"new"),
                 size: 3,
             }],
             id,

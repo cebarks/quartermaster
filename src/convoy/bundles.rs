@@ -71,6 +71,16 @@ fn verified_bundle_manifest(
     Ok((declaration.manifest, actual, bytes.len() as i64))
 }
 
+pub(super) fn declared_bundle_keys(file: &mut File) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let (entries, _, _) = verified_bundle_manifest(file, None, false)?;
+    Ok(entries
+        .context("bundle declaration has no manifest list")?
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect())
+}
+
 pub(super) fn bundle_cache_path(runtime: &str, key: &str) -> String {
     format!("{runtime}/user/cache/bundles/{key}")
 }

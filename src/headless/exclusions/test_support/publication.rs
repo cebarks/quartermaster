@@ -427,6 +427,8 @@ pub(crate) struct OwnedManifest {
     pub(crate) unavailable_mod_probes: Arc<AtomicUsize>,
     body: Arc<Mutex<&'static str>>,
     second_body: Arc<Mutex<Option<&'static str>>>,
+    first_action: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    loaded_body: Arc<Mutex<&'static str>>,
     requests: Arc<AtomicUsize>,
     served: Arc<Mutex<Vec<(String, usize)>>>,
     stop: Arc<AtomicBool>,
@@ -468,6 +470,10 @@ impl OwnedManifest {
         let (response, count, ending) = (body.clone(), requests.clone(), stop.clone());
         let observed = served.clone();
         let second_response = second_body.clone();
+        let first_action = Arc::new(Mutex::new(None::<Box<dyn FnOnce() + Send>>));
+        let on_first = first_action.clone();
+        let loaded_body = Arc::new(Mutex::new(r#"{"Response":{}}"#));
+        let loaded_response = loaded_body.clone();
         let unavailable_mod_probes = Arc::new(AtomicUsize::new(0));
         let denied = unavailable_mod_probes.clone();
         let barrier_root = readiness
@@ -524,7 +530,7 @@ impl OwnedManifest {
                         if !ready {
                             denied.fetch_add(1, Ordering::SeqCst);
                         }
-                        Some((ready, r#"{"Response":{}}"#))
+                        Some((ready, *loaded_response.lock().unwrap()))
                     } else if request.starts_with(b"GET /fika/headless/get ") {
                         Some((true, r#"{"headlesses":{}}"#))
                     } else {
@@ -539,6 +545,11 @@ impl OwnedManifest {
                 }
                 if request.starts_with(b"GET /singleplayer/bundles ") {
                     let ordinal = count.fetch_add(1, Ordering::SeqCst);
+                    if ordinal == 0 {
+                        if let Some(action) = on_first.lock().unwrap().take() {
+                            action();
+                        }
+                    }
                     barrier("prestart-manifest");
                     let body = if cold_root
                         .as_ref()
@@ -574,6 +585,8 @@ impl OwnedManifest {
             unavailable_mod_probes,
             body,
             second_body,
+            first_action,
+            loaded_body,
             requests,
             served,
             stop,
@@ -583,6 +596,14 @@ impl OwnedManifest {
     pub(crate) fn set_body(&self, body: &'static str) {
         *self.body.lock().unwrap() = body;
         *self.second_body.lock().unwrap() = None;
+    }
+
+    pub(crate) fn set_first_action(&self, action: impl FnOnce() + Send + 'static) {
+        *self.first_action.lock().unwrap() = Some(Box::new(action));
+    }
+
+    pub(crate) fn loaded_body_handle(&self) -> Arc<Mutex<&'static str>> {
+        self.loaded_body.clone()
     }
 
     pub(crate) fn set_second_body(&self, body: &'static str) {

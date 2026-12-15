@@ -114,8 +114,9 @@ pub async fn drain_all_under_transition(
                     let mod_version_constraint =
                         metadata_str(op.metadata.as_deref(), "mod_version_constraint");
 
-                    if let Err(e) =
-                        crate::ops::install_addon_from_archive(&crate::ops::InstallAddonRequest {
+                    if let Err(e) = crate::ops::install_addon_from_archive_prepared(
+                        &prepared,
+                        &crate::ops::InstallAddonRequest {
                             db: &ctx.db,
                             dirs: &ctx.dirs,
                             config: &ctx.config,
@@ -129,8 +130,8 @@ pub async fn drain_all_under_transition(
                             archive_path: archive,
                             source: crate::ops::ModSource::Forge,
                             source_url: None,
-                        })
-                    {
+                        },
+                    ) {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(
@@ -200,7 +201,7 @@ pub async fn drain_all_under_transition(
                 crate::db::users::QueueAction::Remove => {
                     if let Some(installed) = ctx.db.get_addon_by_forge_id(forge_addon_id)? {
                         if let Err(e) = crate::ops::remove_addon_by_id(
-                            prepared.transition_guard(),
+                            &prepared,
                             &ctx.db,
                             &ctx.dirs,
                             &ctx.config,
@@ -267,7 +268,8 @@ pub async fn drain_all_under_transition(
                     .unwrap_or(crate::ops::ModSource::Forge);
                 let queued_for = crate::queue::extract_queued_for(op.metadata.as_deref());
 
-                let installed_db_id = match crate::ops::install_mod_from_archive(
+                let installed_db_id = match crate::ops::install_mod_from_archive_prepared(
+                    &prepared,
                     &crate::ops::InstallRequest {
                         db: &ctx.db,
                         dirs: &ctx.dirs,
@@ -334,11 +336,9 @@ pub async fn drain_all_under_transition(
                             reverse_deps.iter().map(|m| m.name.as_str()).collect();
                         println!("    Also removing dependents: {}", names.join(", "));
                         for dep in reverse_deps.iter().rev() {
-                            if let Err(e) = crate::cli::remove::remove_single_mod(
-                                prepared.transition_guard(),
-                                dep,
-                                ctx,
-                            ) {
+                            if let Err(e) =
+                                crate::cli::remove::remove_single_mod(&prepared, dep, ctx)
+                            {
                                 let remaining = pending.len() - applied - 1;
                                 eprintln!("\n  Error: {e:#}");
                                 eprintln!(
@@ -348,11 +348,9 @@ pub async fn drain_all_under_transition(
                             }
                         }
                     }
-                    if let Err(e) = crate::cli::remove::remove_single_mod(
-                        prepared.transition_guard(),
-                        &installed,
-                        ctx,
-                    ) {
+                    if let Err(e) =
+                        crate::cli::remove::remove_single_mod(&prepared, &installed, ctx)
+                    {
                         let remaining = pending.len() - applied - 1;
                         eprintln!("\n  Error: {e:#}");
                         eprintln!(

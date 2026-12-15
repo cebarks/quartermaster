@@ -881,6 +881,60 @@ pub async fn check_preparation_client(
     Ok(report)
 }
 
+/// Full read-only diagnostic uses publication-wide evidence, not the legacy
+/// per-client manifest inventory. Actual start/preparation adapters are unchanged.
+pub(crate) async fn check_publication_client(
+    src: &crate::headless::provisioning::inventory::Source<'_>,
+    client: u32,
+) -> Result<crate::headless::provisioning::PreparationReport> {
+    check_publication_client_with_prior(src, client, None).await
+}
+
+pub(crate) async fn check_publication_client_with_prior(
+    src: &crate::headless::provisioning::inventory::Source<'_>,
+    client: u32,
+    prior: Option<&crate::headless::publication::PriorCertification>,
+) -> Result<crate::headless::provisioning::PreparationReport> {
+    use crate::headless::provisioning::{check_private_client, inventory, VerificationMode};
+    let before = inspect_check_client(src.manager, src.dirs, client).await?;
+    if !before.running && before != inspect_stopped_client(src.manager, src.dirs, client).await? {
+        bail!("headless context changed before full publication check");
+    }
+    let generation = super::reconcile::diagnostic_generation(src.dirs, client)?;
+    let (before_state, facts, dirty) =
+        crate::headless::publication::diagnostic_snapshot(src.db, prior)?;
+    if let Some(reason) = dirty {
+        return Ok(crate::headless::provisioning::PreparationReport {
+            publication: Some(crate::headless::provisioning::PublicationDiagnosis {
+                unavailable: vec![reason],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let policy = facts.policy()?;
+    let observation = inventory::observe(src, facts).await?;
+    let diagnosis = crate::headless::publication::diagnostic_verdict_with_prior(
+        src,
+        &before_state,
+        &observation,
+        prior,
+    )?;
+    let inventory = observation.diagnostic_inventory();
+    let dirs = src.dirs.clone();
+    let mut report = tokio::task::spawn_blocking(move || {
+        check_private_client(&dirs, &policy, client, &inventory, VerificationMode::Full)
+    })
+    .await??;
+    if before != inspect_check_client(src.manager, src.dirs, client).await?
+        || generation != super::reconcile::diagnostic_generation(src.dirs, client)?
+    {
+        bail!("headless context changed during full publication check");
+    }
+    report.publication = Some(diagnosis);
+    Ok(report)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

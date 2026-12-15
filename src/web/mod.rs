@@ -949,6 +949,9 @@ pub fn configure_app(
 }
 
 fn startup_file_work_needed(db: &crate::db::Database) -> Result<bool> {
+    if db.publication_work_needed()? {
+        return Ok(true);
+    }
     if !db.list_pending_updates()?.is_empty() {
         return Ok(true);
     }
@@ -1021,11 +1024,22 @@ pub(crate) async fn repair_mod_files_under_transition(
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db = db.lock();
-        crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
-            .context("startup disabled-file migration failed")?;
-        crate::ops::recover_pending_updates(&prepared, &db, &dirs)
+        let db_handle = db;
+        crate::ops::recover_pending_updates_shared(&prepared, db_handle.clone(), &dirs)
             .context("startup pending-update recovery failed")?;
+        let publication_ids = {
+            let db = db_handle.lock();
+            db.list_publication_intent_ids()?
+        };
+        for id in publication_ids {
+            crate::headless::publication::recover_write(&dirs, &db_handle, &prepared, &id)
+                .with_context(|| format!("startup publication recovery failed for {id}"))?;
+        }
+        {
+            let db = db_handle.lock();
+            crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
+                .context("startup disabled-file migration failed")?;
+        }
         // No staging sweep: transition ownership does not cover other downloads.
         Ok(())
     })
@@ -1288,6 +1302,29 @@ mod startup_tests {
     }
 
     #[tokio::test]
+    async fn startup_rechecks_work_that_arrived_after_initial_no_work_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+        let db = crate::db::Database::open_in_memory().unwrap();
+        assert!(!super::startup_file_work_needed(&db).unwrap());
+        db.insert_pending_update(404, 2, "2", "[]", "[]").unwrap();
+        let _transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        assert!(super::startup_file_work_needed(&db).unwrap());
+    }
+
+    #[test]
+    fn startup_work_probe_detects_orphan_active_publication_without_journal() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE headless_publication SET active_id = 'orphan', active_kind = 'source' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        assert!(super::startup_file_work_needed(&db).unwrap());
+    }
+
+    #[tokio::test]
     async fn startup_without_work_does_not_prepare_or_sweep_live_downloads() {
         let root = tempfile::tempdir().unwrap();
         let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
@@ -1502,7 +1539,9 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     // db is already Arc<Mutex<Database>> from serve.rs
     let db_arc = db;
 
-    prepare_mod_files_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref()).await?;
+    let startup_prepared =
+        prepare_mod_files_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref())
+            .await?;
 
     // Remove orphaned queued archives (no matching pending operation)
     crate::queue::sweep_orphaned_archives(&dirs, &db_arc.lock());
@@ -1564,13 +1603,68 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     };
 
     // Migrate the source inventory before the publisher takes its first snapshot.
-    if let Err(e) = crate::convoy::migrate::migrate_modsync_to_convoy(
-        &config_handle.read(),
-        &db_arc.lock(),
-        &dirs.spt_server,
-    ) {
-        tracing::error!("failed to migrate modsync groups to convoy: {e}");
+    // This is a guarded producer mutation; failures abort startup rather than
+    // allowing the first consumer to observe a partially imported source.
+    let config_snapshot = config_handle.read().clone();
+    if let Some(prepared) = startup_prepared.as_ref() {
+        let prepared = prepared.clone();
+        let dirs_for_import = dirs.clone();
+        let db_for_import = db_arc.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.validate(&dirs_for_import)?;
+            let db = db_for_import.lock();
+            crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
+                &config_snapshot,
+                &db,
+                &dirs_for_import.spt_server,
+                prepared.transition_guard(),
+            )
+        })
+        .await??;
+    } else {
+        let guard = crate::server_transition::acquire(&dirs).await?;
+        let probe = db_arc.clone();
+        let work_arrived =
+            tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await??;
+        if work_arrived {
+            let prepared = crate::server_transition::prepare_update(
+                guard,
+                &config_snapshot,
+                &dirs,
+                container_mgr.as_deref(),
+                None,
+            )
+            .await?;
+            repair_mod_files_under_transition(db_arc.clone(), &dirs, prepared.clone()).await?;
+            let dirs_for_import = dirs.clone();
+            let db_for_import = db_arc.clone();
+            tokio::task::spawn_blocking(move || {
+                prepared.validate(&dirs_for_import)?;
+                let db = db_for_import.lock();
+                crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
+                    &config_snapshot,
+                    &db,
+                    &dirs_for_import.spt_server,
+                    prepared.transition_guard(),
+                )
+            })
+            .await??;
+        } else {
+            let dirs_for_import = dirs.clone();
+            let db_for_import = db_arc.clone();
+            tokio::task::spawn_blocking(move || {
+                let db = db_for_import.lock();
+                crate::convoy::migrate::migrate_modsync_to_convoy_under_transition(
+                    &config_snapshot,
+                    &db,
+                    &dirs_for_import.spt_server,
+                    &guard,
+                )
+            })
+            .await??;
+        }
     }
+    drop(startup_prepared);
     let convoy_publisher = web::Data::new(crate::convoy::publisher::Publisher::start(
         dirs.clone(),
         config_handle.clone(),

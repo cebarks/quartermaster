@@ -35,6 +35,14 @@ fn is_infrastructure_mod(forge_mod_id: i64) -> bool {
     INFRASTRUCTURE_FORGE_IDS.contains(&forge_mod_id)
 }
 
+fn open_writer_database(
+    state: &AppState,
+    dirs: &crate::dirs::QumaDirs,
+) -> anyhow::Result<crate::db::Database> {
+    let original = state.db.lock();
+    Ok(original.open_worker_from(&dirs.db_path())?)
+}
+
 fn parse_mod_list_query(query: &ModListQuery) -> ModListFilter {
     let search = query
         .q
@@ -1351,6 +1359,7 @@ async fn install_mod_from_url(
     let dirs = Arc::clone(&state.dirs);
     let db = state.db.clone();
     let config = state.config_cloned();
+    let container_mgr = state.container_mgr.clone();
     let url_owned = url.to_string();
     let mod_name_task = mod_name.clone();
     let update_cache = state.update_cache.clone();
@@ -1377,6 +1386,7 @@ async fn install_mod_from_url(
             &db,
             &dirs,
             &config,
+            container_mgr.as_deref(),
             &url_owned,
             &mod_name_task,
         )
@@ -1657,6 +1667,7 @@ pub async fn install_mod(
     let db = state.db.clone();
     let db_edges = db.clone();
     let config = state.config_cloned();
+    let container_mgr = state.container_mgr.clone();
     let version = version.clone();
     let mod_name = mod_info.name.clone();
     let mod_slug = mod_info.slug.clone();
@@ -1667,9 +1678,16 @@ pub async fn install_mod(
     tokio::spawn(async move {
         let result = async {
             // Install dependencies first
-            let (_dep_db_ids, dep_nodes) =
-                crate::ops::resolve_and_install_deps(&forge, &db, &dirs, &config, mod_id, &version)
-                    .await?;
+            let (_dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps(
+                &forge,
+                &db,
+                &dirs,
+                &config,
+                container_mgr.as_deref(),
+                mod_id,
+                &version,
+            )
+            .await?;
 
             tasks.update_message(task_id, format!("Downloading {mod_name}…"));
 
@@ -1678,6 +1696,7 @@ pub async fn install_mod(
                 &db,
                 &dirs,
                 &config,
+                container_mgr.as_deref(),
                 mod_id,
                 &mod_name,
                 mod_slug.as_deref(),
@@ -1685,8 +1704,11 @@ pub async fn install_mod(
             )
             .await?;
 
-            // Record dependency edges from full tree
-            crate::ops::record_dep_edges_from_tree(&db_edges, db_id, &dep_nodes);
+            // Record dependency edges under the installation transition lease.
+            let prepared = prepare_runtime_update(&state_clone).await?;
+            crate::ops::record_dep_edges_from_tree_prepared(
+                &prepared, &db_edges, &dirs, db_id, &dep_nodes,
+            )?;
 
             // Regenerate convoy catalog if enabled
             state_clone.regenerate_convoy();
@@ -1860,7 +1882,6 @@ async fn update_mod_from_github(
         .await
         .map_err(WebError::from)?;
 
-    let db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
     let version = rel.version.clone();
@@ -1872,10 +1893,10 @@ async fn update_mod_from_github(
     web::block(move || {
         apply_github_archive_under_svm(&prepared, &dirs, &state_guard.svm, || {
             let _archive_owner = tmp_dir;
-            let db = db.lock();
+            let db_owned = open_writer_database(&state_guard, &dirs)?;
             crate::ops::update_mod_from_archive(
                 &prepared,
-                &db,
+                &db_owned,
                 &dirs,
                 &config,
                 mod_db_id,
@@ -1991,50 +2012,83 @@ pub async fn update_mod(
     let update_cache = state.update_cache.clone();
     let integrity_cache = state.integrity_cache.clone();
     let state_clone = state.clone();
+    let parent_identity = {
+        let db = db.lock();
+        let files = db
+            .get_files_for_mod(installed.id)
+            .map_err(anyhow::Error::from);
+        files.map(|files| crate::ops::metadata_mod(&installed, &files))
+    };
 
     tokio::spawn(async move {
         let result = async {
+            let parent_identity = parent_identity?;
+            tasks.update_message(task_id, "Downloading dependencies…".to_string());
+            let dependency_plan = crate::ops::prefetch_web_update_dependencies(
+                &forge, &db, &dirs, forge_mod_id, &version,
+            ).await?;
+            let parent_link = version.link.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("version has no download link"));
+            let parent_download = async {
+                let link = parent_link?;
+                let owner = tempfile::tempdir()?;
+                let archive_path = owner.path().join("mod.zip");
+                forge.download_file(link, &archive_path).await?;
+                Ok::<_, anyhow::Error>((owner, archive_path))
+            }.await;
+
+            tasks.update_message(task_id, "Preparing update…".to_string());
             let prepared = prepare_runtime_update(&state_clone).await?;
-            let (dep_db_ids, dep_nodes) = crate::ops::resolve_and_install_deps_for_update(
-                prepared.clone(),
-                &forge,
-                &db,
-                &dirs,
-                &config,
-                forge_mod_id,
-                &version,
-            )
-            .await?;
+            {
+                let db_guard = db.lock();
+                let current = db_guard.get_mod(mod_db_id)?
+                    .ok_or_else(|| anyhow::anyhow!("stale update: installed mod was removed during download"))?;
+                let files = db_guard.get_files_for_mod(mod_db_id)?;
+                let current_identity = crate::ops::metadata_mod(&current, &files);
+                anyhow::ensure!(current_identity == parent_identity
+                    && current.id == installed.id
+                    && current.forge_mod_id == Some(forge_mod_id)
+                    && current.source == installed.source
+                    && current.source_url == installed.source_url
+                    && version.id > 0 && !version.version.is_empty(),
+                    "stale update: installed mod identity changed during download; retry the update");
+                crate::ops::validate_web_update_dependency_state(&db_guard, &dependency_plan)?;
+            }
+            let current_spt = crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version;
+            let current_layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
+            anyhow::ensure!(current_spt == dependency_plan.spt_version
+                && current_layout == dependency_plan.layout,
+                "stale update: SPT version or runtime layout changed during download; retry the update");
+            let (dep_db_ids, dep_nodes) = crate::ops::apply_prefetched_web_update_dependencies(
+                prepared.clone(), dependency_plan, &db, &dirs, &config,
+            ).await?;
 
             let parent_result = async {
-                tasks.update_message(task_id, "Downloading update…".to_string());
-
-                let link = version
-                    .link
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("version has no download link"))?;
-                let tmp_dir = tempfile::tempdir()?;
-                let archive_path = tmp_dir.path().join("mod.zip");
-                forge.download_file(link, &archive_path).await?;
-
+                let (tmp_dir, archive_path) = parent_download?;
                 tasks.update_message(task_id, "Extracting update…".to_string());
 
-                // Extract to staging on the same filesystem so rename() works
-                let staging_dir = crate::ops::staging_tempdir(&dirs)?;
-                let staging_path = staging_dir.path().to_path_buf();
-                let archive = archive_path.clone();
+                // Extract to staging on the same filesystem so rename() works.
+                // Move both owners into the blocking phase; paths alone do not
+                // keep a canceled request's temporary objects alive.
+                let staging = crate::ops::owned_staging_tempdir(&dirs)?;
                 let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-                let extracted = actix_web::web::block(move || {
-                    crate::spt::mods::extract_mod_for_layout(&archive, &staging_path, layout)
+                let (staging, extracted) = actix_web::web::block(move || {
+                    let _archive_owner = tmp_dir;
+                    let extracted = crate::spt::mods::extract_mod_for_layout(
+                        &archive_path,
+                        staging.path(),
+                        layout,
+                    )?;
+                    Ok::<_, anyhow::Error>((staging, extracted))
                 })
                 .await??;
 
-                crate::ops::apply_mod_update(
+                crate::ops::apply_mod_update_owned_stage(
                     prepared.clone(),
                     db.clone(),
                     dirs.as_ref().clone(),
                     config.clone(),
-                    staging_dir.path().to_path_buf(),
+                    staging,
                     extracted,
                     mod_db_id,
                     version.id,
@@ -2042,7 +2096,9 @@ pub async fn update_mod(
                 )
                 .await?;
 
-                crate::ops::record_dep_edges_from_tree(&db, mod_db_id, &dep_nodes);
+                crate::ops::record_dep_edges_from_tree_prepared(
+                    &prepared, &db, &dirs, mod_db_id, &dep_nodes,
+                )?;
 
                 // Regenerate convoy catalog if enabled
                 state_clone.regenerate_convoy();
@@ -2127,20 +2183,28 @@ pub async fn remove_mod(
     }
 
     let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
     let config = state.config_cloned();
 
     let transition = crate::server_transition::acquire(&dirs)
         .await
         .map_err(WebError::from)?;
+    let prepared = crate::server_transition::prepare_update(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+    .map_err(WebError::from)?;
     let state_guard = state.clone();
     tracing::info!(mod_db_id, mod_name = %installed.name, "removing mod");
     web::block(move || {
-        transition.validate(&dirs).map_err(WebError::from)?;
+        prepared.validate(&dirs).map_err(WebError::from)?;
         let _overlay_guard = state_guard.svm.write();
         require_unmounted_overlay(&state_guard)?;
-        let db = db.lock();
-        crate::ops::remove_mod_by_id(&transition, &db, &dirs, &config, mod_db_id)
+        let db_owned = open_writer_database(&state_guard, &dirs).map_err(WebError::from)?;
+        crate::ops::remove_mod_by_id(&prepared, &db_owned, &dirs, &config, mod_db_id)
             .map_err(WebError::from)
     })
     .await
@@ -2182,20 +2246,34 @@ pub async fn toggle_disable(
     .ok_or(WebError::NotFound)?;
 
     let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
     let config = state.config_cloned();
     let was_disabled = installed.disabled;
     let mod_name = installed.name.clone();
     let state_guard = state.clone();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
+    let prepared = crate::server_transition::prepare_update(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+    .map_err(WebError::from)?;
 
     web::block(move || {
+        prepared.validate(&dirs).map_err(WebError::from)?;
         let _overlay_guard = state_guard.svm.write();
         require_unmounted_overlay(&state_guard)?;
-        let db = db.lock();
+        let db_owned = open_writer_database(&state_guard, &dirs).map_err(WebError::from)?;
         if was_disabled {
-            crate::ops::enable_mod(&db, &dirs, &config, mod_db_id)
+            crate::ops::enable_mod_under_transition(&prepared, &db_owned, &dirs, &config, mod_db_id)
         } else {
-            crate::ops::disable_mod(&db, &dirs, &config, mod_db_id)
+            crate::ops::disable_mod_under_transition(
+                &prepared, &db_owned, &dirs, &config, mod_db_id,
+            )
         }
         .map_err(WebError::from)
     })
@@ -2388,22 +2466,26 @@ pub async fn update_all_mods(
                     format!("Extracting {} ({}/{})…", mod_db.name, i + 1, total),
                 );
 
-                let staging_dir = crate::ops::staging_tempdir(&dirs)?;
-                let staging_path = staging_dir.path().to_path_buf();
-                let archive = archive_path.clone();
+                let staging = crate::ops::owned_staging_tempdir(&dirs)?;
                 let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-                let extracted = actix_web::web::block(move || {
-                    crate::spt::mods::extract_mod_for_layout(&archive, &staging_path, layout)
+                let (staging, extracted) = actix_web::web::block(move || {
+                    let _archive_owner = tmp_dir;
+                    let extracted = crate::spt::mods::extract_mod_for_layout(
+                        &archive_path,
+                        staging.path(),
+                        layout,
+                    )?;
+                    Ok::<_, anyhow::Error>((staging, extracted))
                 })
                 .await??;
 
                 let prepared = prepare_runtime_update(&state_clone).await?;
-                crate::ops::apply_mod_update(
+                crate::ops::apply_mod_update_owned_stage(
                     prepared,
                     db.clone(),
                     dirs.as_ref().clone(),
                     config.clone(),
-                    staging_dir.path().to_path_buf(),
+                    staging,
                     extracted,
                     mod_db_id,
                     update.recommended_version.id,
@@ -2935,7 +3017,6 @@ pub async fn install_addon(
     let tasks = state.tasks.clone();
     let forge = state.forge.clone();
     let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
     let config = state.config_cloned();
     let version = version.clone();
     let addon_name = addon_info.name.clone();
@@ -2957,24 +3038,30 @@ pub async fn install_addon(
 
             tasks.update_message(task_id, format!("Extracting {addon_name}…"));
 
-            let db_ref = &db.lock();
-            let req = crate::ops::InstallAddonRequest {
-                db: db_ref,
-                dirs: &dirs,
-                config: &config,
-                forge_addon_id: Some(addon_forge_id),
-                parent_mod_id: parent_mod_db_id,
-                version_id: Some(version.id),
-                name: &addon_name,
-                slug: addon_slug.as_deref(),
-                version: &version.version,
-                mod_version_constraint: version.mod_version_constraint.as_deref(),
-                archive_path: &archive_path,
-                source: crate::ops::ModSource::Forge,
-                source_url: None,
-            };
+            let prepared = prepare_runtime_update(&state_clone).await?;
+            let worker_state = state_clone.clone();
+            web::block(move || {
+                let _archive_owner = tmp_dir;
+                let db_owned = open_writer_database(&worker_state, &dirs)?;
+                let req = crate::ops::InstallAddonRequest {
+                    db: &db_owned,
+                    dirs: &dirs,
+                    config: &config,
+                    forge_addon_id: Some(addon_forge_id),
+                    parent_mod_id: parent_mod_db_id,
+                    version_id: Some(version.id),
+                    name: &addon_name,
+                    slug: addon_slug.as_deref(),
+                    version: &version.version,
+                    mod_version_constraint: version.mod_version_constraint.as_deref(),
+                    archive_path: &archive_path,
+                    source: crate::ops::ModSource::Forge,
+                    source_url: None,
+                };
 
-            crate::ops::install_addon_from_archive(&req)?;
+                crate::ops::install_addon_from_archive_prepared(&prepared, &req)
+            })
+            .await??;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -3160,23 +3247,26 @@ pub async fn update_addon(
 
             tasks.update_message(task_id, format!("Extracting {addon_name} update…"));
 
-            let staging_dir = crate::ops::staging_tempdir(&dirs)?;
-            let staging_path = staging_dir.path().to_path_buf();
-            let archive = archive_path.clone();
-            let staging_path_clone = staging_path.clone();
+            let staging = crate::ops::owned_staging_tempdir(&dirs)?;
             let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-            let extracted = actix_web::web::block(move || {
-                crate::spt::mods::extract_mod_for_layout(&archive, &staging_path_clone, layout)
+            let (staging, extracted) = actix_web::web::block(move || {
+                let _archive_owner = tmp_dir;
+                let extracted = crate::spt::mods::extract_mod_for_layout(
+                    &archive_path,
+                    staging.path(),
+                    layout,
+                )?;
+                Ok::<_, anyhow::Error>((staging, extracted))
             })
             .await??;
 
             let prepared = prepare_runtime_update(&state_clone).await?;
-            crate::ops::apply_addon_update(
+            crate::ops::apply_addon_update_owned_stage(
                 prepared,
                 db,
                 dirs.as_ref().clone(),
                 config,
-                staging_path,
+                staging,
                 extracted,
                 addon_db_id,
                 version.id,
@@ -3226,7 +3316,6 @@ pub async fn remove_addon(
 
     // Get addon info
     let db = state.db.clone();
-    let db2 = state.db.clone();
     let addon = web::block(move || {
         let db = db.lock();
         db.get_addon(addon_db_id)
@@ -3279,10 +3368,20 @@ pub async fn remove_addon(
     let transition = crate::server_transition::acquire(&dirs)
         .await
         .map_err(WebError::from)?;
+    let prepared = crate::server_transition::prepare_update(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+    .map_err(WebError::from)?;
+    let state_guard = state.clone();
     let result = web::block(move || {
-        transition.validate(&dirs)?;
-        let db = db2.lock();
-        crate::ops::remove_addon_by_id(&transition, &db, &dirs, &config, addon_db_id)
+        prepared.validate(&dirs)?;
+        let db = open_writer_database(&state_guard, &dirs)?;
+        crate::ops::remove_addon_by_id(&prepared, &db, &dirs, &config, addon_db_id)
     })
     .await
     .map_err(WebError::from)?;
@@ -3348,19 +3447,39 @@ pub async fn toggle_addon_disable(
     let is_disabled = addon.disabled;
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
-    let db2 = state.db.clone();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
+    let prepared = crate::server_transition::prepare_update(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+    .map_err(WebError::from)?;
+    let state_guard = state.clone();
 
     let result = if is_disabled {
-        web::block(move || {
-            let db = db2.lock();
-            crate::ops::enable_addon(&db, &dirs, &config, addon_db_id)
+        web::block(move || -> std::result::Result<(), WebError> {
+            prepared.validate(&dirs).map_err(WebError::from)?;
+            let _overlay_guard = state_guard.svm.write();
+            require_unmounted_overlay(&state_guard)?;
+            let db = open_writer_database(&state_guard, &dirs)?;
+            crate::ops::enable_addon_under_transition(&prepared, &db, &dirs, &config, addon_db_id)
+                .map_err(WebError::from)
         })
         .await
         .map_err(WebError::from)?
     } else {
-        web::block(move || {
-            let db = db2.lock();
-            crate::ops::disable_addon(&db, &dirs, &config, addon_db_id)
+        web::block(move || -> std::result::Result<(), WebError> {
+            prepared.validate(&dirs).map_err(WebError::from)?;
+            let _overlay_guard = state_guard.svm.write();
+            require_unmounted_overlay(&state_guard)?;
+            let db = open_writer_database(&state_guard, &dirs)?;
+            crate::ops::disable_addon_under_transition(&prepared, &db, &dirs, &config, addon_db_id)
+                .map_err(WebError::from)
         })
         .await
         .map_err(WebError::from)?
@@ -3707,61 +3826,81 @@ pub async fn save_groups(
         return Err(WebError::Forbidden.into());
     }
 
-    let all_mods = fetch_mods_with_client_files(&state).await?;
-    let client_mod_ids: std::collections::HashSet<i64> = all_mods
-        .iter()
-        .filter(|(_, _, has_client)| *has_client)
-        .map(|(id, _, _)| *id)
-        .collect();
+    let groups = body.into_inner().groups;
+    let transition = crate::server_transition::acquire(&state.dirs)
+        .await
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("server operation busy") {
+                WebError::UnprocessableEntity(format!("installation transition is busy: {message}"))
+            } else {
+                WebError::from(error)
+            }
+        })?;
 
-    let mut processed_groups: Vec<(String, String, String, bool, Vec<i64>)> = Vec::new();
-
-    for g in &body.groups {
-        let name = g.name.trim();
-        if name.is_empty() {
-            continue;
+    let db = state.db.clone();
+    let dirs = state.dirs.clone();
+    let group_count = web::block(move || {
+        transition.validate(&dirs).map_err(WebError::from)?;
+        let db = db.lock();
+        if db
+            .certification_dirty_reason()
+            .map_err(WebError::from)?
+            .is_some()
+        {
+            return Err(WebError::UnprocessableEntity(
+                "headless source publication is unresolved; group changes are blocked".into(),
+            ));
         }
 
-        let slug = if g.slug.trim().is_empty() {
-            crate::config::slugify(name)
-        } else {
-            g.slug.trim().to_string()
-        };
-
-        let tier = if g.tier == "optional" {
-            "optional".to_string()
-        } else {
-            "required".to_string()
-        };
-
-        let members: Vec<i64> = g
-            .members
-            .iter()
-            .copied()
-            .filter(|id| client_mod_ids.contains(id))
+        let client_mod_ids: std::collections::HashSet<i64> = mods_with_client_files(&db)?
+            .into_iter()
+            .filter(|(_, _, has_client)| *has_client)
+            .map(|(id, _, _)| id)
             .collect();
+        let mut processed_groups: Vec<(String, String, String, bool, Vec<i64>)> = Vec::new();
+        for group in &groups {
+            let name = group.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let slug = if group.slug.trim().is_empty() {
+                crate::config::slugify(name)
+            } else {
+                group.slug.trim().to_string()
+            };
+            let tier = if group.tier == "optional" {
+                "optional".to_string()
+            } else {
+                "required".to_string()
+            };
+            let members = group
+                .members
+                .iter()
+                .copied()
+                .filter(|id| client_mod_ids.contains(id))
+                .collect();
+            processed_groups.push((
+                name.to_string(),
+                slug,
+                tier,
+                group.exclude_headless,
+                members,
+            ));
+        }
 
-        processed_groups.push((name.to_string(), slug, tier, g.exclude_headless, members));
-    }
-
-    // Dedup members
-    {
-        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, _, _, _, members) in &mut processed_groups {
             members.retain(|id| seen.insert(*id));
         }
-    }
 
-    let group_count = processed_groups.len();
-
-    let db = state.db.clone();
-    web::block(move || {
-        let db = db.lock();
+        let group_count = processed_groups.len();
         db.save_groups_atomic(&processed_groups)
+            .map_err(WebError::from)?;
+        Ok::<_, WebError>(group_count)
     })
     .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    .map_err(WebError::from)??;
 
     tracing::info!(
         user = %user.username,

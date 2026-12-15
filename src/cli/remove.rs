@@ -78,8 +78,8 @@ pub async fn run(
                 "Removing {} only (--yes flag, skipping dependents).",
                 installed.name
             );
-            let transition = crate::server_transition::acquire(&ctx.dirs).await?;
-            remove_single_mod(&transition, &installed, ctx)?;
+            let prepared = prepare_remove(ctx).await?;
+            remove_single_mod(&prepared, &installed, ctx)?;
         } else {
             println!("\nOptions:");
             println!(
@@ -100,16 +100,16 @@ pub async fn run(
 
             match input.trim() {
                 "1" => {
-                    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
-                    remove_single_mod(&transition, &installed, ctx)?;
+                    let prepared = prepare_remove(ctx).await?;
+                    remove_single_mod(&prepared, &installed, ctx)?;
                 }
                 "2" => {
-                    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+                    let prepared = prepare_remove(ctx).await?;
                     // Remove in reverse order (leaves before roots)
                     for dep in all_dependents.iter().rev() {
-                        remove_single_mod(&transition, dep, ctx)?;
+                        remove_single_mod(&prepared, dep, ctx)?;
                     }
-                    remove_single_mod(&transition, &installed, ctx)?;
+                    remove_single_mod(&prepared, &installed, ctx)?;
                 }
                 _ => {
                     println!("Cancelled.");
@@ -125,12 +125,24 @@ pub async fn run(
                 return Ok(());
             }
         }
-        let transition = crate::server_transition::acquire(&ctx.dirs).await?;
-        remove_single_mod(&transition, &installed, ctx)?;
+        let prepared = prepare_remove(ctx).await?;
+        remove_single_mod(&prepared, &installed, ctx)?;
     }
 
     println!("{} removed successfully.", installed.name);
     Ok(())
+}
+
+async fn prepare_remove(ctx: &CliContext) -> Result<crate::server_transition::PreparedUpdate> {
+    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+    crate::server_transition::prepare_update(
+        transition,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await
 }
 
 fn format_remove_prompt(mod_name: &str, file_count: usize) -> String {
@@ -148,13 +160,13 @@ pub fn collect_all_reverse_deps(mod_db_id: i64, ctx: &CliContext) -> Result<Vec<
 }
 
 pub fn remove_single_mod(
-    transition: &crate::server_transition::TransitionGuard,
+    prepared: &crate::server_transition::PreparedUpdate,
     installed: &InstalledMod,
     ctx: &CliContext,
 ) -> Result<()> {
     let file_count = ctx.db.get_files_for_mod(installed.id)?.len();
 
-    crate::ops::remove_mod_by_id(transition, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_mod_by_id(prepared, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -210,8 +222,8 @@ async fn run_addon_remove(addon_ref: &str, force: bool, yes: bool, ctx: &CliCont
         }
     }
 
-    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
-    remove_single_addon(&transition, &installed, ctx)?;
+    let prepared = prepare_remove(ctx).await?;
+    remove_single_addon(&prepared, &installed, ctx)?;
     println!("{} removed successfully.", installed.name);
     Ok(())
 }
@@ -225,13 +237,13 @@ fn format_addon_remove_prompt(addon_name: &str, file_count: usize) -> String {
 }
 
 fn remove_single_addon(
-    transition: &crate::server_transition::TransitionGuard,
+    prepared: &crate::server_transition::PreparedUpdate,
     installed: &crate::db::addons::InstalledAddon,
     ctx: &CliContext,
 ) -> Result<()> {
     let file_count = ctx.db.get_files_for_addon(installed.id)?.len();
 
-    crate::ops::remove_addon_by_id(transition, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
+    crate::ops::remove_addon_by_id(prepared, &ctx.db, &ctx.dirs, &ctx.config, installed.id)?;
 
     if file_count > 0 {
         println!("  Deleted {} files for {}", file_count, installed.name);
@@ -250,6 +262,15 @@ mod tests {
     use crate::forge::client::ForgeClient;
     use crate::spt::detect::SptInfo;
     use tempfile::TempDir;
+
+    fn prepare_test_mutation(ctx: &CliContext) -> crate::server_transition::PreparedUpdate {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let transition = crate::server_transition::acquire(&ctx.dirs).await.unwrap();
+            crate::server_transition::prepare_update(transition, &ctx.config, &ctx.dirs, None, None)
+                .await
+                .unwrap()
+        })
+    }
 
     fn make_test_ctx(tmp: &TempDir) -> CliContext {
         let root = tmp.path().to_path_buf();
@@ -377,8 +398,8 @@ mod tests {
             .unwrap();
 
         let installed = ctx.db.get_mod_by_forge_id(100).unwrap().unwrap();
-        let transition = crate::server_transition::TransitionGuard::try_acquire(&ctx.dirs).unwrap();
-        remove_single_mod(&transition, &installed, &ctx).unwrap();
+        let prepared = prepare_test_mutation(&ctx);
+        remove_single_mod(&prepared, &installed, &ctx).unwrap();
 
         // File should be gone
         assert!(!mod_dir.join("package.json").exists());
@@ -424,8 +445,8 @@ mod tests {
             .unwrap();
 
         // Removing C directly should succeed (SET NULL on depends_on_mod_id keeps the dep row)
-        let transition = crate::server_transition::TransitionGuard::try_acquire(&ctx.dirs).unwrap();
-        remove_single_mod(&transition, &ctx.db.get_mod(mod_c).unwrap().unwrap(), &ctx).unwrap();
+        let prepared = prepare_test_mutation(&ctx);
+        remove_single_mod(&prepared, &ctx.db.get_mod(mod_c).unwrap().unwrap(), &ctx).unwrap();
 
         assert!(ctx.db.get_mod(mod_c).unwrap().is_none());
         // B still exists and its dependency row persists with depends_on_mod_id=NULL

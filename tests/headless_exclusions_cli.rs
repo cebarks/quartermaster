@@ -54,14 +54,39 @@ impl Server {
                 let call_index = recorded.len();
                 recorded.push(line.clone());
                 drop(recorded);
-                let allowed =
+                let client_call =
                     line.starts_with("GET ") && line.contains("/containers/fika-headless-1/json");
-                let code = if allowed { status } else { 500 };
+                let server_call = line.starts_with("GET ")
+                    && line.contains("/containers/selected-spt/json")
+                    && body.get("server").is_some();
+                let allowed = client_call || server_call;
+                let selected = if server_call {
+                    &body["server"]
+                } else {
+                    body.get("client").unwrap_or(&body)
+                };
+                let code = if allowed && !selected.is_null() {
+                    status
+                } else if server_call {
+                    404
+                } else {
+                    500
+                };
                 let payload = if allowed {
-                    if let Some(responses) = body.as_array() {
-                        responses[call_index.min(responses.len() - 1)].to_string()
+                    if let Some(responses) = selected.as_array() {
+                        let ordinal = if server_call {
+                            c.lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| s.contains("/containers/selected-spt/json"))
+                                .count()
+                                - 1
+                        } else {
+                            call_index
+                        };
+                        responses[ordinal.min(responses.len() - 1)].to_string()
                     } else {
-                        body.to_string()
+                        selected.to_string()
                     }
                 } else {
                     "{\"message\":\"unexpected control/API call\"}".into()
@@ -83,6 +108,88 @@ impl Drop for Server {
         self.done.store(true, Ordering::SeqCst);
         self.join.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn b1_verify_cli_bogus_id_does_not_create_database_or_touch_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(tmp.path().join("quma"));
+    std::fs::create_dir_all(&dirs.spt_server).unwrap();
+    std::fs::write(dirs.config_path(), "not needed for verify").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .env_remove("QUMA_DIR")
+        .env_remove("QUMA_SPT_DIR")
+        .args([
+            "--quma-dir",
+            dirs.root.to_str().unwrap(),
+            "headless",
+            "verify-publication",
+            "missing-write-id-123",
+        ])
+        .output()
+        .expect("quma binary should be available to integration tests");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("verify-publication never creates it"),
+        "unexpected CLI refusal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dirs.db_path().exists(), "bogus verify created a database");
+    assert!(!dirs.headless_policy_publication_dir().exists());
+    assert!(!dirs.staging_dir().exists());
+}
+
+#[test]
+fn b1_verify_cli_does_not_upgrade_pre_26_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(tmp.path().join("quma"));
+    std::fs::create_dir_all(&dirs.spt_server).unwrap();
+    std::fs::write(dirs.config_path(), "not needed for verify").unwrap();
+    let conn = rusqlite::Connection::open(dirs.db_path()).unwrap();
+    conn.pragma_update(None, "user_version", 25).unwrap();
+    drop(conn);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .env_remove("QUMA_DIR")
+        .env_remove("QUMA_SPT_DIR")
+        .args([
+            "--quma-dir",
+            dirs.root.to_str().unwrap(),
+            "headless",
+            "verify-publication",
+            "missing-write-id-123",
+        ])
+        .output()
+        .expect("quma binary should be available to integration tests");
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires database migration 026"));
+    let conn = rusqlite::Connection::open(dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 25);
+    let has_publication_table: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'headless_publication'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_publication_table, 0);
+}
+
+#[test]
+fn b1_verify_cli_exposes_only_an_opaque_write_id() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quma"))
+        .args(["headless", "verify-publication", "--help"])
+        .output()
+        .expect("quma binary should be available to integration tests");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("WRITE_ID") || help.contains("write-id") || help.contains("write id"));
+    assert!(!help.contains("--force"));
+    assert!(!help.contains("--path"));
 }
 
 fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
@@ -122,6 +229,15 @@ impl Fixture {
         ] {
             std::fs::create_dir_all(p).unwrap();
         }
+        let runtime = dirs.spt_server.join("SPT_Runtime");
+        let core = runtime.join("SPT_Data/configs/core.json");
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::write(&core, r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#).unwrap();
+        std::fs::write(
+            runtime.join("SPT.Server.deps.json"),
+            r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+        )
+        .unwrap();
         let db = Database::open(&dirs.db_path()).unwrap();
         let id = db
             .insert_mod(None, None, "Excluded", None, "1", "local", None, None)
@@ -244,13 +360,17 @@ impl ManifestServer {
                     .next()
                     .unwrap_or("")
                     .to_owned();
-                let allowed = line == "GET /singleplayer/bundles HTTP/1.1";
-                recorded.lock().unwrap().push(line);
-                let (status, body) = if allowed {
-                    (200, body)
-                } else {
-                    (500, "unexpected API/control call")
+                let selected = match line.as_str() {
+                    "GET /singleplayer/bundles HTTP/1.1" => Some(body),
+                    "GET /launcher/v2/ping HTTP/1.1" => Some(r#"{"Response":"Pong!"}"#),
+                    "GET /launcher/v2/mods HTTP/1.1" => {
+                        Some(r#"{"Response":{"bundle-probe":{"ModGuid":"BundleProbe"}}}"#)
+                    }
+                    _ => None,
                 };
+                recorded.lock().unwrap().push(line);
+                let (status, body) =
+                    selected.map_or((500, "unexpected API/control call"), |body| (200, body));
                 write!(stream, "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 stream.flush().unwrap();
             }
@@ -287,6 +407,18 @@ impl Fixture {
         env_config: Option<&Path>,
         full: bool,
     ) -> std::process::Output {
+        self.prepare_command(server, config, env_config, full)
+            .output()
+            .unwrap()
+    }
+
+    fn prepare_command(
+        &self,
+        server: &Server,
+        config: Option<&Path>,
+        env_config: Option<&Path>,
+        full: bool,
+    ) -> std::process::Command {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quma"));
         // Child-only isolation: inherited endpoint/config overrides must not escape
         // the fixture or interfere with the precedence witness.
@@ -321,7 +453,7 @@ impl Fixture {
         if full {
             cmd.arg("--full");
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn assert_prepare_read_only(
@@ -344,14 +476,29 @@ impl Fixture {
             !calls.is_empty(),
             "selected manifest endpoint was not observed"
         );
-        assert!(calls
+        let full = calls
             .iter()
-            .all(|call| call == "GET /singleplayer/bundles HTTP/1.1"));
+            .any(|call| call == "GET /launcher/v2/mods HTTP/1.1");
+        if full {
+            assert_eq!(
+                *calls,
+                [
+                    "GET /launcher/v2/mods HTTP/1.1",
+                    "GET /singleplayer/bundles HTTP/1.1",
+                    "GET /singleplayer/bundles HTTP/1.1",
+                    "GET /launcher/v2/mods HTTP/1.1"
+                ]
+            );
+        } else {
+            assert!(calls
+                .iter()
+                .all(|call| call == "GET /singleplayer/bundles HTTP/1.1"));
+        }
         let calls = server.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        assert!(calls.iter().all(|call| {
-            call.starts_with("GET ") && call.contains("/containers/fika-headless-1/json")
-        }));
+        assert_eq!(calls.len(), if full { 5 } else { 3 });
+        assert!(calls.iter().all(|call| call.starts_with("GET ")
+            && (call.contains("/containers/fika-headless-1/json")
+                || (full && call.contains("/containers/selected-spt/json")))));
         assert!(!String::from_utf8_lossy(&output.stdout).contains("must-not-print"));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-print"));
         assert!(!self.dirs.root.join("headless-policy").exists());
@@ -359,11 +506,9 @@ impl Fixture {
 }
 
 #[test]
-fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
+fn b1_check_no_effects_missing_managed_evidence() {
     let f = Fixture::new();
-    let manifest = ManifestServer::with_body(include_str!(
-        "fixtures/spt/bundle-manifest-real-contract.json"
-    ));
+    let manifest = ManifestServer::new();
     std::fs::write(
         f.dirs.config_path(),
         format!(
@@ -372,6 +517,131 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
         ),
     )
     .unwrap();
+    let server = Server::new(200, f.inspect());
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert_eq!(snapshot(&f.dirs.root), before);
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.starts_with("GET ")));
+    assert!(
+        !output.status.success(),
+        "full diagnostic accepted an HTTP endpoint without managed boot evidence"
+    );
+}
+
+#[test]
+fn b1_check_no_effects_pre_026_reports_upgrade_without_migration() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        "server_host = '127.0.0.1'\nserver_port = 1\n",
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    conn.pragma_update(None, "user_version", 25).unwrap();
+    drop(conn);
+    let server = Server::new(200, serde_json::json!({"client":f.inspect()}));
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["publication"]["unavailable"][0]
+        .as_str()
+        .unwrap()
+        .contains("requires database migration 026"));
+    assert_eq!(snapshot(&f.dirs.root), before);
+    assert!(
+        server.calls.lock().unwrap().is_empty(),
+        "pre-026 diagnostic inspected host containers"
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 25);
+}
+
+#[test]
+fn b1_check_no_effects_missing_declaration() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::with_body(include_str!(
+        "fixtures/spt/bundle-manifest-real-contract.json"
+    ));
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    for key in [
+        "leaf.bundle",
+        "assets/example.bundle",
+        "other/example.bundle",
+    ] {
+        let file = f
+            .dirs
+            .mod_overlay()
+            .join("SPT_Runtime/user/mods/BundleProbe/bundles")
+            .join(key);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"abc").unwrap();
+    }
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["publication"]["complete"], false);
+    assert!(report["publication"]["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value.as_str().unwrap().contains("undeclared")));
+    assert_eq!(snapshot(&f.dirs.root), before);
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.starts_with("GET ")));
+}
+
+#[test]
+fn b1_check_no_effects_dirty_source_is_reported_by_full_verdict() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::with_body(include_str!(
+        "fixtures/spt/bundle-manifest-real-contract.json"
+    ));
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    let declaration = f
+        .dirs
+        .mod_overlay()
+        .join("SPT_Runtime/user/mods/BundleProbe/bundles.json");
+    std::fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+    std::fs::write(declaration, r#"{"manifest":[{"key":"leaf.bundle"},{"key":"assets/example.bundle"},{"key":"other/example.bundle"}]}"#).unwrap();
+    for root in [f.dirs.mod_overlay(), f.dirs.headless_upper(1)] {
+        let plugins = root.join("BepInEx/plugins/Fika");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("Fika.Core.dll"), b"core fixture").unwrap();
+        std::fs::write(plugins.join("Fika.Headless.dll"), b"headless fixture").unwrap();
+    }
     for name in [
         "leaf.bundle",
         "assets/example.bundle",
@@ -392,7 +662,114 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
             std::fs::write(path, b"abc").unwrap();
         }
     }
-    let server = Server::new(200, f.inspect());
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    conn.execute(
+        "UPDATE headless_publication SET active_id = 'dirty-test', active_kind = 'source' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = snapshot(&f.dirs.root);
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(
+        !output.status.success(),
+        "full check accepted a dirty source"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid diagnostic JSON ({error}); stdout={:?}; stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert_eq!(report["publication"]["complete"], false);
+    assert!(report["publication"]["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value.as_str().unwrap().contains("active")));
+    assert_eq!(
+        snapshot(&f.dirs.root),
+        before,
+        "diagnostic changed source state"
+    );
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.starts_with("GET ")));
+    assert!(
+        manifest.calls.lock().unwrap().is_empty(),
+        "dirty full-check contacted SPT"
+    );
+}
+
+#[test]
+fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
+    let f = Fixture::new();
+    let runtime = f.dirs.spt_server.join("SPT_Runtime");
+    let core = runtime.join("SPT_Data/configs/core.json");
+    std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+    std::fs::write(&core, r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#).unwrap();
+    std::fs::write(
+        runtime.join("SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/4.1.6-RELEASE":{}}}"#,
+    )
+    .unwrap();
+    let manifest = ManifestServer::with_body(include_str!(
+        "fixtures/spt/bundle-manifest-real-contract.json"
+    ));
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    let declaration = f
+        .dirs
+        .mod_overlay()
+        .join("SPT_Runtime/user/mods/BundleProbe/bundles.json");
+    std::fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+    std::fs::write(declaration, r#"{"manifest":[{"key":"leaf.bundle"},{"key":"assets/example.bundle"},{"key":"other/example.bundle"}]}"#).unwrap();
+    for root in [f.dirs.mod_overlay(), f.dirs.headless_upper(1)] {
+        let plugins = root.join("BepInEx/plugins/Fika");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("Fika.Core.dll"), b"core fixture").unwrap();
+        std::fs::write(plugins.join("Fika.Headless.dll"), b"headless fixture").unwrap();
+    }
+    for name in [
+        "leaf.bundle",
+        "assets/example.bundle",
+        "other/example.bundle",
+    ] {
+        let source = f
+            .dirs
+            .mod_overlay()
+            .join("SPT_Runtime/user/mods/BundleProbe/bundles")
+            .join(name);
+        let destination = f
+            .dirs
+            .headless_upper(1)
+            .join("SPT_Runtime/user/cache/bundles/352441C2")
+            .join(name);
+        for path in [source, destination] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"abc").unwrap();
+        }
+    }
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
     let before = snapshot(&f.dirs.root);
     let output = f.run_prepare_with_mode(&server, None, None, true);
     f.assert_prepare_read_only(&server, &manifest, &before, &output);
@@ -400,6 +777,328 @@ fn prepare_full_check_accepts_nonempty_real_contract_without_mutation() {
     assert_eq!(report["pending"], 0);
     assert_eq!(report["conflicting"], serde_json::json!([]));
     assert!(report["completed"].as_u64().unwrap() >= 3);
+    assert_eq!(report["publication"]["complete"], true);
+    assert_eq!(report["publication"]["launch_eligible"], true);
+    assert_eq!(report["publication"]["live_reads"], 2);
+
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let same_boot = serde_json::json!({"Previous": {
+        "id": "a".repeat(64),
+        "started_at": "2026-12-13T10:00:00Z"
+    }})
+    .to_string();
+    conn.execute(
+        "UPDATE headless_publication SET boot_fence = ?1 WHERE id = 1",
+        [same_boot],
+    )
+    .unwrap();
+    drop(conn);
+    let before_stale_check = snapshot(&f.dirs.root);
+    let stale = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(
+        !stale.status.success(),
+        "full check accepted the fenced server boot"
+    );
+    let stale_report: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert!(stale_report["publication"]["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str().unwrap().contains("boot fence")));
+    assert_eq!(snapshot(&f.dirs.root), before_stale_check);
+}
+
+#[test]
+fn b1_fix_server_role_and_installation() {
+    for layout in ["SPT", "SPT_Runtime"] {
+        for case in [
+            "valid",
+            "headless",
+            "unrelated",
+            "contradictory-state",
+            "read-only",
+            "conflicting-mount",
+        ] {
+            let f = Fixture::new();
+            std::fs::create_dir_all(f.dirs.spt_server.join(layout)).unwrap();
+            let manifest = ManifestServer::new();
+            std::fs::write(f.dirs.config_path(), format!("server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n", manifest.port)).unwrap();
+            let mut evidence = managed_boot(&f.dirs);
+            evidence["State"]["Status"] = "running".into();
+            evidence["HostConfig"] = serde_json::json!({"Binds":[format!("{}:/opt/server:rw,Z",f.dirs.spt_runtime().display())]});
+            match case {
+                "headless" => {
+                    evidence["Config"]["Labels"]["quma.managed-by"] =
+                        "quartermaster-clients".into();
+                    evidence["Config"]["Labels"]["quma.client.index"] = "1".into();
+                    evidence["HostConfig"]["Binds"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(format!("{}:/opt/tarkov:O", f.dirs.headless_base.display()).into());
+                }
+                "unrelated" => {
+                    evidence["HostConfig"]["Binds"][0] = format!(
+                        "{}:/opt/server:rw,Z",
+                        f.dirs.root.join("unrelated-installation").display()
+                    )
+                    .into()
+                }
+                "contradictory-state" => evidence["State"]["Status"] = "exited".into(),
+                "read-only" => {
+                    evidence["HostConfig"]["Binds"][0] =
+                        format!("{}:/opt/server:ro,Z", f.dirs.spt_runtime().display()).into()
+                }
+                "conflicting-mount" => {
+                    evidence["Mounts"] = serde_json::json!([{"Type":"bind","Source":f.dirs.root.join("foreign"),"Destination":"/opt/server","RW":true}])
+                }
+                _ => (),
+            }
+            let server = Server::new(
+                200,
+                serde_json::json!({"client":f.inspect(),"server":evidence}),
+            );
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let spt =
+                spt_quartermaster::spt::server::SptClient::new("127.0.0.1", manifest.port).unwrap();
+            assert!(rt.block_on(spt.ping()).unwrap().ok);
+            drop(rt);
+            let before = snapshot(&f.dirs.root);
+            let output = f.run_prepare_with_mode(&server, None, None, true);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                output.status.success(),
+                case == "valid",
+                "{layout} {case}: unrelated/client evidence certified an SPT server"
+            );
+            assert_eq!(
+                report["publication"]["boot_verified"],
+                case == "valid",
+                "{layout} {case}"
+            );
+            assert_eq!(snapshot(&f.dirs.root), before);
+            assert!(server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| line.starts_with("GET ")));
+        }
+    }
+}
+
+fn managed_boot(dirs: &QumaDirs) -> serde_json::Value {
+    serde_json::json!({"Id":"a".repeat(64),"Config":{"Labels":{"managed-by":"quma"}},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"StartedAt":"2026-12-13T10:00:00Z"},"HostConfig":{"Binds":[format!("{}:/opt/server:rw,Z", dirs.spt_runtime().display())]},"Mounts":[]})
+}
+
+#[test]
+fn b1_check_no_effects_configured_boot() {
+    for case in [
+        "valid",
+        "missing",
+        "identity",
+        "boot",
+        "unmanaged",
+        "no-id",
+        "no-start",
+    ] {
+        let f = Fixture::new();
+        let manifest = ManifestServer::new();
+        std::fs::write(
+            f.dirs.config_path(),
+            "server_container = 'default-must-not-be-inspected'\n",
+        )
+        .unwrap();
+        let config = f.dirs.root.join("selected.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+                manifest.port
+            ),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let spt =
+            spt_quartermaster::spt::server::SptClient::new("127.0.0.1", manifest.port).unwrap();
+        assert!(
+            runtime.block_on(spt.ping()).unwrap().ok,
+            "fixture must have a successful ping independent of boot evidence"
+        );
+        drop(runtime);
+        let mut changed = managed_boot(&f.dirs);
+        match case {
+            "identity" => changed["Id"] = "b".repeat(64).into(),
+            "boot" => changed["State"]["StartedAt"] = "2026-12-13T11:00:00Z".into(),
+            "unmanaged" => changed["Config"]["Labels"]["managed-by"] = "foreign".into(),
+            "no-id" => changed["Id"] = serde_json::Value::Null,
+            "no-start" => changed["State"]["StartedAt"] = serde_json::Value::Null,
+            _ => (),
+        }
+        let evidence = if case == "missing" {
+            serde_json::Value::Null
+        } else if case == "identity" || case == "boot" {
+            serde_json::json!([managed_boot(&f.dirs), changed])
+        } else {
+            changed
+        };
+        let server = Server::new(
+            200,
+            serde_json::json!({"client":f.inspect(),"server":evidence}),
+        );
+        let before = snapshot(&f.dirs.root);
+        let output = f.run_prepare_with_mode(&server, Some(&config), None, true);
+        assert_eq!(snapshot(&f.dirs.root), before, "{case}");
+        assert_eq!(
+            output.status.success(),
+            case == "valid",
+            "{case}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["publication"]["complete"], case == "valid", "{case}");
+        assert_eq!(
+            report["publication"]["launch_eligible"], false,
+            "empty is not launch eligible"
+        );
+        let calls = server.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|s| s.contains("/containers/selected-spt/json")),
+            "{case}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|s| s.starts_with("GET ") && !s.contains("default-must-not-be-inspected")),
+            "{case}: {calls:?}"
+        );
+        assert!(!f.dirs.root.join("headless-policy").exists());
+    }
+}
+
+#[test]
+fn b1_check_no_effects_effective_environment_source() {
+    let f = Fixture::new();
+    let manifest = ManifestServer::new();
+    std::fs::write(f.dirs.config_path(), "server_host = 'unselected.invalid'\nserver_port = 1\nserver_container = 'default-must-not-be-inspected'\n").unwrap();
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
+    let before = snapshot(&f.dirs.root);
+    let output = f
+        .prepare_command(&server, None, None, true)
+        .env("QUMA_SERVER_CONTAINER", "selected-spt")
+        .env("QUMA_SERVER_HOST", "127.0.0.1")
+        .env("QUMA_SERVER_PORT", manifest.port.to_string())
+        .output()
+        .unwrap();
+    f.assert_prepare_read_only(&server, &manifest, &before, &output);
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("/containers/selected-spt/json")));
+}
+
+#[test]
+fn b1_check_wal_fixture_child() {
+    if let Some(path) = std::env::var_os("QUMA_B1_WAL_PRIME") {
+        let reader = Database::open_read_only(Path::new(&path)).unwrap();
+        spt_quartermaster::headless::exclusions::PolicySnapshot::load(&reader).unwrap();
+        return;
+    }
+    if let Some(path) = std::env::var_os("QUMA_B1_WAL_FIXTURE") {
+        let path = Path::new(&path);
+        let writer = Database::open(path).unwrap();
+        writer
+            .conn()
+            .execute("CREATE TABLE b1_wal_probe(value INTEGER)", [])
+            .unwrap();
+        writer
+            .conn()
+            .execute("INSERT INTO b1_wal_probe VALUES (19)", [])
+            .unwrap();
+        let reader = Database::open_read_only(path).unwrap();
+        spt_quartermaster::headless::exclusions::PolicySnapshot::load(&reader).unwrap();
+        std::process::exit(0); // Retain authentic committed WAL/SHM, with no live parent connection.
+    }
+}
+
+#[test]
+fn b1_check_no_effects_existing_wal_sidecars() {
+    let f = Fixture::new();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "b1_check_wal_fixture_child"])
+        .env("QUMA_B1_WAL_FIXTURE", f.dirs.db_path())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    // A crashed writer's first read may rebuild native SHM bookkeeping (the
+    // read-only Database contract permits that). Establish a stable reader index
+    // before taking the complete, byte-exact diagnostic baseline.
+    let main_before = std::fs::read(f.dirs.db_path()).unwrap();
+    let wal_path = f.dirs.root.join("quartermaster.db-wal");
+    let wal_before = std::fs::read(&wal_path).unwrap();
+    let prime = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "b1_check_wal_fixture_child"])
+        .env("QUMA_B1_WAL_PRIME", f.dirs.db_path())
+        .output()
+        .unwrap();
+    assert!(
+        prime.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prime.stderr)
+    );
+    assert_eq!(std::fs::read(f.dirs.db_path()).unwrap(), main_before);
+    assert_eq!(std::fs::read(wal_path).unwrap(), wal_before);
+    let manifest = ManifestServer::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        format!(
+            "server_host = '127.0.0.1'\nserver_port = {}\nserver_container = 'selected-spt'\n",
+            manifest.port
+        ),
+    )
+    .unwrap();
+    let server = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":managed_boot(&f.dirs)}),
+    );
+    let before = snapshot(&f.dirs.root);
+    assert!(before.contains_key(Path::new("quartermaster.db-wal")));
+    assert!(before.contains_key(Path::new("quartermaster.db-shm")));
+    let output = f.run_prepare_with_mode(&server, None, None, true);
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(snapshot(&f.dirs.root), before);
+    let unavailable = Server::new(
+        200,
+        serde_json::json!({"client":f.inspect(), "server":null}),
+    );
+    let output = f.run_prepare_with_mode(&unavailable, None, None, true);
+    assert!(!output.status.success());
+    assert_eq!(snapshot(&f.dirs.root), before);
+    for server in [&server, &unavailable] {
+        assert!(server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call.starts_with("GET ")));
+    }
 }
 
 #[test]

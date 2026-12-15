@@ -50,9 +50,22 @@ fn uninstall_svm_after_mounted_edit_preserves_settings_without_detecting_install
     drop(manager);
     drop(mounted);
 
-    let transition =
-        spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
-    remove_mod_by_id(&transition, &db, &dirs, &Config::default(), id).unwrap();
+    let stopped = Config {
+        server_host: Some("127.0.0.1".into()),
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let prepared = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let transition = spt_quartermaster::server_transition::acquire(&dirs)
+            .await
+            .unwrap();
+        spt_quartermaster::server_transition::prepare_update(
+            transition, &stopped, &dirs, None, None,
+        )
+        .await
+        .unwrap()
+    });
+    remove_mod_by_id(&prepared, &db, &dirs, &stopped, id).unwrap();
     assert!(db.get_mod(id).unwrap().is_none());
     assert!(!package.join("ServerValueModifier.dll").exists());
     assert_eq!(
