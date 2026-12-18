@@ -20,6 +20,8 @@ async fn prepare_server_for_startup(
     mgr: Option<&crate::container::ContainerManager>,
 ) -> Result<()> {
     let prepared = crate::web::prepare_mod_files_for_startup(db.clone(), dirs, config, mgr).await?;
+    crate::web::import_modsync_before_consumers(db.clone(), dirs, config, mgr, prepared.clone())
+        .await?;
     if !config.auto_start_server {
         return Ok(());
     }
@@ -75,6 +77,85 @@ mod startup_tests {
         matchers::{method, path_regex},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn startup_imports_before_consumers() {
+        for auto_start_server in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(".*/containers/server/json"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Id": "running-server",
+                    "State": {"Status": "running", "Running": true}
+                })))
+                .mount(&server)
+                .await;
+            let root = tempfile::tempdir().unwrap();
+            let dirs = QumaDirs::from_legacy(root.path().into());
+            std::fs::create_dir_all(dirs.spt_server.join("SPT")).unwrap();
+            std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
+            let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+            let mod_id = db
+                .lock()
+                .insert_mod(
+                    Some(101),
+                    Some(1),
+                    "Imported",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let mut modsync = crate::config::ModSyncConfig::default();
+            modsync.groups.insert(
+                "before-consumers".into(),
+                crate::config::ModSyncGroup {
+                    display_name: "Before Consumers".into(),
+                    members: vec![101],
+                    enabled: Some(true),
+                    enforced: None,
+                    silent: None,
+                    restart_required: None,
+                    exclude_headless: false,
+                },
+            );
+            let config = Config {
+                auto_start_server,
+                server_container: Some("server".into()),
+                modsync: Some(modsync),
+                ..Default::default()
+            };
+            let manager = crate::container::tests::manager(&server.uri());
+
+            prepare_server_for_startup(db.clone(), &dirs, &config, Some(&manager))
+                .await
+                .unwrap();
+
+            let groups = db.lock().list_groups().unwrap();
+            assert_eq!(groups.len(), 1,
+                "startup import must complete before consumers; auto_start_server={auto_start_server}");
+            assert_eq!(groups[0].slug, "before-consumers");
+            assert_eq!(
+                db.lock().get_mod(mod_id).unwrap().unwrap().group_id,
+                Some(groups[0].id)
+            );
+            assert!(
+                crate::server_transition::TransitionGuard::try_acquire(&dirs).is_ok(),
+                "startup must release transition ownership before consumers start"
+            );
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.method == "GET"),
+                "no-file import must not stop or restart an already-running server"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn startup_recovers_before_auto_start() {

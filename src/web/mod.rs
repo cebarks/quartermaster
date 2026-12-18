@@ -1642,10 +1642,6 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     // db is already Arc<Mutex<Database>> from serve.rs
     let db_arc = db;
 
-    let startup_prepared =
-        prepare_mod_files_for_startup(db_arc.clone(), &dirs, &config, container_mgr.as_deref())
-            .await?;
-
     // Remove orphaned queued archives (no matching pending operation)
     crate::queue::sweep_orphaned_archives(&dirs, &db_arc.lock());
 
@@ -1706,16 +1702,6 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     };
 
     // Finish startup repair and source publication before the publisher snapshots state.
-    let config_snapshot = config_handle.read().clone();
-    import_modsync_before_consumers(
-        db_arc.clone(),
-        &dirs,
-        &config_snapshot,
-        container_mgr.as_deref(),
-        startup_prepared.clone(),
-    )
-    .await?;
-    drop(startup_prepared);
     let convoy_publisher = web::Data::new(crate::convoy::publisher::Publisher::start(
         dirs.clone(),
         config_handle.clone(),

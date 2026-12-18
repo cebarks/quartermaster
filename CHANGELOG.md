@@ -21,6 +21,7 @@ All notable changes to Quartermaster will be documented in this file.
 - Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Reject malformed, duplicate, or contradictory response fields and HTTP failures instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
 - Require headless-management permission for the JSON raid pre-start API while preserving administrative API-token access.
 - Keep headless pre-start errors within cookie-session limits so oversized Fika or proxy errors do not break error redirects with a 500.
+- Complete guarded startup import before initial client convergence and generation workers, preventing `quma serve` from exiting on its own startup transition-lock contention.
 - Preserve reviewed dependency edges when queued installs finish, including replay after installation; refuse completion when pinned versions no longer match.
 - Fence config, backup, reindex, install, update, disabled-stash and queue operations against incomplete headless source publications instead of silently admitting changed bytes.
 - Validate the selected SPT release before stopping or backing up the server, and reuse the staged bytes during the prepared update.
