@@ -27,23 +27,46 @@ fn advance(attempt: &mut Attempt, expected: &str, next: &str) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_config(ctx: Context<'_>, view: &View) -> Result<()> {
+pub(crate) async fn wait_for_config(
+    ctx: Context<'_>,
+    view: &View,
+    timeout: Duration,
+) -> Result<()> {
     let path = ctx.dirs.headless_runtime(view.index).join(CONFIG_PATH);
-    let deadline = Instant::now() + CONFIG_TIMEOUT;
+    let headless = ctx.headless()?;
+    let port = crate::client::converge::client_port(headless.base_udp_port, view.index)?;
+    let version = fika_version(ctx)?;
+    let deadline = Instant::now() + timeout;
+    let mut reason = String::from("generated config is absent");
     while Instant::now() < deadline {
-        if binding::inspect(ctx, view).await? {
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => return Ok(()),
-                Ok(_) => bail!("Fika config path is not a regular file in the mounted view"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("inspect generated Fika config"),
+        ensure!(
+            binding::inspect(ctx, view).await?,
+            "config bootstrap container stopped before generating Fika config"
+        );
+        if let Some(bytes) = read_config(&path).context("read generated Fika config")? {
+            match crate::client::converge::render_b1_fika_config(
+                Some(&bytes),
+                port,
+                headless.force_ip.as_deref(),
+                headless.use_upnp,
+                version.clone(),
+            ) {
+                Ok(_) => return Ok(()),
+                // Renderer errors contain only owned key names or encoding metadata, never values.
+                Err(error) => reason = error.to_string().chars().take(160).collect(),
             }
-        } else {
-            bail!("config bootstrap container stopped before generating Fika config");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    bail!("timed out waiting for Fika config generation")
+    bail!("timed out waiting for Fika config generation: {reason}")
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    #[test]
+    fn b1_readiness_production_timeout_is_180_seconds() {
+        assert_eq!(super::CONFIG_TIMEOUT.as_secs(), 180);
+    }
 }
 
 fn finish(ctx: Context<'_>, view: &mut View, attempt: &mut Attempt) -> Result<()> {
@@ -212,6 +235,7 @@ async fn create_inner(
     view.bootstrap = Some(attempt.clone());
     binding::reserve(ctx.dirs, &ctx.dirs.headless_base, &mut view, &mut opts)?;
     save_view(ctx.dirs, &view)?;
+    binding::seed_wine_registry(ctx.dirs, &view, t, p)?;
 
     view.pending = Some(generation.selection());
     save_view(ctx.dirs, &view)?;
@@ -285,6 +309,15 @@ fn verify_attempt(view: &View, expected: &Attempt, phase: &str) -> Result<()> {
 }
 
 pub(crate) async fn resume(ctx: Context<'_>, index: u32, attempt_id: &str) -> Result<()> {
+    resume_with_created_id(ctx, index, attempt_id, None).await
+}
+
+pub(crate) async fn resume_with_created_id(
+    ctx: Context<'_>,
+    index: u32,
+    attempt_id: &str,
+    created_id: Option<&str>,
+) -> Result<()> {
     if attempt_id.is_empty() {
         bail!("bootstrap attempt ID is required");
     }
@@ -298,6 +331,25 @@ pub(crate) async fn resume(ctx: Context<'_>, index: u32, attempt_id: &str) -> Re
         .clone()
         .context("client has no bootstrap attempt")?;
     ensure!(attempt.id == attempt_id, "bootstrap attempt ID is stale");
+    if view.binding.is_none() {
+        ensure!(
+            attempt.phase == "reserved" && view.start_id.is_none(),
+            "unsealed binding is not an eligible reserved Create outcome"
+        );
+        let mounted = view
+            .mount
+            .as_ref()
+            .context("unsealed Create outcome has no verified host mount")?;
+        mount::verify(ctx.dirs, &ctx.dirs.headless_base, &view, mounted)?;
+        binding::recover_created(ctx, &mut view, created_id).await?;
+    } else if let Some(id) = created_id {
+        ensure!(
+            view.binding
+                .as_ref()
+                .is_some_and(|binding| binding.id == id),
+            "supplied Create ID differs from the sealed binding"
+        );
+    }
     let (running, pid) = binding::inspect_process(ctx, &view).await?;
 
     // A persisted start intent is a dispatch record, not evidence that Start
@@ -347,7 +399,7 @@ pub(crate) async fn resume(ctx: Context<'_>, index: u32, attempt_id: &str) -> Re
         save_view(ctx.dirs, &view)?;
         drop(p);
         drop(t);
-        wait_for_config(ctx, &view).await?;
+        wait_for_config(ctx, &view, CONFIG_TIMEOUT).await?;
         return continue_after_config(ctx, index, attempt).await;
     }
 
@@ -368,7 +420,7 @@ pub(crate) async fn resume(ctx: Context<'_>, index: u32, attempt_id: &str) -> Re
                 save_view(ctx.dirs, &view)?;
                 drop(p);
                 drop(t);
-                wait_for_config(ctx, &view).await?;
+                wait_for_config(ctx, &view, CONFIG_TIMEOUT).await?;
                 continue_after_config(ctx, index, attempt).await
             } else {
                 if attempt.phase == "reserved" {
@@ -380,12 +432,12 @@ pub(crate) async fn resume(ctx: Context<'_>, index: u32, attempt_id: &str) -> Re
             }
         }
         "config_running" | "config_stop_intent" => {
-            let config_path = config_path(ctx, &view);
-            let bytes = read_config(&config_path)?
-                .context("stopped config boot has no private config evidence")?;
             if view.mount.is_some() {
                 switch::unmount(ctx, &t, &p, &mut view).await?;
             }
+            let config_path = upper(ctx.dirs, index).join(CONFIG_PATH);
+            let bytes = read_config(&config_path)?
+                .context("stopped config boot has no private config evidence")?;
             attempt.phase = "stopped_unmounted".into();
             view.bootstrap = Some(attempt.clone());
             save_view(ctx.dirs, &view)?;

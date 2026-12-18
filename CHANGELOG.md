@@ -21,7 +21,10 @@ All notable changes to Quartermaster will be documented in this file.
 - Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Reject malformed, duplicate, or contradictory response fields and HTTP failures instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
 - Require headless-management permission for the JSON raid pre-start API while preserving administrative API-token access.
 - Keep headless pre-start errors within cookie-session limits so oversized Fika or proxy errors do not break error redirects with a 500.
+- Wait for all requested Fika settings before stopping an immutable-generation client’s configuration boot. Recognize both `Use Port Mapping` and the older `Use UPnP` spelling. Missing or duplicate requested settings prevent the playable boot.
+- Seed a newly reserved immutable-generation client's private Wine prefix with the legacy-compatible `user.reg` before engine Create. Existing, failed, or replaced prefixes are refused without repair or modification.
 - Complete guarded startup import before initial client convergence and generation workers, preventing `quma serve` from exiting on its own startup transition-lock contention.
+- Verify pinned headless image content IDs independently of engine display tags, preserve requested access/relabel semantics when qualifying engine-added restrictive bind flags, and journal Create-returned IDs before sealing. Support exact-attempt recovery of a verified never-started Create outcome, including an explicitly reviewed full ID for older unsealed receipts.
 - Preserve reviewed dependency edges when queued installs finish, including replay after installation; refuse completion when pinned versions no longer match.
 - Fence config, backup, reindex, install, update, disabled-stash and queue operations against incomplete headless source publications instead of silently admitting changed bytes.
 - Validate the selected SPT release before stopping or backing up the server, and reuse the staged bytes during the prepared update.

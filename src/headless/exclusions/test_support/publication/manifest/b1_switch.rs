@@ -78,12 +78,15 @@ async fn b1_switch_waits_for_stop_then_starts_only_the_sealed_id() {
     let id = "b".repeat(64);
     let running = Arc::new(AtomicBool::new(false));
     let observed = running.clone();
+    let started = AtomicBool::new(false);
     let sealed = id.clone();
     Mock::given(method("GET")).and(path_regex(format!("/containers/{id}/json$")))
         .respond_with(move |_:&Request| {
             let live=observed.load(Ordering::SeqCst);
-            let status=if live {"running"}else{"created"};
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":sealed,"Name":"/headless-1","Config":{"Image":"local:test","Labels":labels},"HostConfig":{"Binds":binds},"State":{"Status":status,"Running":live,"StartedAt":"2026-12-13T10:00:00Z"}}))
+            let has_started=started.fetch_or(live, Ordering::SeqCst) || live;
+            let status=if live {"running"} else if has_started {"exited"} else {"created"};
+            let started_at=if has_started {"2026-12-13T10:00:00Z"} else {"0001-01-01T00:00:00Z"};
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"Id":sealed,"Name":"/headless-1","Config":{"Image":"local:test","Labels":labels},"HostConfig":{"Binds":binds},"State":{"Status":status,"Running":live,"StartedAt":started_at}}))
         }).mount(&f._docker).await;
     let start = running.clone();
     Mock::given(method("POST"))

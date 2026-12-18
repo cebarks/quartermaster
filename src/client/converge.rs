@@ -478,9 +478,8 @@ fn apply_fika_overlay_config(
     Ok(())
 }
 
-/// Render the existing Fika setting edits in an isolated temporary directory.
-/// B1 installs the complete result via its durable atomic patch path; these
-/// legacy writers never touch B1 backing.
+/// Validate and render all requested B1 settings in memory. The waiter discards
+/// this output; only the stopped client’s persisted input is rendered for patching.
 pub(crate) fn render_b1_fika_config(
     input: Option<&[u8]>,
     port: u16,
@@ -497,17 +496,21 @@ pub(crate) fn render_b1_fika_config(
         ("Force IP", force_ip),
         ("Last Version", fika_version.as_deref()),
     ]);
+    let required = edits
+        .iter()
+        .filter_map(|(key, value)| value.is_some().then_some(*key))
+        .collect::<Vec<_>>();
     let mut output = String::with_capacity(text.len());
     let mut seen = std::collections::HashSet::new();
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         if let Some((key, value)) = body.split_once('=') {
-            if let Some(replacement) = edits.get_mut(key.trim()) {
-                anyhow::ensure!(
-                    seen.insert(key.trim()),
-                    "duplicate Fika setting: {}",
-                    key.trim()
-                );
+            let key = match key.trim() {
+                "Use Port Mapping" => "Use UPnP",
+                key => key,
+            };
+            if let Some(replacement) = edits.get_mut(key) {
+                anyhow::ensure!(seen.insert(key), "duplicate Fika setting: {key}");
                 if let Some(next) = replacement.take() {
                     anyhow::ensure!(!next.contains(['\r', '\n']), "invalid multiline Fika value");
                     let start = body.len() - value.trim_start().len();
@@ -520,7 +523,9 @@ pub(crate) fn render_b1_fika_config(
         }
         output.push_str(line);
     }
-    anyhow::ensure!(seen.contains("UDP Port"), "missing Fika UDP Port");
+    for key in required {
+        anyhow::ensure!(seen.contains(key), "missing Fika {key}");
+    }
     Ok(output.into_bytes())
 }
 
@@ -742,6 +747,21 @@ pub fn setup_client_overlay(
     Ok(())
 }
 
+const WINHTTP_ENTRY: &str = r#""winhttp"="native,builtin""#;
+const PROXY_SECTION: &str =
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]";
+const PROXY_ENTRY: &str = "\"ProxyEnable\"=dword:00000000";
+
+/// Minimal Wine registry for a newly allocated client prefix.
+///
+/// B1 creates this only through its descriptor-bound fresh-prefix path; legacy
+/// setup may still patch an existing registry through `ensure_wine_registry`.
+pub(crate) fn initial_wine_registry() -> String {
+    format!(
+        "WINE REGISTRY Version 2\n;; All keys relative to \\\\Registry\\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n[Software\\\\Wine\\\\DllOverrides]\n{WINHTTP_ENTRY}\n\n{PROXY_SECTION}\n{PROXY_ENTRY}\n\n"
+    )
+}
+
 /// Ensure the wine prefix `user.reg` has the registry keys EFT needs under Proton:
 ///
 /// 1. `winhttp=native,builtin` DLL override — BepInEx uses a `winhttp.dll` doorstop
@@ -759,16 +779,12 @@ pub fn setup_client_overlay(
 fn ensure_wine_registry(wine_prefix_dir: &Path) -> Result<()> {
     let user_reg = wine_prefix_dir.join("user.reg");
 
-    let winhttp_entry = r#""winhttp"="native,builtin""#;
-    let proxy_section = "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]";
-    let proxy_entry = "\"ProxyEnable\"=dword:00000000";
-
     if user_reg.exists() {
         let content = std::fs::read_to_string(&user_reg)
             .with_context(|| format!("failed to read {}", user_reg.display()))?;
 
-        let needs_winhttp = !content.contains(winhttp_entry);
-        let needs_proxy = !content.contains(proxy_entry);
+        let needs_winhttp = !content.contains(WINHTTP_ENTRY);
+        let needs_proxy = !content.contains(PROXY_ENTRY);
 
         if !needs_winhttp && !needs_proxy {
             return Ok(());
@@ -782,36 +798,23 @@ fn ensure_wine_registry(wine_prefix_dir: &Path) -> Result<()> {
                     .find('\n')
                     .map(|i| pos + i + 1)
                     .unwrap_or(patched.len());
-                patched.insert_str(insert_at, &format!("{winhttp_entry}\n"));
+                patched.insert_str(insert_at, &format!("{WINHTTP_ENTRY}\n"));
             } else {
                 patched.push_str(&format!(
-                    "\n[Software\\\\Wine\\\\DllOverrides]\n{winhttp_entry}\n\n"
+                    "\n[Software\\\\Wine\\\\DllOverrides]\n{WINHTTP_ENTRY}\n\n"
                 ));
             }
         }
 
         if needs_proxy {
-            patched.push_str(&format!("\n{proxy_section}\n{proxy_entry}\n\n"));
+            patched.push_str(&format!("\n{PROXY_SECTION}\n{PROXY_ENTRY}\n\n"));
         }
 
         std::fs::write(&user_reg, patched)
             .with_context(|| format!("failed to patch {}", user_reg.display()))?;
         debug!("Patched wine registry in {}", user_reg.display());
     } else {
-        let seed = format!(
-            "WINE REGISTRY Version 2\n\
-             ;; All keys relative to \\\\Registry\\\\User\\\\S-1-5-21-0-0-0-1000\n\
-             \n\
-             #arch=win64\n\
-             \n\
-             [Software\\\\Wine\\\\DllOverrides]\n\
-             {winhttp_entry}\n\
-             \n\
-             {proxy_section}\n\
-             {proxy_entry}\n\
-             \n"
-        );
-        std::fs::write(&user_reg, seed)
+        std::fs::write(&user_reg, initial_wine_registry())
             .with_context(|| format!("failed to seed {}", user_reg.display()))?;
         debug!("Seeded wine registry in {}", user_reg.display());
     }
@@ -3265,8 +3268,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn b1_readiness_render_mapping_aliases() {
+        for key in ["Use UPnP", "Use Port Mapping"] {
+            for (old, new) in [("true", false), ("false", true)] {
+                let input = format!("[Network]\r\n# retained\r\nUDP Port = 1\r\n{key} = {old}\r\nOther = unchanged\r\n");
+                let expected = format!("[Network]\r\n# retained\r\nUDP Port = 1\r\n{key} = {new}\r\nOther = unchanged\r\n");
+                assert_eq!(
+                    render_b1_fika_config(Some(input.as_bytes()), 1, None, new, None).unwrap(),
+                    expected.as_bytes()
+                );
+            }
+        }
+        for settings in [
+            "",
+            "Use UPnP = true\nUse Port Mapping = false\n",
+            "Use Port Mapping = false\nUse UPnP = true\n",
+            "Use UPnP = true\nUse UPnP = false\n",
+            "Use Port Mapping = true\nUse Port Mapping = false\n",
+        ] {
+            let input = format!("UDP Port = 1\n{settings}");
+            let error = render_b1_fika_config(Some(input.as_bytes()), 1, None, false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Use UPnP"), "{error}");
+            assert!(!error.contains("true") && !error.contains("false"));
+        }
+    }
+
+    #[test]
+    fn b1_readiness_render_requires_requested_keys() {
+        let complete = "UDP Port = 1\nUse UPnP = true\nForce IP = \nLast Version = old\n";
+        for missing in ["UDP Port", "Use UPnP", "Force IP", "Last Version"] {
+            let input = complete
+                .lines()
+                .filter(|line| !line.starts_with(missing))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let result = render_b1_fika_config(
+                Some(input.as_bytes()),
+                25565,
+                Some("127.0.0.1"),
+                false,
+                Some("2.4.6".into()),
+            );
+            assert!(result.is_err(), "missing requested {missing} was accepted");
+            assert!(result.unwrap_err().to_string().contains(missing));
+        }
+    }
+
+    #[test]
+    fn b1_readiness_render_allows_absent_unrequested_keys() {
+        assert!(render_b1_fika_config(
+            Some(b"UDP Port = 1\nUse UPnP = true\n"),
+            25565,
+            None,
+            false,
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn b1_readiness_render_rejects_ambiguous_input() {
+        for key in ["UDP Port", "Use UPnP", "Force IP", "Last Version"] {
+            let input = format!("UDP Port = 1\nUse UPnP = true\nForce IP = \nLast Version = old\n{key} = duplicate\n");
+            assert!(
+                render_b1_fika_config(Some(input.as_bytes()), 25565, None, false, None).is_err()
+            );
+        }
+        assert!(render_b1_fika_config(Some(b"\xff"), 25565, None, false, None).is_err());
+        assert!(render_b1_fika_config(
+            Some(b"UDP Port = 1\nUse UPnP = true\nForce IP = \n"),
+            25565,
+            Some("bad\nvalue"),
+            false,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
     fn b1_boot_render_preserves_unknown_fika_settings() {
-        let input = b"[Network]\nForce IP = \nUDP Port = 25565\nUse UPnP = false\n[Hidden]\nLast Version = old\n[Unknown]\nKeep = yes\n";
+        let input = b"[Network]\r\n# operator comment\r\nForce IP = \r\nUDP Port = 25565\r\nUse UPnP = false\r\n[Hidden]\r\nLast Version = old\r\n[Unknown]\r\nKeep = yes\r\n";
         let output = render_b1_fika_config(
             Some(input),
             25567,
@@ -3280,7 +3363,9 @@ pub(crate) mod tests {
         assert!(rendered.contains("Force IP = 192.0.2.4"));
         assert!(rendered.contains("Use UPnP = true"));
         assert!(rendered.contains("Last Version = 1.2.3"));
-        assert!(rendered.contains("Keep = yes"));
+        assert!(rendered.contains("# operator comment\r\n"));
+        assert!(rendered.contains("Keep = yes\r\n"));
+        assert!(rendered.contains("Use UPnP = true\r\n"));
         assert!(!rendered.contains("UDP Port = 25565"));
     }
 

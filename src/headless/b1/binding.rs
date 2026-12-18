@@ -4,7 +4,8 @@ use anyhow::{bail, Context as _, Result};
 use bollard::models::ContainerInspectResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 const INSTANCE_LABEL: &str = "quma.b1.instance";
@@ -12,6 +13,14 @@ const REQUEST_LABEL: &str = "quma.b1.request";
 const GAME_DEST: &str = "/opt/tarkov";
 const WINE_DEST: &str = "/.wine";
 const PROOF_KEY: &str = "b1_binding_request";
+const CREATED_ID_KEY: &str = "b1_create_returned_id";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_WINE_REGISTRY_CREATE: std::cell::RefCell<
+        Option<Box<dyn FnOnce(&cap_std::fs::Dir) -> Result<()>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct RootIdentity {
@@ -153,8 +162,8 @@ pub(crate) fn reserve(
     Ok(())
 }
 
-/// Seal only the ID returned by this Create invocation and the exact inspect
-/// result for that ID. It does not resolve the container by its human-readable name.
+/// Journal the exact Create-returned ID before verification, then seal it.
+/// Neither sealing nor recovery resolves a container by its human-readable name.
 pub(crate) async fn seal(ctx: Context<'_>, v: &mut View, id: &str) -> Result<()> {
     let proof = request_proof(v)?;
     if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -164,6 +173,15 @@ pub(crate) async fn seal(ctx: Context<'_>, v: &mut View, id: &str) -> Result<()>
         bail!("B1 request proof belongs to a different client instance");
     }
     verify_request_proof(&proof)?;
+    if let Some(recorded) = v.roots.get(CREATED_ID_KEY) {
+        ensure!(
+            recorded.as_str() == Some(id),
+            "Create-returned ID conflicts with its saved outcome"
+        );
+    } else {
+        v.roots[CREATED_ID_KEY] = json!(id);
+        save_view(ctx.dirs, v)?;
+    }
     let info = ctx.manager.inspect(id).await?;
     verify_inspect(&info, id, &proof, false)?;
     require_creation_state(&info)?;
@@ -181,6 +199,50 @@ pub(crate) async fn seal(ctx: Context<'_>, v: &mut View, id: &str) -> Result<()>
     });
     save_view(ctx.dirs, v)?;
     Ok(())
+}
+
+/// Recover only an exact never-started Create outcome; the caller holds T/P
+/// and proves the reserved bootstrap attempt and its host mount first.
+pub(crate) async fn recover_created(
+    ctx: Context<'_>,
+    v: &mut View,
+    supplied_id: Option<&str>,
+) -> Result<()> {
+    ensure!(v.binding.is_none(), "client binding is already sealed");
+    let proof = request_proof(v)?;
+    ensure!(
+        proof.instance == v.instance && proof.index == v.index,
+        "B1 request proof belongs to a different client instance"
+    );
+    verify_request_proof(&proof)?;
+    verify_private_roots(&proof)?;
+    let recorded = v
+        .roots
+        .get(CREATED_ID_KEY)
+        .map(|value| value.as_str().context("invalid recorded Create ID"))
+        .transpose()?;
+    if let (Some(recorded), Some(supplied)) = (recorded, supplied_id) {
+        ensure!(
+            recorded == supplied,
+            "supplied Create ID conflicts with its saved outcome"
+        );
+    }
+    let id = recorded
+        .or(supplied_id)
+        .context(
+            "unrecorded Create outcome; review and supply --created-id, never clear the receipt",
+        )?
+        .to_owned();
+    ensure!(
+        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Create recovery requires an exact full hexadecimal container ID"
+    );
+    let info = ctx.manager.inspect(&id).await?;
+    verify_inspect(&info, &id, &proof, false)?;
+    require_creation_state(&info)?;
+    // A supplied ID is not a journaled Create return. Prove it completely before
+    // seal can record it, so a bad operator argument cannot poison the receipt.
+    seal(ctx, v, &id).await
 }
 
 /// Return true only for the same fully bound container while running. A
@@ -265,8 +327,24 @@ fn request_proof(v: &View) -> Result<RequestProof> {
 
 fn require_creation_state(info: &ContainerInspectResponse) -> Result<()> {
     let state = info.state.as_ref().context("Create inspect has no state")?;
+    let started = state.started_at.as_deref().is_some_and(|value| {
+        !matches!(
+            value,
+            "" | "0001-01-01T00:00:00Z" | "0001-01-01T00:00:00.000000000Z"
+        )
+    });
     if state.running != Some(false)
         || state.status.as_ref().map(ToString::to_string).as_deref() != Some("created")
+        || state.paused == Some(true)
+        || state.restarting == Some(true)
+        || state.dead == Some(true)
+        || state.oom_killed == Some(true)
+        || state
+            .error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
+        || state.pid.is_some_and(|pid| pid != 0)
+        || started
     {
         bail!("new B1 container is not in the expected never-started created state");
     }
@@ -299,7 +377,15 @@ fn verify_inspect(
         .config
         .as_ref()
         .context("container inspect has no config")?;
-    if config.image.as_deref() != Some(proof.image.as_str()) {
+    let image_matches = match image_id(&proof.image) {
+        Some(expected) => info
+            .image
+            .as_deref()
+            .and_then(image_id)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+        None => config.image.as_deref() == Some(proof.image.as_str()),
+    };
+    if !image_matches {
         bail!("container image differs from the reserved B1 request");
     }
     if config.user.as_deref().unwrap_or_default() != proof.user.as_deref().unwrap_or_default() {
@@ -331,6 +417,11 @@ fn verify_inspect(
     Ok(())
 }
 
+fn image_id(value: &str) -> Option<&str> {
+    let value = value.strip_prefix("sha256:").unwrap_or(value);
+    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(value)
+}
+
 fn verify_binds(binds: &[String], proof: &RequestProof, allow_normalized: bool) -> Result<()> {
     let expected = &proof.requested_binds;
     if binds.len() != expected.len() {
@@ -340,22 +431,49 @@ fn verify_binds(binds: &[String], proof: &RequestProof, allow_normalized: bool) 
         if binds.iter().any(|observed| observed == requested) {
             continue;
         }
-        if !allow_normalized || !has_qualified_normalization(binds, requested) {
+        if !has_qualified_normalization(binds, requested, allow_normalized) {
             bail!("container bind differs from the reserved B1 request");
         }
     }
     Ok(())
 }
 
-fn has_qualified_normalization(binds: &[String], requested: &str) -> bool {
-    let Some((source, destination, _)) = split_bind(requested) else {
+fn has_qualified_normalization(binds: &[String], requested: &str, allow_normalized: bool) -> bool {
+    let Some((source, destination, requested_mode)) = split_bind(requested) else {
         return false;
     };
+    let required: BTreeSet<_> = requested_mode
+        .split(',')
+        .filter(|mode| !mode.is_empty())
+        .collect();
     binds.iter().any(|observed| {
         let Some((seen_source, seen_destination, mode)) = split_bind(observed) else {
             return false;
         };
-        seen_source == source && seen_destination == destination && matches!(mode, "rw" | "")
+        if seen_source != source || seen_destination != destination {
+            return false;
+        }
+        let seen: BTreeSet<_> = mode.split(',').filter(|mode| !mode.is_empty()).collect();
+        if (seen.contains("ro") && required.contains("rw"))
+            || (seen.contains("rw") && required.contains("ro"))
+            || (seen.contains("ro") && seen.contains("rw"))
+            || (seen.contains("z") && seen.contains("Z"))
+        {
+            return false;
+        }
+        let retained = required.iter().all(|option| {
+            seen.contains(option)
+                || (allow_normalized && *option == "rw" && !seen.contains("ro"))
+                || (allow_normalized
+                    && matches!(*option, "z" | "Z")
+                    && !seen.contains("z")
+                    && !seen.contains("Z"))
+        });
+        retained
+            && seen.iter().all(|option| {
+                required.contains(option)
+                    || matches!(*option, "rprivate" | "rbind" | "nosuid" | "nodev")
+            })
     })
 }
 
@@ -366,6 +484,81 @@ fn split_bind(bind: &str) -> Option<(&str, &str, &str)> {
         parts.next()?,
         parts.next().unwrap_or_default(),
     ))
+}
+
+/// Seed the shared minimal Wine registry only for a durably reserved B1 root.
+///
+/// The directory descriptor, rather than a path reopened for each operation,
+/// anchors the create-new write to the exact root reserved in the request proof.
+pub(crate) fn seed_wine_registry(dirs: &QumaDirs, v: &View, t: &T, p: &P) -> Result<()> {
+    t.validate(dirs)?;
+    p.validate(dirs, v.index)?;
+    v.validate(v.index)?;
+    ensure!(
+        v.binding.is_none()
+            && v.start_id.is_none()
+            && v.mount.is_none()
+            && v.pending.is_none()
+            && v.roots.get(CREATED_ID_KEY).is_none()
+            && v.bootstrap
+                .as_ref()
+                .is_some_and(|attempt| attempt.phase == "reserved"),
+        "B1 Wine registry seeding requires a fresh reserved unbound attempt"
+    );
+    ensure!(
+        read_view(dirs, v.index)?.as_ref() == Some(v),
+        "B1 Wine registry seeding requires the reserved view to be persisted"
+    );
+
+    let proof = request_proof(v)?;
+    verify_request_proof(&proof)?;
+    verify_unmounted_roots(v)?;
+    let wine =
+        cap_std::fs::Dir::open_ambient_dir(&proof.wine_source, cap_std::ambient_authority())?;
+    let metadata = wine.dir_metadata()?;
+    use cap_std::fs::MetadataExt as _;
+    ensure!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.dev() == proof.wine_root.device
+            && metadata.ino() == proof.wine_root.inode,
+        "B1 Wine root changed while opening its descriptor"
+    );
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    use cap_std::fs::OpenOptionsExt as _;
+    options
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(test)]
+    BEFORE_WINE_REGISTRY_CREATE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(&wine)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let mut registry = wine.open_with("user.reg", &options).with_context(|| {
+        format!(
+            "refusing to replace existing B1 Wine registry in {}",
+            proof.wine_source.display()
+        )
+    })?;
+    registry.write_all(crate::client::converge::initial_wine_registry().as_bytes())?;
+    registry.sync_all()?;
+    let mut directory_options = cap_std::fs::OpenOptions::new();
+    directory_options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    wine.open_with(".", &directory_options)?.sync_all()?;
+    verify_unmounted_roots(v)?;
+    let final_metadata = wine.dir_metadata()?;
+    ensure!(
+        final_metadata.dev() == proof.wine_root.device
+            && final_metadata.ino() == proof.wine_root.inode,
+        "B1 Wine root changed during registry seeding"
+    );
+    Ok(())
 }
 
 pub(crate) fn verify_unmounted_roots(v: &View) -> Result<()> {
@@ -558,6 +751,230 @@ mod tests {
         }
     }
 
+    fn inspect_for(p: &RequestProof) -> ContainerInspectResponse {
+        serde_json::from_value(json!({
+            "Id": "a".repeat(64),
+            "Image": "f".repeat(64),
+            "Config": {"Image": p.image, "User": "", "Labels": p.labels},
+            "HostConfig": {"Binds": p.requested_binds, "NetworkMode": p.network_mode, "SecurityOpt": p.security_opt},
+            "State": {"Status": "created", "Running": false}
+        })).unwrap()
+    }
+
+    #[test]
+    fn b1_binding_accepts_pinned_image_id_with_podman_display_alias() {
+        for prefix in ["", "sha256:"] {
+            let p = RequestProof {
+                image: format!("{prefix}{}", "f".repeat(64)),
+                ..proof()
+            };
+            let mut info = inspect_for(&p);
+            info.config.as_mut().unwrap().image = Some("ghcr.io/example/headless:latest".into());
+            verify_inspect(&info, &"a".repeat(64), &p, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn b1_binding_rejects_wrong_content_id_even_if_display_name_matches() {
+        let p = RequestProof {
+            image: "e".repeat(64),
+            ..proof()
+        };
+        let info = inspect_for(&p);
+        assert!(verify_inspect(&info, &"a".repeat(64), &p, false).is_err());
+    }
+
+    #[test]
+    fn b1_binding_accepts_podman_restrictive_bind_flags_at_creation() {
+        let p = proof();
+        let observed = [
+            format!("{},rprivate,nosuid,nodev,rbind", p.requested_binds[0]),
+            format!("{},rprivate,rbind", p.requested_binds[1]),
+        ];
+        verify_binds(&observed, &p, false).unwrap();
+    }
+
+    #[test]
+    fn b1_binding_rejects_unsafe_bind_normalization() {
+        let p = proof();
+        for mode in [
+            "rw,Z,rshared",
+            "rw,Z,rslave",
+            "ro,Z",
+            "rw,z",
+            "rw,Z,unknown",
+        ] {
+            let observed = [
+                format!("{}:/opt/tarkov:{mode}", p.game_source.display()),
+                p.requested_binds[1].clone(),
+            ];
+            assert!(
+                verify_binds(&observed, &p, false).is_err(),
+                "accepted {mode}"
+            );
+        }
+        let mut readonly = p.clone();
+        readonly.requested_binds[0] = format!("{}:/opt/tarkov:ro,Z", p.game_source.display());
+        let writable = [
+            format!("{}:/opt/tarkov:rw", p.game_source.display()),
+            p.requested_binds[1].clone(),
+        ];
+        assert!(
+            verify_binds(&writable, &readonly, true).is_err(),
+            "read-only bind became writable"
+        );
+    }
+
+    #[tokio::test]
+    async fn b1_binding_journals_and_recovers_exact_create_outcomes() {
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let manager = crate::container::tests::manager(&server.uri());
+        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", 6969).unwrap();
+        let config = crate::config::Config::default();
+        let ctx = super::super::Context {
+            dirs: &dirs,
+            manager: &manager,
+            db: &db,
+            spt: &spt,
+            config: &config,
+        };
+        let mut view = View::new(1);
+        let mut opts = CreateContainerOpts {
+            name: "fika-headless-1".into(),
+            image: "e".repeat(64),
+            env: vec![],
+            volumes: vec![],
+            overlay_mounts: vec![crate::container::OverlayMount {
+                lower_dir: dirs.headless_base.clone(),
+                upper_dir: dirs.headless_upper(1),
+                work_dir: dirs.headless_work(1),
+            }],
+            ports: vec![],
+            labels: vec![],
+            user: None,
+            healthcheck: None,
+            devices: vec![],
+            security_opt: vec![],
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            network_mode: None,
+        };
+        reserve(&dirs, &dirs.headless_base, &mut view, &mut opts).unwrap();
+        let proof = request_proof(&view).unwrap();
+        let id = "a".repeat(64);
+        let mut info = inspect_for(&proof);
+        info.image = Some("f".repeat(64));
+        let response =
+            std::sync::Arc::new(parking_lot::Mutex::new(serde_json::to_value(info).unwrap()));
+        let inspect_response = response.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(format!(r"/containers/{id}/json$")))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(inspect_response.lock().clone())
+            })
+            .mount(&server)
+            .await;
+        let error = seal(ctx, &mut view, &id).await.unwrap_err().to_string();
+        assert!(error.contains("container image differs"), "{error}");
+        let saved = read_view(&dirs, 1).unwrap().unwrap();
+        assert!(saved.binding.is_none());
+        assert_eq!(
+            saved
+                .roots
+                .get("b1_create_returned_id")
+                .and_then(Value::as_str),
+            Some(id.as_str()),
+            "Create-returned ID must survive a failed seal"
+        );
+        response.lock()["Image"] = json!(proof.image);
+        response.lock()["Config"]["Image"] = json!("ghcr.io/example/headless:latest");
+        for legacy in [false, true] {
+            let mut pending = saved.clone();
+            if legacy {
+                // Model the durable bytes written before Create-ID journaling existed.
+                pending
+                    .roots
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(CREATED_ID_KEY);
+            }
+            save_view(&dirs, &pending).unwrap();
+            let before = std::fs::read(client_dir(&dirs, 1).join("view.json")).unwrap();
+            let wrong_id = "b".repeat(64);
+            assert!(recover_created(ctx, &mut pending, Some(&wrong_id))
+                .await
+                .is_err());
+            assert_eq!(
+                std::fs::read(client_dir(&dirs, 1).join("view.json")).unwrap(),
+                before,
+                "invalid supplied ID poisoned the durable receipt"
+            );
+            for state in [
+                json!({"Status":"running","Running":true}),
+                json!({"Status":"created","Running":false,"StartedAt":"2026-12-15T12:00:00Z"}),
+                json!({"Status":"created","Running":false,"Pid":42}),
+                json!({"Status":"created","Running":false,"Paused":true}),
+                json!({"Status":"created","Running":false,"Dead":true}),
+                json!({"Status":"created","Running":false,"OOMKilled":true}),
+                json!({"Status":"created","Running":false,"Error":"OCI runtime failure"}),
+            ] {
+                response.lock()["State"] = state;
+                assert!(recover_created(ctx, &mut pending, Some(&id)).await.is_err());
+                assert_eq!(
+                    std::fs::read(client_dir(&dirs, 1).join("view.json")).unwrap(),
+                    before
+                );
+            }
+            response.lock()["State"] =
+                json!({"Status":"created","Running":false,"StartedAt":"0001-01-01T00:00:00Z"});
+            let original_labels = response.lock()["Config"]["Labels"].clone();
+            response.lock()["Config"]["Labels"][INSTANCE_LABEL] = json!("foreign-instance");
+            assert!(recover_created(ctx, &mut pending, Some(&id)).await.is_err());
+            assert_eq!(
+                std::fs::read(client_dir(&dirs, 1).join("view.json")).unwrap(),
+                before
+            );
+            response.lock()["Config"]["Labels"] = original_labels;
+            let original_upper = proof.upper_source.with_file_name("saved-upper");
+            std::fs::rename(&proof.upper_source, &original_upper).unwrap();
+            std::fs::create_dir(&proof.upper_source).unwrap();
+            assert!(recover_created(ctx, &mut pending, Some(&id)).await.is_err());
+            assert_eq!(
+                std::fs::read(client_dir(&dirs, 1).join("view.json")).unwrap(),
+                before
+            );
+            std::fs::remove_dir(&proof.upper_source).unwrap();
+            std::fs::rename(&original_upper, &proof.upper_source).unwrap();
+            if legacy {
+                assert!(recover_created(ctx, &mut pending, None).await.is_err());
+            }
+            recover_created(ctx, &mut pending, legacy.then_some(id.as_str()))
+                .await
+                .unwrap();
+            assert_eq!(pending.binding.as_ref().unwrap().id, id);
+            assert_eq!(
+                read_view(&dirs, 1).unwrap().unwrap().binding.unwrap().id,
+                id
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method == "GET"),
+            "binding recovery must not Create, Start, Stop or resolve by name"
+        );
+    }
+
     #[test]
     fn b1_binding_accepts_and_replaces_the_existing_canonical_wine_request() {
         let wine = VolumeMount {
@@ -610,5 +1027,136 @@ mod tests {
             Path::new("/wine"),
         )
         .is_err());
+    }
+
+    async fn reserved_seed_fixture() -> (tempfile::TempDir, QumaDirs, View, T, P) {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(&dirs.headless_base).unwrap();
+        let mut view = View::new(1);
+        view.bootstrap = Some(super::super::bootstrap::Attempt {
+            id: token(),
+            phase: "reserved".into(),
+        });
+        let mut opts = CreateContainerOpts {
+            name: "fika-headless-1".into(),
+            image: "headless:test".into(),
+            env: vec![],
+            volumes: vec![],
+            overlay_mounts: vec![crate::container::OverlayMount {
+                lower_dir: dirs.headless_base.clone(),
+                upper_dir: dirs.headless_upper(1),
+                work_dir: dirs.headless_work(1),
+            }],
+            ports: vec![],
+            labels: vec![],
+            user: None,
+            healthcheck: None,
+            devices: vec![],
+            security_opt: vec![],
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            network_mode: None,
+        };
+        reserve(&dirs, &dirs.headless_base, &mut view, &mut opts).unwrap();
+        save_view(&dirs, &view).unwrap();
+        let t = crate::server_transition::acquire(&dirs).await.unwrap();
+        let p = std::sync::Arc::new(
+            crate::headless::exclusions::PolicyOperationGuard::acquire(&dirs, 1).unwrap(),
+        );
+        (root, dirs, view, t, p)
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_foreign_transition_authority_before_writing() {
+        let (_root_a, dirs_a, _view_a, t_a, p_a) = reserved_seed_fixture().await;
+        let (_root_b, dirs_b, view_b, _t_b, _p_b) = reserved_seed_fixture().await;
+
+        let error = seed_wine_registry(&dirs_b, &view_b, &t_a, &p_a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("transition guard belongs to another installation"),
+            "unexpected refusal: {error}"
+        );
+        assert!(!dirs_a.headless_wine_prefix(1).join("user.reg").exists());
+        assert!(!dirs_b.headless_wine_prefix(1).join("user.reg").exists());
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_wrong_client_policy_authority_before_writing() {
+        let (_root, dirs, mut view, t, p) = reserved_seed_fixture().await;
+        view.index = 2;
+
+        let error = seed_wine_registry(&dirs, &view, &t, &p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("policy operation guard belongs to another client"),
+            "unexpected refusal: {error}"
+        );
+        assert!(!dirs.headless_wine_prefix(1).join("user.reg").exists());
+        assert!(!dirs.headless_wine_prefix(2).join("user.reg").exists());
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_view_that_differs_from_persisted_reservation() {
+        let (_root, dirs, mut view, t, p) = reserved_seed_fixture().await;
+        let registry = dirs.headless_wine_prefix(1).join("user.reg");
+        let sentinel = b"persisted reservation sentinel\n";
+        std::fs::write(&registry, sentinel).unwrap();
+        view.bootstrap.as_mut().unwrap().id = token();
+
+        let error = seed_wine_registry(&dirs, &view, &t, &p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("requires the reserved view to be persisted"),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(std::fs::read(registry).unwrap(), sentinel);
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_existing_registry_without_changing_its_bytes() {
+        let (_root, dirs, view, t, p) = reserved_seed_fixture().await;
+        let registry = dirs.headless_wine_prefix(1).join("user.reg");
+        let before = b"operator registry bytes\n";
+        std::fs::write(&registry, before).unwrap();
+
+        assert!(seed_wine_registry(&dirs, &view, &t, &p).is_err());
+        assert_eq!(std::fs::read(registry).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_symlink_destination_without_touching_sentinel() {
+        use std::os::unix::fs::symlink;
+
+        let (root, dirs, view, t, p) = reserved_seed_fixture().await;
+        let sentinel = root.path().join("sentinel.reg");
+        let sentinel_bytes = b"outside registry sentinel\n";
+        std::fs::write(&sentinel, sentinel_bytes).unwrap();
+        symlink(&sentinel, dirs.headless_wine_prefix(1).join("user.reg")).unwrap();
+
+        assert!(seed_wine_registry(&dirs, &view, &t, &p).is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), sentinel_bytes);
+    }
+
+    #[tokio::test]
+    async fn b1_seed_refuses_replaced_root_and_nonfresh_attempt_before_writing() {
+        let (_root, dirs, mut view, t, p) = reserved_seed_fixture().await;
+        let wine = dirs.headless_wine_prefix(1);
+        let moved = wine.with_extension("original");
+        std::fs::rename(&wine, &moved).unwrap();
+        std::fs::create_dir(&wine).unwrap();
+
+        assert!(seed_wine_registry(&dirs, &view, &t, &p).is_err());
+        assert!(!wine.join("user.reg").exists());
+
+        std::fs::remove_dir(&wine).unwrap();
+        std::fs::rename(&moved, &wine).unwrap();
+        view.start_id = Some("attempted-start".into());
+        assert!(seed_wine_registry(&dirs, &view, &t, &p).is_err());
+        assert!(!wine.join("user.reg").exists());
     }
 }

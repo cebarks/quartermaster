@@ -28,6 +28,9 @@ pub enum HeadlessAction {
         client: u32,
         #[arg(long)]
         attempt: String,
+        /// Reviewed full ID of a never-started Create outcome missing from the journal
+        #[arg(long)]
+        created_id: Option<String>,
     },
     /// Review or quarantine an exact certified, untracked publication unit
     RetireUntracked {
@@ -422,8 +425,16 @@ async fn generation_action(
                 );
             }
         }
-        HeadlessAction::ResumeBootstrap { client, attempt } => {
-            b1::bootstrap::resume(ctx, *client, attempt).await?
+        HeadlessAction::ResumeBootstrap {
+            client,
+            attempt,
+            created_id,
+        } => {
+            if let Some(id) = created_id {
+                b1::bootstrap::resume_with_created_id(ctx, *client, attempt, Some(id)).await?
+            } else {
+                b1::bootstrap::resume(ctx, *client, attempt).await?
+            }
         }
         _ => bail!("invalid generation command"),
     }
