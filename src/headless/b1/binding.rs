@@ -14,6 +14,7 @@ const GAME_DEST: &str = "/opt/tarkov";
 const WINE_DEST: &str = "/.wine";
 const PROOF_KEY: &str = "b1_binding_request";
 const CREATED_ID_KEY: &str = "b1_create_returned_id";
+const CREATE_RETRY_KEY: &str = "b1_create_retry";
 
 #[cfg(test)]
 thread_local! {
@@ -55,36 +56,35 @@ struct RequestProof {
     requested_binds: Vec<String>,
 }
 
-/// Replace the native `:O` game bind with B1's already-mounted stable view.
-/// The expected request is persisted into the view before ContainerManager sees it.
-pub(crate) fn reserve(
-    dirs: &QumaDirs,
-    _base: &Path,
-    v: &mut View,
-    opts: &mut CreateContainerOpts,
-) -> Result<()> {
-    if v.index == 0 || v.index > 16 || v.binding.is_some() || v.roots.get(PROOF_KEY).is_some() {
-        bail!("B1 binding reservation is not a fresh instance");
-    }
-    let game_source = dirs.headless_runtime(v.index);
-    let wine_source = dirs.headless_wine_prefix(v.index);
-    let upper = super::upper(dirs, v.index);
-    let work = super::work(dirs, v.index);
-    // Establish every dedicated root before validating the requested bind. The
-    // nested installation's QumaDirs path is authoritative, never install_dir.
-    create_fresh_roots(dirs, &game_source, &upper, &work, &wine_source)?;
-    validate_roots(&dirs.headless_base, &game_source, &wine_source)?;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRetryProof {
+    index: u32,
+    instance: String,
+    attempt_id: String,
+    options_fingerprint: String,
+}
 
-    if opts.overlay_mounts.len() != 1 {
-        bail!("B1 creation requires exactly the expected native game overlay to replace");
-    }
+fn prepare_options(dirs: &QumaDirs, index: u32, opts: &mut CreateContainerOpts) -> Result<()> {
+    let binds = opts
+        .volumes
+        .iter()
+        .map(volume_bind)
+        .collect::<Result<Vec<_>>>()?;
+    unique_bind_destinations(&binds)?;
+    let game_source = dirs.headless_runtime(index);
+    let wine_source = dirs.headless_wine_prefix(index);
+    ensure!(
+        opts.overlay_mounts.len() == 1,
+        "B1 creation requires exactly the expected native game overlay to replace"
+    );
     let native = &opts.overlay_mounts[0];
-    if native.lower_dir != dirs.headless_base
-        || native.upper_dir != dirs.headless_upper(v.index)
-        || native.work_dir != dirs.headless_work(v.index)
-    {
-        bail!("B1 creation options contain an unexpected native game overlay");
-    }
+    ensure!(
+        native.lower_dir == dirs.headless_base
+            && native.upper_dir == dirs.headless_upper(index)
+            && native.work_dir == dirs.headless_work(index),
+        "B1 creation options contain an unexpected native game overlay"
+    );
     for volume in &opts.volumes {
         if volume.container_path == GAME_DEST
             || volume.container_path.starts_with("/opt/tarkov/")
@@ -96,22 +96,152 @@ pub(crate) fn reserve(
             bail!("B1 creation options contain an unexpected Wine bind");
         }
     }
-
     opts.volumes
         .retain(|volume| volume.container_path != WINE_DEST);
     opts.overlay_mounts.clear();
     opts.volumes.push(VolumeMount {
-        host_path: game_source.clone(),
+        host_path: game_source,
         container_path: GAME_DEST.to_owned(),
         read_only: false,
         selinux: SelinuxLabel::Private,
     });
     opts.volumes.push(VolumeMount {
-        host_path: wine_source.clone(),
+        host_path: wine_source,
         container_path: WINE_DEST.to_owned(),
         read_only: false,
         selinux: SelinuxLabel::Private,
     });
+    Ok(())
+}
+
+fn options_fingerprint(v: &View, opts: &CreateContainerOpts) -> Result<String> {
+    let attempt = v
+        .bootstrap
+        .as_ref()
+        .context("bootstrap attempt is missing")?;
+    let CreateContainerOpts {
+        name,
+        image,
+        env,
+        volumes,
+        overlay_mounts,
+        ports,
+        labels: _,
+        user,
+        healthcheck,
+        devices,
+        security_opt,
+        cpuset_cpus,
+        cpuset_mems,
+        network_mode,
+    } = opts;
+    // Exhaustive destructuring makes new Create fields require a fingerprint review.
+    // Only this attempt-bound digest is persisted, never environment values.
+    let options = json!({
+        "index": v.index,
+        "instance": v.instance,
+        "attempt_id": attempt.id,
+        "name": name,
+        "image": image,
+        "env": env,
+        "volumes": volumes.iter().map(volume_bind).collect::<Result<Vec<_>>>()?,
+        "overlay_mounts": overlay_mounts.iter().map(|mount| mount.to_bind_string()).collect::<Vec<_>>(),
+        "ports": ports.iter().map(|port| (port.host_port, port.container_key())).collect::<Vec<_>>(),
+        "labels": opts.all_labels(),
+        "user": user,
+        "healthcheck": healthcheck,
+        "devices": devices,
+        "security_opt": security_opt,
+        "cpuset_cpus": cpuset_cpus,
+        "cpuset_mems": cpuset_mems,
+        "network_mode": network_mode,
+    });
+    Ok(digest(&serde_json::to_vec(&options)?))
+}
+
+pub(crate) fn prepare_retry_options(
+    dirs: &QumaDirs,
+    v: &View,
+    opts: &mut CreateContainerOpts,
+) -> Result<()> {
+    let attempt = v
+        .bootstrap
+        .as_ref()
+        .context("bootstrap attempt is missing")?;
+    ensure!(
+        attempt.phase == "create_pre_dispatch"
+            && v.binding.is_none()
+            && v.mount.is_none()
+            && v.pending.is_none()
+            && v.selected.is_none()
+            && v.start_id.is_none()
+            && v.private.is_null()
+            && v.roots.get(CREATED_ID_KEY).is_none()
+            && v.roots.get("b1_binding_sealed").is_none(),
+        "Create retry requires an untouched pre-dispatch reservation"
+    );
+    ensure!(
+        read_view(dirs, v.index)?.as_ref() == Some(v),
+        "pre-dispatch reservation changed"
+    );
+    let retry: CreateRetryProof = serde_json::from_value(
+        v.roots
+            .get(CREATE_RETRY_KEY)
+            .context("Create retry proof is missing")?
+            .clone(),
+    )
+    .context("invalid Create retry proof")?;
+    ensure!(
+        retry.index == v.index && retry.instance == v.instance && retry.attempt_id == attempt.id,
+        "Create retry proof belongs to another attempt"
+    );
+    let proof = request_proof(v)?;
+    ensure!(
+        proof.index == v.index && proof.instance == v.instance,
+        "B1 request proof belongs to another client instance"
+    );
+    verify_unmounted_roots(v)?;
+    prepare_options(dirs, v.index, opts)?;
+    let mut labels: BTreeMap<String, String> = opts.all_labels().into_iter().collect();
+    labels.insert(INSTANCE_LABEL.to_owned(), v.instance.clone());
+    let request_hash = hash_request(
+        opts,
+        &labels,
+        [
+            &proof.runtime_root,
+            &proof.upper_root,
+            &proof.work_root,
+            &proof.wine_root,
+        ],
+    )?;
+    labels.insert(REQUEST_LABEL.to_owned(), request_hash.clone());
+    opts.labels = labels.into_iter().collect();
+    ensure!(
+        request_hash == proof.request_hash
+            && options_fingerprint(v, opts)? == retry.options_fingerprint,
+        "current Create options differ from the pre-dispatch reservation; preserve the receipt and prefix"
+    );
+    Ok(())
+}
+
+/// Replace the native `:O` game bind with B1's already-mounted stable view.
+/// The expected request is persisted into the view before ContainerManager sees it.
+pub(crate) fn reserve(
+    dirs: &QumaDirs,
+    _base: &Path,
+    v: &mut View,
+    opts: &mut CreateContainerOpts,
+) -> Result<()> {
+    if v.index == 0 || v.index > 16 || v.binding.is_some() || v.roots.get(PROOF_KEY).is_some() {
+        bail!("B1 binding reservation is not a fresh instance");
+    }
+    prepare_options(dirs, v.index, opts)?;
+    let game_source = dirs.headless_runtime(v.index);
+    let wine_source = dirs.headless_wine_prefix(v.index);
+    let upper = super::upper(dirs, v.index);
+    let work = super::work(dirs, v.index);
+    create_fresh_roots(dirs, &game_source, &upper, &work, &wine_source)?;
+    validate_roots(&dirs.headless_base, &game_source, &wine_source)?;
 
     let instance = v.instance.clone();
     if instance.is_empty() {
@@ -158,6 +288,19 @@ pub(crate) fn reserve(
         security_opt: opts.security_opt.clone(),
         requested_binds,
     })?;
+    if let Some(attempt) = v
+        .bootstrap
+        .as_ref()
+        .filter(|a| a.phase == "create_pre_dispatch")
+    {
+        let retry = CreateRetryProof {
+            index: v.index,
+            instance: v.instance.clone(),
+            attempt_id: attempt.id.clone(),
+            options_fingerprint: options_fingerprint(v, opts)?,
+        };
+        v.roots[CREATE_RETRY_KEY] = serde_json::to_value(retry)?;
+    }
     save_view(dirs, v)?;
     Ok(())
 }
@@ -294,6 +437,7 @@ pub(crate) async fn inspect_process(ctx: Context<'_>, v: &View) -> Result<(bool,
 }
 
 fn verify_request_proof(proof: &RequestProof) -> Result<()> {
+    unique_bind_destinations(&proof.requested_binds)?;
     let mut labels = proof.labels.clone();
     let stored_hash = labels
         .remove(REQUEST_LABEL)
@@ -422,8 +566,22 @@ fn image_id(value: &str) -> Option<&str> {
     (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(value)
 }
 
+fn unique_bind_destinations(binds: &[String]) -> Result<()> {
+    let mut destinations = BTreeSet::new();
+    for bind in binds {
+        let (_, destination, _) = split_bind(bind).context("invalid B1 bind syntax")?;
+        ensure!(
+            destinations.insert(destination),
+            "B1 bind proof contains duplicate destinations"
+        );
+    }
+    Ok(())
+}
+
 fn verify_binds(binds: &[String], proof: &RequestProof, allow_normalized: bool) -> Result<()> {
     let expected = &proof.requested_binds;
+    unique_bind_destinations(expected)?;
+    unique_bind_destinations(binds)?;
     if binds.len() != expected.len() {
         bail!("container bind count differs from the reserved B1 request");
     }
@@ -500,9 +658,10 @@ pub(crate) fn seed_wine_registry(dirs: &QumaDirs, v: &View, t: &T, p: &P) -> Res
             && v.mount.is_none()
             && v.pending.is_none()
             && v.roots.get(CREATED_ID_KEY).is_none()
-            && v.bootstrap
-                .as_ref()
-                .is_some_and(|attempt| attempt.phase == "reserved"),
+            && v.bootstrap.as_ref().is_some_and(|attempt| matches!(
+                attempt.phase.as_str(),
+                "reserved" | "create_pre_dispatch"
+            )),
         "B1 Wine registry seeding requires a fresh reserved unbound attempt"
     );
     ensure!(
@@ -792,6 +951,169 @@ mod tests {
             format!("{},rprivate,rbind", p.requested_binds[1]),
         ];
         verify_binds(&observed, &p, false).unwrap();
+    }
+
+    #[test]
+    fn b1_review_bootstrap_duplicate_requested_binds_cannot_hide_an_extra_observation() {
+        let mut p = proof();
+        let extra = "/quma/operator-data:/operator-data:rw,Z".to_owned();
+        p.requested_binds.extend([extra.clone(), extra]);
+        for allow_normalized in [false, true] {
+            let mut info = inspect_for(&p);
+            let binds = info.host_config.as_mut().unwrap().binds.as_mut().unwrap();
+            *binds.last_mut().unwrap() = "/quma/unrequested:/unrequested:rw,Z".into();
+            if allow_normalized {
+                for bind in binds {
+                    *bind = format!("{bind},rprivate,rbind");
+                }
+            }
+            assert!(
+                verify_inspect(&info, &"a".repeat(64), &p, allow_normalized).is_err(),
+                "one observed bind satisfied two requested binds (normalized={allow_normalized})"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_review_bootstrap_reservation_rejects_duplicate_other_bind_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let mut view = View::new(1);
+        let volume = || VolumeMount {
+            host_path: root.path().join("operator-data"),
+            container_path: "/operator-data".into(),
+            read_only: false,
+            selinux: SelinuxLabel::Private,
+        };
+        let mut opts = CreateContainerOpts {
+            name: "fika-headless-1".into(),
+            image: "headless:test".into(),
+            env: vec![],
+            volumes: vec![volume(), volume()],
+            overlay_mounts: vec![crate::container::OverlayMount {
+                lower_dir: dirs.headless_base.clone(),
+                upper_dir: dirs.headless_upper(1),
+                work_dir: dirs.headless_work(1),
+            }],
+            ports: vec![],
+            labels: vec![],
+            user: None,
+            healthcheck: None,
+            devices: vec![],
+            security_opt: vec![],
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            network_mode: None,
+        };
+        assert!(
+            reserve(&dirs, &dirs.headless_base, &mut view, &mut opts).is_err(),
+            "duplicate non-game/Wine binds reached the durable request proof"
+        );
+    }
+
+    #[test]
+    fn b1_review_bootstrap_retry_requires_full_options_original_roots_and_attempt() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let config = crate::config::Config::default();
+        let headless = crate::config::HeadlessConfig {
+            ntsync: false,
+            ..Default::default()
+        };
+        let mut original = crate::client::converge::client_create_options(
+            &dirs,
+            &config,
+            &headless,
+            1,
+            "profile-1",
+            false,
+            &crate::numa::NumaTopology::empty(),
+        )
+        .unwrap();
+        original
+            .env
+            .push(("TEST_CREDENTIAL".into(), "do-not-persist-this-value".into()));
+        let mut view = View::new(1);
+        view.bootstrap = Some(super::super::bootstrap::Attempt {
+            id: token(),
+            phase: "create_pre_dispatch".into(),
+        });
+        let mut reserved = original.clone();
+        reserve(&dirs, &dirs.headless_base, &mut view, &mut reserved).unwrap();
+        let receipt = client_dir(&dirs, 1).join("view.json");
+        let before = fs::read(&receipt).unwrap();
+        assert!(!String::from_utf8(before.clone())
+            .unwrap()
+            .contains("do-not-persist-this-value"));
+        prepare_retry_options(&dirs, &view, &mut original.clone()).unwrap();
+        let changes: &[(&str, fn(&mut CreateContainerOpts))] = &[
+            ("name", |o| o.name.push_str("-changed")),
+            ("image", |o| o.image.push_str("-changed")),
+            ("environment", |o| o.env[0].1.push_str("-changed")),
+            ("volume", |o| o.volumes[0].read_only = true),
+            ("overlay", |o| o.overlay_mounts[0].upper_dir.push("changed")),
+            ("ports", |o| {
+                o.ports.push(crate::container::PortMapping {
+                    host_port: 9000,
+                    container_port: 9000,
+                    protocol: crate::container::Protocol::Udp,
+                })
+            }),
+            ("labels", |o| {
+                o.labels.push(("changed".into(), "true".into()))
+            }),
+            ("user", |o| o.user = Some("1234".into())),
+            ("healthcheck", |o| o.healthcheck = Some(Default::default())),
+            ("devices", |o| {
+                o.devices.push(bollard::models::DeviceMapping {
+                    path_on_host: Some("/dev/changed".into()),
+                    path_in_container: Some("/dev/changed".into()),
+                    cgroup_permissions: Some("rwm".into()),
+                })
+            }),
+            ("security", |o| {
+                o.security_opt.push("no-new-privileges".into())
+            }),
+            ("cpus", |o| o.cpuset_cpus = Some("0".into())),
+            ("memory nodes", |o| o.cpuset_mems = Some("0".into())),
+            ("network", |o| o.network_mode = None),
+        ];
+        for (field, change) in changes {
+            let mut changed = original.clone();
+            change(&mut changed);
+            assert!(
+                prepare_retry_options(&dirs, &view, &mut changed).is_err(),
+                "changed {field} was accepted for retry"
+            );
+            assert_eq!(fs::read(&receipt).unwrap(), before);
+        }
+        for path in [
+            dirs.headless_runtime(1),
+            upper(&dirs, 1),
+            work(&dirs, 1),
+            dirs.headless_wine_prefix(1),
+        ] {
+            fs::write(path.join("sentinel"), b"reserved private bytes").unwrap();
+            let retained = path.with_extension("retained");
+            fs::rename(&path, &retained).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(prepare_retry_options(&dirs, &view, &mut original.clone()).is_err());
+            assert_eq!(fs::read(&receipt).unwrap(), before);
+            assert_eq!(
+                fs::read(retained.join("sentinel")).unwrap(),
+                b"reserved private bytes"
+            );
+            assert!(!path.join("sentinel").exists());
+            fs::remove_dir(&path).unwrap();
+            fs::rename(retained, path).unwrap();
+        }
+        view.bootstrap.as_mut().unwrap().id = token();
+        save_view(&dirs, &view).unwrap();
+        let changed_attempt = fs::read(&receipt).unwrap();
+        assert!(prepare_retry_options(&dirs, &view, &mut original.clone()).is_err());
+        assert_eq!(fs::read(receipt).unwrap(), changed_attempt);
     }
 
     #[test]

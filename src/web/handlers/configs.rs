@@ -41,7 +41,7 @@ struct ConfigEditorTemplate {
     filename: String,
     content: String,
     can_edit: bool,
-    server_running: bool,
+    server_stopped: bool,
 }
 
 #[derive(Template)]
@@ -56,6 +56,7 @@ struct ConfigHistoryTemplate {
     filename: String,
     entries: Vec<crate::config_mgmt::HistoryEntry>,
     can_restore: bool,
+    server_stopped: bool,
 }
 
 #[derive(Template)]
@@ -71,6 +72,7 @@ struct ConfigHistoryViewTemplate {
     rev: String,
     content: String,
     can_restore: bool,
+    server_stopped: bool,
 }
 
 // -- Path extractors --
@@ -99,6 +101,224 @@ pub struct HistoryViewQuery {
 }
 
 // -- Helpers --
+
+const UNMANAGED_CONFIG_GUIDANCE: &str = "Config edits require a layered install with its runtime unmounted and the local server endpoint refusing connections. Stop the server, unmount the runtime, and retry; remote, responsive, or uncertain endpoints are not accepted as stopped proof.";
+
+fn unmanaged_loopback_endpoint(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    let address = host.parse::<std::net::IpAddr>().ok()?;
+    (address.is_loopback() && port != 0).then_some(std::net::SocketAddr::new(address, port))
+}
+
+fn unmanaged_server_endpoint(
+    config: &crate::config::Config,
+    dirs: &crate::dirs::QumaDirs,
+) -> Option<std::net::SocketAddr> {
+    // Only fall back to a complete HTTP config, never to guessed address fields.
+    let http = if config.server_host.is_none() || config.server_port.is_none() {
+        crate::spt::detect::read_http_config(&dirs.spt_server)
+    } else {
+        None
+    };
+    let host = config
+        .server_host
+        .as_deref()
+        .or_else(|| http.as_ref().map(|(host, _)| host.as_str()))?;
+    let port = config
+        .server_port
+        .or_else(|| http.as_ref().map(|(_, port)| *port))?;
+    unmanaged_loopback_endpoint(host, port)
+}
+
+fn unmanaged_runtime_unmounted(dirs: &crate::dirs::QumaDirs) -> bool {
+    let overlay = dirs.spt_overlay();
+    #[cfg(test)]
+    if let Some(mountinfo) = b1_review_strict_tests::mountinfo_for(&overlay.merged_dir) {
+        return mountinfo.is_ok_and(|bytes| overlay.require_unmounted_in(&bytes).is_ok());
+    }
+    overlay.require_unmounted().is_ok()
+}
+
+fn unmanaged_config_probe_allows_edit(
+    legacy: bool,
+    mounted: Result<bool, ()>,
+    endpoint: Option<std::net::SocketAddr>,
+    probe: std::io::Result<()>,
+) -> bool {
+    !legacy
+        && matches!(mounted, Ok(false))
+        && endpoint.is_some()
+        && matches!(probe, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+async fn unmanaged_config_edit_allowed(
+    config: &crate::config::Config,
+    dirs: &crate::dirs::QumaDirs,
+) -> bool {
+    if dirs.is_legacy() || !unmanaged_runtime_unmounted(dirs) {
+        return false;
+    }
+    let Some(endpoint) = unmanaged_server_endpoint(config, dirs) else {
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(probe) = b1_review_strict_tests::probe_for(dirs, endpoint) {
+        return unmanaged_config_probe_allows_edit(false, Ok(false), Some(endpoint), probe);
+    }
+    let probe = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(endpoint),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "loopback connection timed out",
+        )),
+    };
+    unmanaged_config_probe_allows_edit(false, Ok(false), Some(endpoint), probe)
+}
+
+async fn config_server_stopped(state: &AppState) -> bool {
+    let config = state.config_cloned();
+    if config.server_container.is_none() {
+        let Ok(guard) = crate::server_transition::acquire(&state.dirs).await else {
+            return false;
+        };
+        return unmanaged_config_edit_allowed(&config, &state.dirs).await
+            && guard.validate(&state.dirs).is_ok();
+    }
+    crate::server_transition::server_running_for_update(
+        &config,
+        &state.dirs,
+        state.container_mgr.as_deref(),
+    )
+    .await
+    .map(|running| !running)
+    .unwrap_or(false)
+}
+
+async fn prepare_config_update(
+    state: &AppState,
+    transition: std::sync::Arc<crate::server_transition::TransitionGuard>,
+    config: &crate::config::Config,
+    dirs: &crate::dirs::QumaDirs,
+) -> Result<crate::server_transition::PreparedUpdate, WebError> {
+    if config.server_container.is_none() {
+        if !unmanaged_config_edit_allowed(config, dirs).await {
+            return Err(WebError::Conflict(UNMANAGED_CONFIG_GUIDANCE.to_string()));
+        }
+        #[cfg(test)]
+        b1_review_strict_tests::record_preparation(dirs);
+        let prepared = crate::server_transition::prepare_unmanaged_config_update(transition, dirs)
+            .await
+            .map_err(|_| WebError::Conflict(UNMANAGED_CONFIG_GUIDANCE.to_string()))?;
+        if !unmanaged_config_edit_allowed(config, dirs).await {
+            return Err(WebError::Conflict(UNMANAGED_CONFIG_GUIDANCE.to_string()));
+        }
+        return Ok(prepared);
+    }
+    crate::server_transition::prepare_update(
+        transition,
+        config,
+        dirs,
+        state.container_mgr.as_deref(),
+        None,
+    )
+    .await
+    .map_err(config_preparation_error)
+}
+
+fn config_preparation_error(error: anyhow::Error) -> WebError {
+    if error.is::<crate::server_transition::ServerRunning>() {
+        WebError::Conflict(
+            "Stop the server before saving or restoring configuration, then retry.".to_string(),
+        )
+    } else {
+        WebError::from(error)
+    }
+}
+
+#[cfg(test)]
+mod unmanaged_config_policy_tests {
+    use super::*;
+
+    fn refused() -> std::io::Result<()> {
+        Err(std::io::ErrorKind::ConnectionRefused.into())
+    }
+
+    #[test]
+    fn only_literal_loopback_addresses_are_probeable() {
+        assert_eq!(
+            unmanaged_loopback_endpoint("127.0.0.1", 6969),
+            Some("127.0.0.1:6969".parse().unwrap())
+        );
+        assert_eq!(
+            unmanaged_loopback_endpoint("::1", 6969),
+            Some("[::1]:6969".parse().unwrap())
+        );
+        assert_eq!(unmanaged_loopback_endpoint("192.0.2.1", 6969), None);
+        assert_eq!(unmanaged_loopback_endpoint("server.example", 6969), None);
+    }
+
+    #[test]
+    fn only_refused_loopback_on_unmounted_layered_install_is_accepted() {
+        let endpoint = unmanaged_loopback_endpoint("127.0.0.1", 6969);
+        assert!(unmanaged_config_probe_allows_edit(
+            false,
+            Ok(false),
+            endpoint,
+            refused()
+        ));
+        assert!(!unmanaged_config_probe_allows_edit(
+            true,
+            Ok(false),
+            endpoint,
+            refused()
+        ));
+        assert!(!unmanaged_config_probe_allows_edit(
+            false,
+            Ok(true),
+            endpoint,
+            refused()
+        ));
+        assert!(!unmanaged_config_probe_allows_edit(
+            false,
+            Err(()),
+            endpoint,
+            refused()
+        ));
+        assert!(!unmanaged_config_probe_allows_edit(
+            false,
+            Ok(false),
+            None,
+            refused()
+        ));
+        assert!(!unmanaged_config_probe_allows_edit(
+            false,
+            Ok(false),
+            endpoint,
+            Ok(())
+        ));
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            assert!(!unmanaged_config_probe_allows_edit(
+                false,
+                Ok(false),
+                endpoint,
+                Err(kind.into())
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod b1_review_strict_tests;
 
 /// Validate config filename to prevent path traversal.
 fn validate_filename(name: &str) -> Result<(), WebError> {
@@ -568,18 +788,8 @@ pub async fn config_editor(
         .read_config(&mod_dir, config_rel)
         .map_err(WebError::from)?;
 
-    let can_edit = user.has_permission(Permission::ModsConfigEdit);
-
-    let server_running = if let Some(ref mgr) = state.container_mgr {
-        let config = state.config_cloned();
-        if let Some(ref container) = config.server_container {
-            mgr.is_running(container).await.unwrap_or(false)
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let server_stopped = config_server_stopped(&state).await;
+    let can_edit = user.has_permission(Permission::ModsConfigEdit) && server_stopped;
 
     let tmpl = ConfigEditorTemplate {
         user,
@@ -591,7 +801,7 @@ pub async fn config_editor(
         filename: path.file,
         content,
         can_edit,
-        server_running,
+        server_stopped,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -626,15 +836,8 @@ pub async fn config_save(
     let transition = crate::server_transition::acquire(&dirs)
         .await
         .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &state.config_cloned(),
-        &dirs,
-        state.container_mgr.as_deref(),
-        None,
-    )
-    .await
-    .map_err(WebError::from)?;
+    let config = state.config_cloned();
+    let prepared = prepare_config_update(&state, transition, &config, &dirs).await?;
     let changed = web::block(move || {
         publish_config_mutation(
             ConfigMutationContext {
@@ -655,7 +858,7 @@ pub async fn config_save(
     if changed {
         set_flash(
             &session,
-            "Config saved. Restart the server for changes to take effect.",
+            "Config saved. Start the server to apply the changes.",
             FlashType::Success,
         );
     } else {
@@ -689,7 +892,8 @@ pub async fn config_history(
         .history(&mod_dir, config_rel)
         .map_err(WebError::from)?;
 
-    let can_restore = user.has_permission(Permission::ModsConfigEdit);
+    let server_stopped = config_server_stopped(&state).await;
+    let can_restore = user.has_permission(Permission::ModsConfigEdit) && server_stopped;
 
     let tmpl = ConfigHistoryTemplate {
         user,
@@ -701,6 +905,7 @@ pub async fn config_history(
         filename: path.file,
         entries,
         can_restore,
+        server_stopped,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -728,7 +933,8 @@ pub async fn config_history_view(
         .content_at_rev(&mod_dir, config_rel, &query.rev)
         .map_err(WebError::from)?;
 
-    let can_restore = user.has_permission(Permission::ModsConfigEdit);
+    let server_stopped = config_server_stopped(&state).await;
+    let can_restore = user.has_permission(Permission::ModsConfigEdit) && server_stopped;
 
     let tmpl = ConfigHistoryViewTemplate {
         user,
@@ -741,6 +947,7 @@ pub async fn config_history_view(
         rev: query.rev.clone(),
         content,
         can_restore,
+        server_stopped,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -773,15 +980,8 @@ pub async fn config_restore(
     let transition = crate::server_transition::acquire(&dirs)
         .await
         .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &state.config_cloned(),
-        &dirs,
-        state.container_mgr.as_deref(),
-        None,
-    )
-    .await
-    .map_err(WebError::from)?;
+    let config = state.config_cloned();
+    let prepared = prepare_config_update(&state, transition, &config, &dirs).await?;
     let changed = web::block(move || {
         publish_config_mutation(
             ConfigMutationContext {
@@ -802,7 +1002,7 @@ pub async fn config_restore(
     if changed {
         set_flash(
             &session,
-            "Config restored. Restart the server for changes to take effect.",
+            "Config restored. Start the server to apply the changes.",
             FlashType::Success,
         );
     } else {

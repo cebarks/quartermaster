@@ -13,6 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+use hash_review::sha256;
+
 const FORMAT: &str = "quma-headless-generation-v1";
 const RECORD_VERSION: u32 = 1;
 
@@ -366,6 +369,19 @@ fn find_reusable(dirs: &QumaDirs, candidate: &Generation) -> Result<Option<Gener
             continue;
         }
         let id = item.file_name().to_string_lossy().into_owned();
+        let receipt_doc = match read_json::<Receipt>(&receipt_path(dirs, &id)) {
+            Ok(Some(value)) => value,
+            _ => continue,
+        };
+        if receipt_doc.version != RECORD_VERSION
+            || receipt_doc.id != id
+            || receipt_doc.lineage != candidate.lineage
+            || receipt_doc.key != candidate.key
+            || !projected_files_equal(&receipt_doc.files, &candidate.files)
+        {
+            continue;
+        }
+        // Metadata only rejects; reopen and compare again before admitting reuse.
         let existing = match reopen(dirs, &id) {
             Ok(value) => value,
             Err(_) => continue,
@@ -484,3 +500,7 @@ fn directories_bottom_up(root: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[path = "generation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "generation/hash_review.rs"]
+mod hash_review;

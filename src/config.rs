@@ -569,6 +569,9 @@ pub fn slugify(name: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct HeadlessClientDef {
+    /// Durable B1 assignment; never replace a missing pinned profile implicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
@@ -636,6 +639,19 @@ fn immutable_sync_requires_explicit_opt_in() {
         serde_json::to_value(experimental).unwrap()["immutable_generations"],
         true
     );
+}
+
+#[cfg(test)]
+#[test]
+fn b1_review_profile_pin_is_optional_and_round_trips_without_changing_old_clients() {
+    let old: HeadlessClientDef = toml::from_str("image = 'local:old'\n").unwrap();
+    assert!(old.profile_id.is_none());
+    assert!(!toml::to_string(&old).unwrap().contains("profile_id"));
+    let pinned: HeadlessClientDef =
+        toml::from_str("image = 'local:old'\nprofile_id = 'retained-profile'\n").unwrap();
+    let restored: HeadlessClientDef = toml::from_str(&toml::to_string(&pinned).unwrap()).unwrap();
+    assert_eq!(restored.profile_id.as_deref(), Some("retained-profile"));
+    assert_eq!(restored.image, old.image);
 }
 
 impl Default for HeadlessConfig {

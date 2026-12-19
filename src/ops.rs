@@ -44,7 +44,11 @@ pub fn derive_name_from_path(path: &Path) -> String {
 /// `rename()` works instead of falling back to a byte-by-byte copy.
 pub fn staging_tempdir(dirs: &QumaDirs) -> Result<tempfile::TempDir> {
     let staging_root = dirs.staging_dir();
-    std::fs::create_dir_all(&staging_root)
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&staging_root)
         .with_context(|| format!("failed to create staging dir: {}", staging_root.display()))?;
     tempfile::tempdir_in(&staging_root).context("failed to create staging tempdir")
 }
@@ -61,6 +65,39 @@ impl OwnedStagingDir {
 
 pub fn owned_staging_tempdir(dirs: &QumaDirs) -> Result<OwnedStagingDir> {
     Ok(OwnedStagingDir(staging_tempdir(dirs)?))
+}
+
+/// An active install intent owns these bytes, including on error or unwind.
+struct RecoverableInstallStage(Option<tempfile::TempDir>);
+
+impl RecoverableInstallStage {
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("install stage already completed")
+            .path()
+    }
+
+    fn cleanup(
+        mut self,
+        dirs: &QumaDirs,
+        reference: &crate::headless::publication::InstallStage,
+    ) -> Result<()> {
+        reference.verify(dirs)?;
+        self.0
+            .take()
+            .context("install stage already completed")?
+            .close()
+            .context("installation sealed, but its staging cleanup failed")
+    }
+}
+
+impl Drop for RecoverableInstallStage {
+    fn drop(&mut self) {
+        if let Some(stage) = self.0.take() {
+            let _retained = stage.keep();
+        }
+    }
 }
 
 fn with_update_db<T>(
@@ -194,6 +231,8 @@ fn record_extracted_addon_files(
 /// back to `copy` if the staging dir is on a different mount.
 fn move_staged_files(staging_dir: &Path, dest_root: &Path, files: &[ExtractedFile]) -> Result<()> {
     for file in files {
+        #[cfg(test)]
+        tests::b1_review_before_staged_move(staging_dir)?;
         let src = staging_dir.join(&file.path);
         let dst = dest_root.join(&file.path);
         if let Some(parent) = dst.parent() {
@@ -210,6 +249,10 @@ fn move_staged_files(staging_dir: &Path, dest_root: &Path, files: &[ExtractedFil
 /// bind mounts). Run `restorecon -R` on affected directories so the system
 /// policy assigns the correct labels.
 fn restore_selinux_context(dest_root: &Path, files: &[ExtractedFile]) {
+    #[cfg(test)]
+    if tests::b1_review_synthetic_install() {
+        return;
+    }
     let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     for file in files {
         let dst = dest_root.join(&file.path);
@@ -787,7 +830,7 @@ fn begin_publication_for_files_with_before_and_metadata(
     metadata: crate::headless::publication::MetadataEvidence,
 ) -> Result<crate::headless::publication::PublicationWrite> {
     begin_publication_for_files_with_pending(
-        transition, db, dirs, prefix, before, facts, metadata, None, None,
+        transition, db, dirs, prefix, before, facts, metadata, None, None, None,
     )
 }
 
@@ -815,6 +858,7 @@ fn begin_server_publication_for_files(
                 .fence
                 .unwrap_or(crate::headless::publication::BootFence::Stopped),
         ),
+        None,
     )
 }
 
@@ -828,17 +872,32 @@ fn begin_install_publication(
     facts: Vec<crate::headless::publication::SourceFact>,
     metadata: crate::headless::publication::MetadataEvidence,
     files: &[ExtractedFile],
+    install_stage: &crate::headless::publication::InstallStage,
 ) -> Result<crate::headless::publication::PublicationWrite> {
-    if files
+    let boot_requirement = if files
         .iter()
         .any(|file| crate::spt::layout::is_server_path(&file.path))
     {
-        begin_server_publication_for_files(transition, db, dirs, prefix, before, facts, metadata)
-    } else {
-        begin_publication_for_files_with_before_and_metadata(
-            transition, db, dirs, prefix, before, facts, metadata,
+        Some(
+            db.headless_publication()?
+                .fence
+                .unwrap_or(crate::headless::publication::BootFence::Stopped),
         )
-    }
+    } else {
+        None
+    };
+    begin_publication_for_files_with_pending(
+        transition,
+        db,
+        dirs,
+        prefix,
+        before,
+        facts,
+        metadata,
+        None,
+        boot_requirement,
+        Some(install_stage.clone()),
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
@@ -852,6 +911,7 @@ fn begin_publication_for_files_with_pending(
     metadata: crate::headless::publication::MetadataEvidence,
     pending: Option<crate::headless::publication::PendingUpdateIntent>,
     boot_requirement: Option<crate::headless::publication::BootFence>,
+    install_stage: Option<crate::headless::publication::InstallStage>,
 ) -> Result<crate::headless::publication::PublicationWrite> {
     let retirements = before
         .iter()
@@ -906,6 +966,7 @@ fn begin_publication_for_files_with_pending(
     if let Some(pending) = pending {
         intent = intent.with_pending_update(pending);
     }
+    intent.install_stage = install_stage;
     crate::headless::publication::PublicationWrite::begin(dirs, db, transition, intent)
 }
 
@@ -937,6 +998,8 @@ pub(crate) fn install_mod_from_archive_under_transition(
     sync_install_stage(staging_dir.path())?;
     let metadata = metadata_mod_install(req, &extracted);
     let before = install_before_facts(req.dirs, &extracted)?;
+    let install_stage =
+        crate::headless::publication::InstallStage::capture(req.dirs, staging_dir.path())?;
     let publication = begin_install_publication(
         transition,
         req.db,
@@ -953,44 +1016,49 @@ pub(crate) fn install_mod_from_archive_under_transition(
             crate::headless::publication::MetadataState::Present(metadata),
         ),
         &extracted,
+        &install_stage,
     )?;
+    let staging_dir = RecoverableInstallStage(Some(staging_dir));
+    let recovery = publication.clone();
+    let installed = (|| -> Result<i64> {
+        prepared.validate(req.dirs)?;
+        anyhow::ensure!(
+            crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
+            "SPT runtime layout changed before installation metadata commit"
+        );
+        let tx = req.db.begin_transaction()?;
+        let db_id = req.db.insert_mod(
+            req.forge_mod_id,
+            req.version_id,
+            req.name,
+            req.slug,
+            req.version,
+            req.source.as_str(),
+            req.source_url,
+            req.guid,
+        )?;
+        record_extracted_files(req.db, db_id, &extracted)?;
+        tx.commit()?;
 
-    prepared.validate(req.dirs)?;
-    anyhow::ensure!(
-        crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
-        "SPT runtime layout changed before installation metadata commit"
-    );
-    let tx = req.db.begin_transaction()?;
-    let db_id = req.db.insert_mod(
-        req.forge_mod_id,
-        req.version_id,
-        req.name,
-        req.slug,
-        req.version,
-        req.source.as_str(),
-        req.source_url,
-        req.guid,
-    )?;
-    record_extracted_files(req.db, db_id, &extracted)?;
-    tx.commit()?;
+        // DB committed — now move files from staging to the live directory.
+        prepared.validate(req.dirs)?;
+        anyhow::ensure!(
+            crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
+            "SPT runtime layout changed before installation file placement"
+        );
+        move_staged_files(staging_dir.path(), &req.dirs.mod_overlay(), &extracted)?;
+        sync_install_targets(&req.dirs.mod_overlay(), &extracted)?;
 
-    // DB committed — now move files from staging to the live directory.
-    prepared.validate(req.dirs)?;
-    anyhow::ensure!(
-        crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
-        "SPT runtime layout changed before installation file placement"
-    );
-    move_staged_files(staging_dir.path(), &req.dirs.mod_overlay(), &extracted)?;
-    sync_install_targets(&req.dirs.mod_overlay(), &extracted)?;
-
-    tracing::debug!(
-        db_id,
-        file_count = extracted.len(),
-        "mod installed, files recorded"
-    );
-
-    publication.seal(req.db, transition)?;
-
+        tracing::debug!(
+            db_id,
+            file_count = extracted.len(),
+            "mod installed, files recorded"
+        );
+        publication.seal(req.db, transition)?;
+        Ok(db_id)
+    })();
+    let db_id = installed.map_err(|error| recovery.install_failure(error))?;
+    staging_dir.cleanup(req.dirs, &install_stage)?;
     Ok(db_id)
 }
 
@@ -1073,6 +1141,8 @@ fn install_addon_from_archive_under_transition(
     sync_install_stage(staging_dir.path())?;
     let metadata = metadata_addon_install(req, &extracted);
     let before = install_before_facts(req.dirs, &extracted)?;
+    let install_stage =
+        crate::headless::publication::InstallStage::capture(req.dirs, staging_dir.path())?;
     let publication = begin_install_publication(
         transition,
         req.db,
@@ -1089,42 +1159,47 @@ fn install_addon_from_archive_under_transition(
             crate::headless::publication::MetadataState::Present(metadata),
         ),
         &extracted,
+        &install_stage,
     )?;
+    let staging_dir = RecoverableInstallStage(Some(staging_dir));
+    let recovery = publication.clone();
+    let installed = (|| -> Result<i64> {
+        prepared.validate(req.dirs)?;
+        anyhow::ensure!(
+            crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
+            "SPT runtime layout changed before addon metadata commit"
+        );
+        let tx = req.db.begin_transaction()?;
+        let db_id = req.db.insert_addon(
+            forge_addon_id,
+            req.parent_mod_id,
+            version_id,
+            req.name,
+            req.slug,
+            req.version,
+            req.mod_version_constraint,
+        )?;
+        record_extracted_addon_files(req.db, db_id, &extracted)?;
+        tx.commit()?;
 
-    // ponytail: addon source tracking deferred to Task 5, for now only Forge addons exist
-    prepared.validate(req.dirs)?;
-    anyhow::ensure!(
-        crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
-        "SPT runtime layout changed before addon metadata commit"
-    );
-    let tx = req.db.begin_transaction()?;
-    let db_id = req.db.insert_addon(
-        forge_addon_id,
-        req.parent_mod_id,
-        version_id,
-        req.name,
-        req.slug,
-        req.version,
-        req.mod_version_constraint,
-    )?;
-    record_extracted_addon_files(req.db, db_id, &extracted)?;
-    tx.commit()?;
+        prepared.validate(req.dirs)?;
+        anyhow::ensure!(
+            crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
+            "SPT runtime layout changed before addon file placement"
+        );
+        move_staged_files(staging_dir.path(), &req.dirs.mod_overlay(), &extracted)?;
+        sync_install_targets(&req.dirs.mod_overlay(), &extracted)?;
 
-    // DB committed — now move files from staging to the live directory.
-    prepared.validate(req.dirs)?;
-    anyhow::ensure!(
-        crate::spt::layout::detect_layout(&req.dirs.spt_server)? == layout,
-        "SPT runtime layout changed before addon file placement"
-    );
-    move_staged_files(staging_dir.path(), &req.dirs.mod_overlay(), &extracted)?;
-    sync_install_targets(&req.dirs.mod_overlay(), &extracted)?;
-
-    tracing::debug!(
-        db_id,
-        file_count = extracted.len(),
-        "addon installed, files recorded"
-    );
-    publication.seal(req.db, transition)?;
+        tracing::debug!(
+            db_id,
+            file_count = extracted.len(),
+            "addon installed, files recorded"
+        );
+        publication.seal(req.db, transition)?;
+        Ok(db_id)
+    })();
+    let db_id = installed.map_err(|error| recovery.install_failure(error))?;
+    staging_dir.cleanup(req.dirs, &install_stage)?;
     Ok(db_id)
 }
 
@@ -1628,6 +1703,7 @@ async fn apply_mod_update_with_stage_owner(
                     forge_addon_id: None,
                 }),
                 boot_requirement,
+                None,
             )?;
             let pending = db
                 .list_pending_updates()?
@@ -2034,6 +2110,7 @@ async fn apply_addon_update_with_stage_owner(
                     forge_addon_id: Some(forge_addon_id),
                 }),
                 boot_requirement,
+                None,
             )?;
             let pending = db
                 .list_pending_updates()?
@@ -4354,6 +4431,532 @@ mod tests {
                 .await
                 .unwrap()
         })
+    }
+
+    struct B1ReviewMoveFault {
+        remaining_moves: usize,
+        staging_path: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static B1_REVIEW_MOVE_FAULT: std::cell::RefCell<Option<B1ReviewMoveFault>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    struct B1ReviewMoveFaultGuard;
+
+    impl B1ReviewMoveFaultGuard {
+        fn new(after_moves: usize) -> Self {
+            B1_REVIEW_MOVE_FAULT.with(|slot| {
+                assert!(slot.borrow().is_none(), "installation fault already armed");
+                *slot.borrow_mut() = Some(B1ReviewMoveFault {
+                    remaining_moves: after_moves,
+                    staging_path: None,
+                });
+            });
+            Self
+        }
+
+        fn staging_path(&self) -> PathBuf {
+            B1_REVIEW_MOVE_FAULT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .unwrap()
+                    .staging_path
+                    .clone()
+                    .expect("real installation never reached its file-placement boundary")
+            })
+        }
+    }
+
+    impl Drop for B1ReviewMoveFaultGuard {
+        fn drop(&mut self) {
+            B1_REVIEW_MOVE_FAULT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn b1_review_synthetic_install() -> bool {
+        B1_REVIEW_MOVE_FAULT.with(|slot| slot.borrow().is_some())
+    }
+
+    pub(super) fn b1_review_before_staged_move(staging: &Path) -> Result<()> {
+        B1_REVIEW_MOVE_FAULT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(fault) = slot.as_mut() {
+                fault.staging_path = Some(staging.to_path_buf());
+                anyhow::ensure!(
+                    fault.remaining_moves != 0,
+                    "b1 review injected ordinary installation placement interruption"
+                );
+                fault.remaining_moves -= 1;
+            }
+            Ok(())
+        })
+    }
+
+    const B1_REVIEW_FIRST: &str = "BepInEx/plugins/ReviewInstall/first.dll";
+    const B1_REVIEW_SECOND: &str = "BepInEx/plugins/ReviewInstall/second.dll";
+    const B1_REVIEW_SOURCE_URL: &str =
+        "https://review-user:review-password@example.invalid/mod.zip?token=review-token";
+
+    struct B1ReviewInterruptedInstall {
+        dirs: QumaDirs,
+        db: parking_lot::Mutex<Database>,
+        staging: PathBuf,
+        write_id: String,
+        error: String,
+        public_renderings: [String; 3],
+        moved: usize,
+        _root: TempDir,
+    }
+
+    fn b1_review_prepared(dirs: &QumaDirs) -> crate::server_transition::PreparedUpdate {
+        let guard = crate::server_transition::TransitionGuard::try_acquire(dirs).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::server_transition::test_prepare_stopped(
+                guard,
+                dirs,
+                false,
+                false,
+                false,
+                |_| anyhow::bail!("synthetic stopped installation must not unmount anything"),
+            ))
+            .unwrap()
+    }
+
+    fn b1_review_interrupted_install(addon: bool, moved: usize) -> B1ReviewInterruptedInstall {
+        let root = TempDir::new().unwrap();
+        let dirs = QumaDirs::from_root(root.path().to_path_buf());
+        std::fs::create_dir_all(dirs.spt_server.join("SPT/user/mods")).unwrap();
+        let db = Database::open(&dirs.db_path()).unwrap();
+        let archive = create_test_zip(&[
+            (B1_REVIEW_FIRST, b"first recoverable payload"),
+            (B1_REVIEW_SECOND, b"second recoverable payload"),
+        ]);
+        let config = Config::default();
+        let prepared = b1_review_prepared(&dirs);
+        let fault = B1ReviewMoveFaultGuard::new(moved);
+        let result = if addon {
+            let parent = db
+                .insert_mod(
+                    Some(6100),
+                    Some(6101),
+                    "ReviewParent",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            install_addon_from_archive_prepared(
+                &prepared,
+                &InstallAddonRequest {
+                    db: &db,
+                    dirs: &dirs,
+                    config: &config,
+                    forge_addon_id: Some(6102),
+                    parent_mod_id: parent,
+                    version_id: Some(6103),
+                    name: "ReviewInstall",
+                    slug: None,
+                    version: "1",
+                    mod_version_constraint: None,
+                    archive_path: archive.path(),
+                    source: ModSource::Forge,
+                    source_url: Some(B1_REVIEW_SOURCE_URL),
+                },
+            )
+        } else {
+            install_mod_from_archive_prepared(
+                &prepared,
+                &InstallRequest {
+                    db: &db,
+                    dirs: &dirs,
+                    config: &config,
+                    forge_mod_id: None,
+                    version_id: None,
+                    name: "ReviewInstall",
+                    slug: None,
+                    version: "1",
+                    archive_path: archive.path(),
+                    source: ModSource::Url,
+                    source_url: Some(B1_REVIEW_SOURCE_URL),
+                    guid: None,
+                },
+            )
+        };
+        let failure = result.unwrap_err();
+        let public_renderings = [
+            format!("{failure}"),
+            format!("{failure:#}"),
+            format!("{failure:?}"),
+        ];
+        let recovery = failure
+            .downcast_ref::<crate::headless::publication::InstallRecoveryRequired>()
+            .expect("installation must return a redacted recovery error with an operator view");
+        assert!(format!("{:#}", recovery.original_error())
+            .contains("b1 review injected ordinary installation placement interruption"));
+        // Task responses can render even full chains; paths require the explicit operator view.
+        let error = recovery.operator_message().to_owned();
+        let staging = fault.staging_path();
+        assert!(staging.starts_with(dirs.staging_dir()));
+        drop(fault);
+        drop(prepared);
+        drop(db);
+
+        // Reopen only through SQLite: never raw-open the database inode.
+        let db = Database::open(&dirs.db_path()).unwrap();
+        let files = if addon {
+            let installed = db.list_addons().unwrap();
+            assert_eq!(
+                installed.len(),
+                1,
+                "addon metadata must already be committed"
+            );
+            db.get_files_for_addon(installed[0].id).unwrap()
+        } else {
+            let installed = db.list_mods().unwrap();
+            assert_eq!(installed.len(), 1, "mod metadata must already be committed");
+            db.get_files_for_mod(installed[0].id).unwrap()
+        };
+        assert_eq!(files.len(), 2, "both file records must survive reopening");
+        assert!(db.list_pending_updates().unwrap().is_empty());
+        assert!(!dirs.mod_overlay().join(B1_REVIEW_SECOND).exists());
+        if moved == 1 {
+            assert_eq!(
+                std::fs::read(dirs.mod_overlay().join(B1_REVIEW_FIRST)).unwrap(),
+                b"first recoverable payload"
+            );
+        } else {
+            assert!(!dirs.mod_overlay().join(B1_REVIEW_FIRST).exists());
+        }
+        let write_id = db.headless_publication().unwrap().active.unwrap();
+        B1ReviewInterruptedInstall {
+            dirs,
+            db: parking_lot::Mutex::new(db),
+            staging,
+            write_id,
+            error,
+            public_renderings,
+            moved,
+            _root: root,
+        }
+    }
+
+    fn b1_review_assert_staging_retained(fixture: &B1ReviewInterruptedInstall) {
+        assert_eq!(
+            std::fs::read(fixture.staging.join(B1_REVIEW_SECOND))
+                .ok()
+                .as_deref(),
+            Some(b"second recoverable payload".as_slice()),
+            "normal install error dropped the only remaining recoverable staged bytes: {}",
+            fixture.staging.display()
+        );
+        if fixture.moved == 0 {
+            assert_eq!(
+                std::fs::read(fixture.staging.join(B1_REVIEW_FIRST)).unwrap(),
+                b"first recoverable payload"
+            );
+        } else {
+            assert!(!fixture.staging.join(B1_REVIEW_FIRST).exists());
+        }
+        cleanup_staging(&fixture.dirs);
+        assert_eq!(
+            std::fs::read(fixture.staging.join(B1_REVIEW_SECOND)).unwrap(),
+            b"second recoverable payload"
+        );
+    }
+
+    fn b1_review_assert_recovery_blocked(fixture: &B1ReviewInterruptedInstall) -> String {
+        use crate::headless::publication::{recover_write, same_publication_intent};
+        let before = fixture.db.lock().headless_publication().unwrap();
+        let dirty_before = fixture.db.lock().certification_dirty_reason().unwrap();
+        assert!(dirty_before.is_some());
+        let intent = fixture
+            .db
+            .lock()
+            .publication_intent(&fixture.write_id)
+            .unwrap()
+            .unwrap();
+        let receipt = Path::new(&intent.stage_path).join("intent.json");
+        let receipt_before = std::fs::read(&receipt).unwrap();
+        let first_before = std::fs::read(fixture.dirs.mod_overlay().join(B1_REVIEW_FIRST)).ok();
+        let staged_before = std::fs::read(fixture.staging.join(B1_REVIEW_SECOND)).ok();
+        let ready = b1_review_prepared(&fixture.dirs);
+        let error = recover_write(&fixture.dirs, &fixture.db, &ready, &fixture.write_id)
+            .expect_err("mixed committed metadata and partial files must not be auto-repaired");
+        assert_eq!(fixture.db.lock().headless_publication().unwrap(), before);
+        assert_eq!(
+            fixture.db.lock().certification_dirty_reason().unwrap(),
+            dirty_before
+        );
+        let after = fixture
+            .db
+            .lock()
+            .publication_intent(&fixture.write_id)
+            .unwrap()
+            .unwrap();
+        assert!(same_publication_intent(&intent, &after));
+        assert_eq!(std::fs::read(receipt).unwrap(), receipt_before);
+        assert!(!Path::new(&intent.final_path).exists());
+        assert_eq!(
+            std::fs::read(fixture.dirs.mod_overlay().join(B1_REVIEW_FIRST)).ok(),
+            first_before
+        );
+        assert!(!fixture.dirs.mod_overlay().join(B1_REVIEW_SECOND).exists());
+        assert_eq!(
+            std::fs::read(fixture.staging.join(B1_REVIEW_SECOND)).ok(),
+            staged_before
+        );
+        format!("{error:#}")
+    }
+
+    fn b1_review_assert_guidance(fixture: &B1ReviewInterruptedInstall, diagnostic: &str) {
+        for secret in [
+            "review-user",
+            "review-password",
+            "review-token",
+            "recoverable payload",
+        ] {
+            assert!(
+                !diagnostic.contains(secret),
+                "recovery guidance leaked private evidence"
+            );
+        }
+        assert!(
+            diagnostic.contains(&fixture.write_id),
+            "diagnostic must identify the unresolved write"
+        );
+        assert!(
+            diagnostic.contains(fixture.staging.to_str().unwrap()),
+            "diagnostic must locate the actual confined install stage, not only the publication stage"
+        );
+        let intent = fixture
+            .db
+            .lock()
+            .publication_intent(&fixture.write_id)
+            .unwrap()
+            .unwrap();
+        let receipt = Path::new(&intent.stage_path).join("intent.json");
+        assert!(
+            diagnostic.contains(receipt.to_str().unwrap()),
+            "diagnostic must locate durable receipt evidence"
+        );
+        assert!(
+            diagnostic.contains(fixture.dirs.mod_overlay().to_str().unwrap()),
+            "diagnostic must locate the destination layer"
+        );
+        let lower = diagnostic.to_ascii_lowercase();
+        assert!(
+            lower.contains("preserv"),
+            "guidance must preserve evidence rather than clear the intent"
+        );
+        assert!(
+            lower.contains("restor"),
+            "guidance must explain exact evidence restoration before verification"
+        );
+        assert!(
+            lower.contains("stop"),
+            "guidance must require a stopped operation boundary"
+        );
+        assert!(
+            lower.contains("verify-publication"),
+            "guidance must identify the supported verification command"
+        );
+    }
+
+    #[test]
+    fn b1_review_mod_install_after_commit_preserves_recoverable_staging() {
+        let fixture = b1_review_interrupted_install(false, 0);
+        b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_staging_retained(&fixture);
+    }
+
+    #[test]
+    fn b1_review_mod_install_after_partial_move_preserves_recoverable_staging() {
+        let fixture = b1_review_interrupted_install(false, 1);
+        b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_staging_retained(&fixture);
+    }
+
+    #[test]
+    fn b1_review_addon_install_after_commit_preserves_recoverable_staging() {
+        let fixture = b1_review_interrupted_install(true, 0);
+        b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_staging_retained(&fixture);
+    }
+
+    #[test]
+    fn b1_review_addon_install_after_partial_move_preserves_recoverable_staging() {
+        let fixture = b1_review_interrupted_install(true, 1);
+        b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_staging_retained(&fixture);
+    }
+
+    #[test]
+    fn b1_review_mod_install_failure_reports_confined_recovery_guidance() {
+        let fixture = b1_review_interrupted_install(false, 1);
+        b1_review_assert_guidance(&fixture, &fixture.error);
+    }
+
+    #[test]
+    fn b1_review_addon_install_failure_reports_confined_recovery_guidance() {
+        let fixture = b1_review_interrupted_install(true, 1);
+        b1_review_assert_guidance(&fixture, &fixture.error);
+    }
+
+    #[test]
+    fn b1_review_mod_install_startup_remains_blocked_with_actionable_evidence_guidance() {
+        let fixture = b1_review_interrupted_install(false, 1);
+        let diagnostic = b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_guidance(&fixture, &diagnostic);
+    }
+
+    #[test]
+    fn b1_review_addon_install_startup_remains_blocked_with_actionable_evidence_guidance() {
+        let fixture = b1_review_interrupted_install(true, 1);
+        let diagnostic = b1_review_assert_recovery_blocked(&fixture);
+        b1_review_assert_guidance(&fixture, &diagnostic);
+    }
+
+    #[test]
+    fn b1_review_install_stage_cleanup_refuses_replacement_without_deleting_evidence() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for alias in [false, true] {
+            let root = TempDir::new().unwrap();
+            let dirs = QumaDirs::from_root(root.path().to_path_buf());
+            let stage = staging_tempdir(&dirs).unwrap();
+            std::fs::write(stage.path().join("keep.txt"), b"original evidence").unwrap();
+            let reference =
+                crate::headless::publication::InstallStage::capture(&dirs, stage.path()).unwrap();
+            let stage_path = stage.path().to_path_buf();
+            let original = stage_path.with_extension("original");
+            let stage = RecoverableInstallStage(Some(stage));
+            std::fs::rename(&stage_path, &original).unwrap();
+            if alias {
+                symlink(&original, &stage_path).unwrap();
+            } else {
+                std::fs::create_dir(&stage_path).unwrap();
+                std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                std::fs::write(stage_path.join("foreign.txt"), b"replacement evidence").unwrap();
+            }
+
+            assert!(stage.cleanup(&dirs, &reference).is_err());
+
+            assert_eq!(
+                std::fs::read(original.join("keep.txt")).unwrap(),
+                b"original evidence"
+            );
+            if alias {
+                assert!(std::fs::symlink_metadata(&stage_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            } else {
+                assert_eq!(
+                    std::fs::read(stage_path.join("foreign.txt")).unwrap(),
+                    b"replacement evidence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b1_review_install_error_renderings_do_not_disclose_private_evidence() {
+        for addon in [false, true] {
+            let fixture = b1_review_interrupted_install(addon, 1);
+            for diagnostic in &fixture.public_renderings {
+                assert!(diagnostic.contains(&fixture.write_id));
+                assert!(diagnostic.contains("verify-publication"));
+                assert!(!diagnostic.contains(fixture.dirs.root.to_str().unwrap()));
+                for private in [
+                    "review-user",
+                    "review-password",
+                    "review-token",
+                    "recoverable payload",
+                ] {
+                    assert!(!diagnostic.contains(private));
+                }
+            }
+            b1_review_assert_guidance(&fixture, &fixture.error);
+        }
+    }
+
+    #[test]
+    fn b1_review_successful_mod_and_addon_installs_remove_only_their_staging() {
+        let root = TempDir::new().unwrap();
+        let dirs = QumaDirs::from_root(root.path().to_path_buf());
+        std::fs::create_dir_all(dirs.spt_server.join("SPT/user/mods")).unwrap();
+        let db = Database::open(&dirs.db_path()).unwrap();
+        let config = Config::default();
+        let prepared = b1_review_prepared(&dirs);
+        let unrelated = staging_tempdir(&dirs).unwrap();
+        std::fs::write(unrelated.path().join("keep.txt"), b"unrelated evidence").unwrap();
+        let synthetic = B1ReviewMoveFaultGuard::new(usize::MAX);
+        let mod_archive = create_test_zip(&[(B1_REVIEW_FIRST, b"first recoverable payload")]);
+        let mod_id = install_mod_from_archive_prepared(
+            &prepared,
+            &InstallRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_mod_id: Some(6200),
+                version_id: Some(6201),
+                name: "ReviewInstall",
+                slug: None,
+                version: "1",
+                archive_path: mod_archive.path(),
+                source: ModSource::Forge,
+                source_url: None,
+                guid: None,
+            },
+        )
+        .unwrap();
+        assert!(!synthetic.staging_path().exists());
+        let addon_archive = create_test_zip(&[(B1_REVIEW_SECOND, b"second recoverable payload")]);
+        let addon_id = install_addon_from_archive_prepared(
+            &prepared,
+            &InstallAddonRequest {
+                db: &db,
+                dirs: &dirs,
+                config: &config,
+                forge_addon_id: Some(6202),
+                parent_mod_id: mod_id,
+                version_id: Some(6203),
+                name: "ReviewAddon",
+                slug: None,
+                version: "1",
+                mod_version_constraint: None,
+                archive_path: addon_archive.path(),
+                source: ModSource::Forge,
+                source_url: None,
+            },
+        )
+        .unwrap();
+        assert!(!synthetic.staging_path().exists());
+        assert_eq!(
+            db.get_addon(addon_id).unwrap().unwrap().parent_mod_id,
+            mod_id
+        );
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join(B1_REVIEW_FIRST)).unwrap(),
+            b"first recoverable payload"
+        );
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join(B1_REVIEW_SECOND)).unwrap(),
+            b"second recoverable payload"
+        );
+        assert!(db.headless_publication().unwrap().active.is_none());
+        assert!(db.certification_dirty_reason().unwrap().is_none());
+        assert_eq!(std::fs::read_dir(dirs.staging_dir()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(unrelated.path().join("keep.txt")).unwrap(),
+            b"unrelated evidence"
+        );
     }
 
     #[test]

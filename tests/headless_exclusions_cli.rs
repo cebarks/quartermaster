@@ -533,6 +533,161 @@ fn b1_check_no_effects_missing_managed_evidence() {
     );
 }
 
+fn b1_review_schema_fixture(version: i32) -> Fixture {
+    let f = Fixture::new();
+    std::fs::write(
+        f.dirs.config_path(),
+        "server_host = '127.0.0.1'\nserver_port = 1\n[headless]\nimmutable_generations = true\n",
+    )
+    .unwrap();
+    if version == 25 {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = f.dirs.db_path().into_os_string();
+            path.push(suffix);
+            let path = std::path::PathBuf::from(path);
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+    } else {
+        let db = Database::open(&f.dirs.db_path()).unwrap();
+        db.conn()
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        db.conn()
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+    }
+    f
+}
+
+fn b1_review_schema_prepare_command(f: &Fixture, check: bool) -> std::process::Command {
+    let runtime_dir = f.dirs.root.join("private-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = f.dirs.root.join("unreachable-docker.sock");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_quma"));
+    command
+        .env_remove("QUMA_DIR")
+        .env_remove("QUMA_SPT_DIR")
+        .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .args([
+            "--quma-dir",
+            f.dirs.root.to_str().unwrap(),
+            "headless",
+            "prepare",
+            "1",
+        ]);
+    if check {
+        command.arg("--check");
+    }
+    command
+}
+
+fn b1_review_schema_assert_pre_026_unchanged(
+    f: &Fixture,
+    before: &BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    assert_eq!(
+        snapshot(&f.dirs.root),
+        *before,
+        "B1 action changed fixture state"
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 25);
+    let journal_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "delete");
+    let publication_tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'headless_publication'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(publication_tables, 0, "B1 action ran migration 026");
+}
+
+#[test]
+fn b1_review_schema_025_b1_prepare_check_reports_upgrade_before_engine() {
+    let f = b1_review_schema_fixture(25);
+    let mut command = b1_review_schema_prepare_command(&f, true);
+    let before = snapshot(&f.dirs.root);
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        diagnostics.contains("requires database migration 026"),
+        "expected pre-026 diagnostic, got: {diagnostics}"
+    );
+    b1_review_schema_assert_pre_026_unchanged(&f, &before);
+}
+
+#[test]
+fn b1_review_schema_025_b1_prepare_mutation_refuses_before_engine() {
+    let f = b1_review_schema_fixture(25);
+    let mut command = b1_review_schema_prepare_command(&f, false);
+    let before = snapshot(&f.dirs.root);
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        diagnostics.contains("requires database migration 026"),
+        "expected pre-026 refusal before engine work, got: {diagnostics}"
+    );
+    b1_review_schema_assert_pre_026_unchanged(&f, &before);
+}
+
+#[test]
+fn b1_review_schema_027_selects_generation_backend_without_pre_026_refusal() {
+    let f = b1_review_schema_fixture(27);
+    let mut command = b1_review_schema_prepare_command(&f, true);
+    let before = snapshot(&f.dirs.root);
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !diagnostics.contains("requires database migration 026"),
+        "schema 027 was classified as pre-026: {diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("No container runtime found"),
+        "schema 027 did not proceed through B1 generation dispatch: {diagnostics}"
+    );
+    assert_eq!(
+        snapshot(&f.dirs.root),
+        before,
+        "check changed fixture state"
+    );
+    let conn = rusqlite::Connection::open(f.dirs.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 27);
+}
+
 #[test]
 fn b1_check_no_effects_pre_026_reports_upgrade_without_migration() {
     let f = Fixture::new();

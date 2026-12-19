@@ -375,6 +375,13 @@ async fn generation_action(
     } else {
         Database::open_existing_without_migration(&dirs.db_path())?
     };
+    let schema_version: i32 = db
+        .conn()
+        .pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(
+        schema_version >= 26,
+        "headless publication requires database migration 026; upgrade the database with a migration-capable Quartermaster command, then retry (this command does not migrate)"
+    );
     if let HeadlessAction::RetireUntracked {
         unit_id,
         check: true,

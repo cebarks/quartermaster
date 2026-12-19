@@ -1,7 +1,6 @@
 use super::certification_fixture;
 use crate::{
     config::{Config, HeadlessConfig},
-    container::{CreateContainerOpts, OverlayMount},
     headless::b1::{self, bootstrap, mount},
 };
 use std::{
@@ -21,6 +20,48 @@ enum CreationRecovery {
     None,
     Recorded,
     Reviewed,
+    PreDispatch,
+    LegacyReserved,
+    PreDispatchRegistryConflict,
+    PreDispatchChangedOptions,
+    PreDispatchMarkedDispatched,
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_pre_dispatch_retries_exact_attempt_and_preserves_roots() {
+    exercise_boot(CreationRecovery::PreDispatch, ConfigScenario::Complete).await;
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_legacy_reservation_without_id_remains_ambiguous() {
+    exercise_boot(CreationRecovery::LegacyReserved, ConfigScenario::Complete).await;
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_pre_dispatch_retry_never_overwrites_existing_registry() {
+    exercise_boot(
+        CreationRecovery::PreDispatchRegistryConflict,
+        ConfigScenario::Complete,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_pre_dispatch_rejects_changed_create_environment() {
+    exercise_boot(
+        CreationRecovery::PreDispatchChangedOptions,
+        ConfigScenario::Complete,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_retry_proof_does_not_reauthorize_dispatch_ambiguity() {
+    exercise_boot(
+        CreationRecovery::PreDispatchMarkedDispatched,
+        ConfigScenario::Complete,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -66,6 +107,8 @@ async fn b1_boot_seed_failure_refuses_engine_create_and_start() {
         server_container: Some("configured-server".into()),
         headless: Some(HeadlessConfig {
             immutable_generations: true,
+            image: "local:test".into(),
+            ntsync: false,
             ..Default::default()
         }),
         ..Default::default()
@@ -90,26 +133,16 @@ async fn b1_boot_seed_failure_refuses_engine_create_and_start() {
             Ok(())
         }));
     });
-    let opts = CreateContainerOpts {
-        name: "headless-1".into(),
-        image: "local:test".into(),
-        env: vec![("PROFILE_ID".into(), "profile-1".into())],
-        volumes: vec![],
-        overlay_mounts: vec![OverlayMount {
-            lower_dir: d.headless_base.clone(),
-            upper_dir: d.headless_upper(1),
-            work_dir: d.headless_work(1),
-        }],
-        ports: vec![],
-        labels: vec![],
-        user: None,
-        healthcheck: None,
-        devices: vec![],
-        security_opt: vec![],
-        cpuset_cpus: None,
-        cpuset_mems: None,
-        network_mode: None,
-    };
+    let opts = crate::client::converge::client_create_options(
+        d,
+        &config,
+        config.headless.as_ref().unwrap(),
+        1,
+        "profile-1",
+        false,
+        &crate::numa::NumaTopology::empty(),
+    )
+    .unwrap();
     let t = crate::server_transition::acquire(d).await.unwrap();
     let p = Arc::new(crate::headless::exclusions::PolicyOperationGuard::acquire(d, 1).unwrap());
     let error = bootstrap::create_locked(ctx, 1, opts, "profile-1", &t, &p)
@@ -118,7 +151,7 @@ async fn b1_boot_seed_failure_refuses_engine_create_and_start() {
         .to_string();
     assert!(error.contains("refusing to replace existing B1 Wine registry"));
     let view = b1::read_view(d, 1).unwrap().unwrap();
-    assert_eq!(view.bootstrap.unwrap().phase, "reserved");
+    assert_eq!(view.bootstrap.unwrap().phase, "create_pre_dispatch");
     assert!(view.pending.is_none());
     assert!(view.mount.is_none());
     assert!(view.start_id.is_none());
@@ -191,6 +224,24 @@ async fn b1_readiness_post_stop_changes_are_preserved() {
 }
 
 #[tokio::test]
+async fn b1_review_bootstrap_stopped_config_start_intent_rejects_incomplete_upper() {
+    exercise_boot(
+        CreationRecovery::None,
+        ConfigScenario::StoppedIncomplete("config_start_intent"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn b1_review_bootstrap_stopped_config_start_intent_preserves_changed_upper() {
+    exercise_boot(
+        CreationRecovery::None,
+        ConfigScenario::StoppedChanged("config_start_intent"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn b1_readiness_stopped_config_running_incomplete_refuses_playable() {
     exercise_boot(
         CreationRecovery::None,
@@ -227,6 +278,14 @@ async fn b1_readiness_stopped_config_stop_intent_changed_contents_preserved() {
 }
 
 async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
+    let _hook_reset = WineRegistryHookReset;
+    let interrupted_before_create = matches!(
+        recovery,
+        CreationRecovery::PreDispatch
+            | CreationRecovery::PreDispatchRegistryConflict
+            | CreationRecovery::PreDispatchChangedOptions
+            | CreationRecovery::PreDispatchMarkedDispatched
+    );
     let f = certification_fixture().await;
     let d = &f.dirs;
     for name in ["Core", "Headless"] {
@@ -242,6 +301,10 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
         server_container: Some("configured-server".into()),
         headless: Some(HeadlessConfig {
             immutable_generations: true,
+            image: "local:test".into(),
+            ntsync: false,
+            numa_auto: false,
+            numa_node: None,
             force_ip: Some("127.0.0.1".into()),
             use_upnp: false,
             ..Default::default()
@@ -258,32 +321,53 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
     let id = "c".repeat(64);
     let running = Arc::new(AtomicBool::new(false));
     let starts = Arc::new(AtomicUsize::new(0));
-    let reject_seal = Arc::new(AtomicBool::new(recovery != CreationRecovery::None));
-    let opts = CreateContainerOpts {
-        name: "headless-1".into(),
-        image: "local:test".into(),
-        env: vec![("PROFILE_ID".into(), "profile-1".into())],
-        volumes: vec![],
-        overlay_mounts: vec![OverlayMount {
-            lower_dir: d.headless_base.clone(),
-            upper_dir: d.headless_upper(1),
-            work_dir: d.headless_work(1),
-        }],
-        ports: vec![],
-        labels: vec![],
-        user: None,
-        healthcheck: None,
-        devices: vec![],
-        security_opt: vec![],
-        cpuset_cpus: None,
-        cpuset_mems: None,
-        network_mode: None,
-    };
+    let reject_seal = Arc::new(AtomicBool::new(matches!(
+        recovery,
+        CreationRecovery::Recorded | CreationRecovery::Reviewed | CreationRecovery::LegacyReserved
+    )));
+    let opts = crate::client::converge::client_create_options(
+        d,
+        &config,
+        config.headless.as_ref().unwrap(),
+        1,
+        "profile-1",
+        false,
+        &crate::numa::NumaTopology::empty(),
+    )
+    .unwrap();
     let bind_id = id.clone();
+    let retry_attempt = Arc::new(std::sync::Mutex::new(None::<String>));
+    let create_attempt = retry_attempt.clone();
+    let create_view_path = b1::client_dir(d, 1).join("view.json");
     let wine_at_create = d.headless_wine_prefix(1).join("user.reg");
     Mock::given(method("POST"))
         .and(path_regex(r"/containers/create.*$"))
-        .respond_with(move |_: &Request| {
+        .respond_with(move |request: &Request| {
+            if let Some(expected) = create_attempt.lock().unwrap().as_ref() {
+                let view: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&create_view_path).unwrap()).unwrap();
+                assert_eq!(view["bootstrap"]["id"].as_str(), Some(expected.as_str()));
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["Image"], "local:test");
+                assert!(body["Env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value == "PROFILE_ID=profile-1"));
+                assert_eq!(body["Labels"], view["roots"]["b1_binding_request"]["labels"]);
+                assert_eq!(
+                    body["HostConfig"]["Binds"],
+                    view["roots"]["b1_binding_request"]["requested_binds"]
+                );
+                assert!(request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "name" && value == "fika-headless-1"));
+                assert_ne!(
+                    view["bootstrap"]["phase"], "create_pre_dispatch",
+                    "Create must not be dispatched while retry-safe evidence remains durable"
+                );
+            }
             assert_eq!(
                 fs::read(&wine_at_create).unwrap(),
                 b"WINE REGISTRY Version 2\n;; All keys relative to \\\\Registry\\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n[Software\\\\Wine\\\\DllOverrides]\n\"winhttp\"=\"native,builtin\"\n\n[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]\n\"ProxyEnable\"=dword:00000000\n\n",
@@ -292,7 +376,13 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
             ResponseTemplate::new(201)
                 .set_body_json(serde_json::json!({"Id":bind_id,"Warnings":[]}))
         })
-        .expect(1)
+        .expect(if recovery == CreationRecovery::PreDispatch {
+            0..=1
+        } else if interrupted_before_create {
+            0..=0
+        } else {
+            1..=1
+        })
         .mount(&f._docker)
         .await;
     let id_for_inspect = id.clone();
@@ -353,11 +443,16 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
             let live = inspect_running.load(Ordering::SeqCst);
             let status = if live { status } else if inspect_starts.load(Ordering::SeqCst) == 0 { "created" } else { "exited" };
             let proof = &view["roots"]["b1_binding_request"];
+            if recovery == CreationRecovery::LegacyReserved
+                && !inspect_reject_seal.load(Ordering::SeqCst)
+            {
+                return ResponseTemplate::new(404);
+            }
             let image = if inspect_reject_seal.load(Ordering::SeqCst) { "unexpected:image" } else { "local:test" };
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "Id": id_for_inspect, "Name":"/headless-1",
+                "Id": id_for_inspect, "Name":"/fika-headless-1",
                 "Config":{"Image":image,"Labels":proof["labels"]},
-                "HostConfig":{"Binds":proof["requested_binds"]},
+                "HostConfig":{"Binds":proof["requested_binds"],"NetworkMode":proof["network_mode"],"SecurityOpt":proof["security_opt"]},
                 "State":{"Status":status,"Running":live,"Paused":false,"Restarting":false,"StartedAt":if inspect_starts.load(Ordering::SeqCst) == 0 {""} else {"2026-12-13T10:00:00Z"}}
             }))
         }).mount(&f._docker).await;
@@ -412,28 +507,193 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
             stop_running.store(false, Ordering::SeqCst);
             ResponseTemplate::new(204)
         })
-        .expect(
-            if matches!(
-                scenario,
-                ConfigScenario::Incomplete
-                    | ConfigScenario::Exit
-                    | ConfigScenario::AbsentExit
-                    | ConfigScenario::Symlink
-                    | ConfigScenario::Hardlink
-                    | ConfigScenario::StoppedIncomplete(_)
-                    | ConfigScenario::StoppedChanged(_)
-            ) {
-                0
-            } else {
-                1
-            },
-        )
+        .expect(if recovery == CreationRecovery::PreDispatch {
+            0..=1
+        } else if matches!(
+            recovery,
+            CreationRecovery::LegacyReserved
+                | CreationRecovery::PreDispatchRegistryConflict
+                | CreationRecovery::PreDispatchChangedOptions
+                | CreationRecovery::PreDispatchMarkedDispatched
+        ) || matches!(
+            scenario,
+            ConfigScenario::Incomplete
+                | ConfigScenario::Exit
+                | ConfigScenario::AbsentExit
+                | ConfigScenario::Symlink
+                | ConfigScenario::Hardlink
+                | ConfigScenario::StoppedIncomplete(_)
+                | ConfigScenario::StoppedChanged(_)
+        ) {
+            0..=0
+        } else {
+            1..=1
+        })
         .mount(&f._docker)
         .await;
 
     let t = crate::server_transition::acquire(d).await.unwrap();
     let p = Arc::new(crate::headless::exclusions::PolicyOperationGuard::acquire(d, 1).unwrap());
+    if interrupted_before_create {
+        b1::binding::BEFORE_WINE_REGISTRY_CREATE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|_| {
+                anyhow::bail!("injected interruption before Wine registry creation")
+            }));
+        });
+    }
     let creation = bootstrap::create_locked(ctx, 1, opts, "profile-1", &t, &p).await;
+    if interrupted_before_create {
+        use std::os::unix::fs::MetadataExt as _;
+
+        assert!(creation
+            .unwrap_err()
+            .to_string()
+            .contains("injected interruption before Wine registry creation"));
+        let mut reserved = b1::read_view(d, 1).unwrap().unwrap();
+        let attempt = reserved.bootstrap.clone().unwrap();
+        assert!(reserved.binding.is_none());
+        assert!(reserved.mount.is_none());
+        assert!(reserved.pending.is_none());
+        assert!(reserved.start_id.is_none());
+        assert!(reserved.roots.get("b1_create_returned_id").is_none());
+        let requests = f._docker.received_requests().await.unwrap();
+        assert!(requests.iter().all(|request| request.method != "POST"));
+        assert_eq!(
+            attempt.phase, "create_pre_dispatch",
+            "a new durable phase must prove Create has not been dispatched"
+        );
+        if recovery == CreationRecovery::PreDispatchMarkedDispatched {
+            reserved.bootstrap.as_mut().unwrap().phase = "reserved".into();
+            b1::save_view(d, &reserved).unwrap();
+        }
+        let sentinel = d.headless_wine_prefix(1).join("operator-prefix-sentinel");
+        fs::write(&sentinel, b"existing private prefix bytes").unwrap();
+        let roots = [
+            d.headless_runtime(1),
+            b1::upper(d, 1),
+            std::path::PathBuf::from(
+                reserved.roots["b1_binding_request"]["work_source"]
+                    .as_str()
+                    .unwrap(),
+            ),
+            d.headless_wine_prefix(1),
+        ];
+        let identities: Vec<_> = roots
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (metadata.dev(), metadata.ino())
+            })
+            .collect();
+        let before = fs::read(b1::client_dir(d, 1).join("view.json")).unwrap();
+        drop(p);
+        drop(t);
+        assert!(bootstrap::resume(ctx, 1, "stale-attempt").await.is_err());
+        assert_eq!(
+            fs::read(b1::client_dir(d, 1).join("view.json")).unwrap(),
+            before
+        );
+        if recovery == CreationRecovery::PreDispatchRegistryConflict {
+            fs::write(
+                d.headless_wine_prefix(1).join("user.reg"),
+                b"operator registry",
+            )
+            .unwrap();
+        }
+        *retry_attempt.lock().unwrap() = Some(attempt.id.clone());
+        let mut retry_config = config.clone();
+        if recovery == CreationRecovery::PreDispatchChangedOptions {
+            retry_config.web_port ^= 1;
+        }
+        let retry_ctx = b1::Context {
+            config: &retry_config,
+            ..ctx
+        };
+        let resume_request_offset = f._docker.received_requests().await.unwrap().len();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            bootstrap::resume(retry_ctx, 1, &attempt.id),
+        )
+        .await
+        .unwrap();
+        if recovery == CreationRecovery::PreDispatch {
+            result.expect("proven pre-dispatch recovery should reuse the exact attempt");
+            let view = b1::read_view(d, 1).unwrap().unwrap();
+            assert!(view.bootstrap.is_none());
+            assert_eq!(view.binding.as_ref().unwrap().id, id);
+            assert_eq!(view.instance, reserved.instance);
+            assert_eq!(
+                view.roots["b1_binding_request"],
+                reserved.roots["b1_binding_request"]
+            );
+            assert_eq!(view.roots["profile_id"], "profile-1");
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+            let completed = fs::read(b1::client_dir(d, 1).join("view.json")).unwrap();
+            assert!(bootstrap::resume(ctx, 1, &attempt.id).await.is_err());
+            assert_eq!(
+                fs::read(b1::client_dir(d, 1).join("view.json")).unwrap(),
+                completed,
+                "completed attempt replay changed the binding"
+            );
+        } else {
+            let error = result.unwrap_err().to_string();
+            if recovery == CreationRecovery::PreDispatchChangedOptions {
+                assert!(error.contains("current Create options differ"), "{error}");
+                assert!(!d.headless_wine_prefix(1).join("user.reg").exists());
+            }
+            assert_eq!(
+                fs::read(b1::client_dir(d, 1).join("view.json")).unwrap(),
+                before,
+                "refused recovery changed its durable evidence"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            if recovery == CreationRecovery::PreDispatchRegistryConflict {
+                assert_eq!(
+                    fs::read(d.headless_wine_prefix(1).join("user.reg")).unwrap(),
+                    b"operator registry"
+                );
+            }
+        }
+        for (path, expected) in roots.iter().zip(identities) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), expected);
+        }
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"existing private prefix bytes"
+        );
+        let requests = f._docker.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST"
+                    && request.url.path().contains("/containers/create"))
+                .count(),
+            usize::from(recovery == CreationRecovery::PreDispatch)
+        );
+        assert!(
+            requests
+                .iter()
+                .skip(resume_request_offset)
+                .filter(|request| {
+                    request.method == "GET"
+                        && request.url.path().contains("/containers/")
+                        && !request
+                            .url
+                            .path()
+                            .ends_with("/containers/configured-server/json")
+                })
+                .all(|request| {
+                    request
+                        .url
+                        .path()
+                        .ends_with(&format!("/containers/{id}/json"))
+                }),
+            "headless recovery must never resolve absence by the human-readable name"
+        );
+        mount::disable_synthetic(d);
+        return;
+    }
     if recovery != CreationRecovery::None {
         assert!(creation
             .unwrap_err()
@@ -448,7 +708,10 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
             Some(id.as_str())
         );
         assert_eq!(starts.load(Ordering::SeqCst), 0);
-        if recovery == CreationRecovery::Reviewed {
+        if matches!(
+            recovery,
+            CreationRecovery::Reviewed | CreationRecovery::LegacyReserved
+        ) {
             // Simulate an older durable receipt without the newly journaled ID.
             reserved
                 .roots
@@ -480,6 +743,57 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
             fs::read(b1::client_dir(d, 1).join("view.json")).unwrap(),
             before
         );
+        if recovery == CreationRecovery::LegacyReserved {
+            let registry = d.headless_wine_prefix(1).join("user.reg");
+            let registry_before = fs::read(&registry).unwrap();
+            let resume_request_offset = f._docker.received_requests().await.unwrap().len();
+            let error = bootstrap::resume(ctx, 1, &attempt.id)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("unrecorded Create outcome"), "{error}");
+            assert_eq!(
+                fs::read(b1::client_dir(d, 1).join("view.json")).unwrap(),
+                before
+            );
+            assert_eq!(fs::read(registry).unwrap(), registry_before);
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            let requests = f._docker.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .skip(resume_request_offset)
+                    .filter(|request| {
+                        request.method == "POST"
+                            && request.url.path().contains("/containers/create")
+                    })
+                    .count(),
+                0,
+                "missing ID or an absent engine lookup must not authorize a second Create"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .skip(resume_request_offset)
+                    .filter(|request| {
+                        request.method == "GET"
+                            && request.url.path().contains("/containers/")
+                            && !request
+                                .url
+                                .path()
+                                .ends_with("/containers/configured-server/json")
+                    })
+                    .all(|request| {
+                        request
+                            .url
+                            .path()
+                            .ends_with(&format!("/containers/{id}/json"))
+                    }),
+                "legacy headless recovery attempted a human-readable name lookup"
+            );
+            mount::disable_synthetic(d);
+            return;
+        }
         let explicit = (recovery == CreationRecovery::Reviewed).then_some(id.as_str());
         bootstrap::resume_with_created_id(ctx, 1, &attempt.id, explicit)
             .await
@@ -557,6 +871,9 @@ async fn exercise_boot(recovery: CreationRecovery, scenario: ConfigScenario) {
         let mut interrupted = b1::read_view(d, 1).unwrap().unwrap();
         assert!(interrupted.mount.is_some());
         interrupted.bootstrap.as_mut().unwrap().phase = phase.into();
+        if phase == "config_start_intent" {
+            interrupted.start_id = Some("pending-dispatch".into());
+        }
         b1::save_view(d, &interrupted).unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),

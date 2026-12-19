@@ -9,6 +9,21 @@ use anyhow::{bail, Context, Result};
 
 type Svm = Arc<parking_lot::RwLock<Option<crate::svm::SvmManager>>>;
 
+/// A known running server refused stopped-state preparation.
+#[derive(Debug)]
+pub(crate) struct ServerRunning;
+
+impl std::fmt::Display for ServerRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "server is running; stop it or queue the update before applying"
+        )
+    }
+}
+
+impl std::error::Error for ServerRunning {}
+
 #[derive(Debug)]
 pub struct TransitionGuard {
     root: PathBuf,
@@ -205,15 +220,13 @@ pub(crate) async fn require_stopped_unmounted(
     .await
 }
 
-pub async fn prepare_update(
-    guard: Arc<TransitionGuard>,
+/// Read-only state observation shared by update admission and config views.
+/// Mutation still requires stopped-state preparation under the transition guard.
+pub(crate) async fn server_running_for_update(
     config: &Config,
     dirs: &QumaDirs,
     container_mgr: Option<&ContainerManager>,
-    svm: Option<Svm>,
-) -> Result<PreparedUpdate> {
-    guard.validate(dirs)?;
-    let managed = config.server_container.is_some();
+) -> Result<bool> {
     let running = if let Some(container) = &config.server_container {
         let mgr =
             container_mgr.context("Podman socket not available — cannot inspect managed server")?;
@@ -234,6 +247,45 @@ pub async fn prepare_update(
     } else {
         crate::server_detect::is_server_running(config, dirs, container_mgr).await?
     };
+    Ok(running)
+}
+
+/// Prepare an unmanaged config edit after the caller has proved local TCP refusal.
+/// Retain the transition guard and recheck strict mount absence without a fallback
+/// HTTP probe or any attempt to unmount the operator's runtime.
+pub(crate) async fn prepare_unmanaged_config_update(
+    guard: Arc<TransitionGuard>,
+    dirs: &QumaDirs,
+) -> Result<PreparedUpdate> {
+    anyhow::ensure!(
+        !dirs.is_legacy(),
+        "config editing requires a layered runtime"
+    );
+    prepare_stopped(
+        guard,
+        dirs,
+        false,
+        false,
+        None,
+        |dirs| {
+            dirs.spt_overlay().require_unmounted()?;
+            Ok(false)
+        },
+        |_| bail!("unmanaged config preparation cannot unmount the runtime"),
+    )
+    .await
+}
+
+pub async fn prepare_update(
+    guard: Arc<TransitionGuard>,
+    config: &Config,
+    dirs: &QumaDirs,
+    container_mgr: Option<&ContainerManager>,
+    svm: Option<Svm>,
+) -> Result<PreparedUpdate> {
+    guard.validate(dirs)?;
+    let managed = config.server_container.is_some();
+    let running = server_running_for_update(config, dirs, container_mgr).await?;
     prepare_stopped(
         guard,
         dirs,
@@ -257,7 +309,7 @@ async fn prepare_stopped(
 ) -> Result<PreparedUpdate> {
     guard.validate(dirs)?;
     if running {
-        bail!("server is running; stop it or queue the update before applying");
+        return Err(ServerRunning.into());
     }
     let dirs = dirs.clone();
     let prepared = PreparedUpdate { guard, svm };

@@ -369,6 +369,8 @@ async fn b1_certification_legacy_pending_refuses_before_observation() {
 
 #[path = "manifest/b1_boot.rs"]
 mod b1_boot;
+#[path = "manifest/b1_fleet.rs"]
+mod b1_fleet;
 #[path = "manifest/b1_switch.rs"]
 mod b1_switch;
 

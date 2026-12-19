@@ -1147,6 +1147,302 @@ fn b1_source_revision_tracks_legacy_evidence_changes_but_not_noops() {
 }
 
 #[test]
+fn b1_review_install_stage_rejects_unsafe_references_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let transition = TransitionGuard::try_acquire(&dirs).unwrap();
+    let stage = crate::ops::staging_tempdir(&dirs).unwrap();
+    std::fs::write(stage.path().join("keep.txt"), b"owned staging evidence").unwrap();
+    let reference = InstallStage::capture(&dirs, stage.path()).unwrap();
+    let before = db.headless_publication().unwrap();
+    for name in [
+        "../foreign",
+        "/foreign",
+        "nested/foreign",
+        "nested\\foreign",
+        ".",
+        "..",
+    ] {
+        let mut intent = WriteIntent::new(
+            "b1-review-unsafe-stage",
+            None,
+            vec![source_fact_from_bytes_at_layer(
+                "BepInEx/plugins/new.dll",
+                SourceLayer::ModOverlay,
+                b"new",
+            )],
+            None,
+        );
+        let mut unsafe_reference = reference.clone();
+        unsafe_reference.name = name.into();
+        intent.install_stage = Some(unsafe_reference);
+        assert!(PublicationWrite::begin(&dirs, &db, &transition, intent).is_err());
+        assert_eq!(db.headless_publication().unwrap(), before);
+        assert_eq!(
+            std::fs::read(stage.path().join("keep.txt")).unwrap(),
+            b"owned staging evidence"
+        );
+    }
+}
+
+#[test]
+fn b1_review_install_stage_refuses_writable_ancestors_and_nonprivate_payload_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+    let stage = crate::ops::staging_tempdir(&dirs).unwrap();
+    std::fs::write(stage.path().join("keep.txt"), b"owned evidence").unwrap();
+    let reference = InstallStage::capture(&dirs, stage.path()).unwrap();
+    for (path, mode) in [
+        (dirs.root.clone(), 0o770),
+        (dirs.staging_dir(), 0o770),
+        (stage.path().to_path_buf(), 0o755),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(reference.verify(&dirs).is_err());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            std::fs::read(stage.path().join("keep.txt")).unwrap(),
+            b"owned evidence"
+        );
+    }
+    reference.verify(&dirs).unwrap();
+}
+
+#[test]
+fn b1_review_install_stage_replacement_or_alias_cannot_seal_exact_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for alias in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        let db = Database::open(&dirs.db_path()).unwrap();
+        let transition = TransitionGuard::try_acquire(&dirs).unwrap();
+        let stage = crate::ops::staging_tempdir(&dirs).unwrap();
+        std::fs::write(stage.path().join("keep.txt"), b"original evidence").unwrap();
+        let reference = InstallStage::capture(&dirs, stage.path()).unwrap();
+        let mut intent = WriteIntent::new(
+            "b1-review-conflicting-stage",
+            None,
+            vec![source_fact_from_bytes_at_layer(
+                "BepInEx/plugins/new.dll",
+                SourceLayer::ModOverlay,
+                b"new",
+            )],
+            None,
+        );
+        intent.install_stage = Some(reference);
+        let write = PublicationWrite::begin(&dirs, &db, &transition, intent).unwrap();
+        evidence_fact(&dirs, "BepInEx/plugins/new.dll", b"new");
+        let paths = publication_paths(&dirs, write.id());
+        let receipt_before = std::fs::read(paths.stage.join("intent.json")).unwrap();
+        let state_before = db.headless_publication().unwrap();
+        let stage = stage.keep();
+        let original = stage.with_extension("original");
+        std::fs::rename(&stage, &original).unwrap();
+        if alias {
+            symlink(&original, &stage).unwrap();
+        } else {
+            std::fs::create_dir(&stage).unwrap();
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(stage.join("foreign.txt"), b"replacement evidence").unwrap();
+        }
+        let db = Mutex::new(db);
+
+        let error = verify_publication(&dirs, &db, &transition, write.id()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("identity changed") || error.to_string().contains("aliases")
+        );
+        assert_eq!(db.lock().headless_publication().unwrap(), state_before);
+        assert_eq!(
+            std::fs::read(original.join("keep.txt")).unwrap(),
+            b"original evidence"
+        );
+        assert_eq!(
+            std::fs::read(paths.stage.join("intent.json")).unwrap(),
+            receipt_before
+        );
+        assert!(!paths.final_path.exists());
+        if !alias {
+            assert_eq!(
+                std::fs::read(stage.join("foreign.txt")).unwrap(),
+                b"replacement evidence"
+            );
+        }
+    }
+}
+
+#[test]
+fn b1_review_sealed_publication_does_not_adopt_a_reused_install_stage_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let transition = TransitionGuard::try_acquire(&dirs).unwrap();
+    let stage = crate::ops::staging_tempdir(&dirs).unwrap();
+    let stage_path = stage.path().to_path_buf();
+    let mut intent = WriteIntent::new(
+        "b1-review-sealed-stage",
+        None,
+        vec![evidence_fact(
+            &dirs,
+            "BepInEx/plugins/sealed.dll",
+            b"sealed bytes",
+        )],
+        None,
+    );
+    intent.install_stage = Some(InstallStage::capture(&dirs, stage.path()).unwrap());
+    let write = PublicationWrite::begin(&dirs, &db, &transition, intent).unwrap();
+    let write_id = write.id().to_owned();
+    write.seal(&db, &transition).unwrap();
+    stage.close().unwrap();
+    std::fs::create_dir(&stage_path).unwrap();
+    std::fs::write(stage_path.join("foreign.txt"), b"new owner's evidence").unwrap();
+    let record = db.publication_intent(&write_id).unwrap().unwrap();
+
+    verify_intent_evidence(&dirs, &record).unwrap();
+
+    assert!(db.headless_publication().unwrap().active.is_none());
+    assert_eq!(
+        std::fs::read(stage_path.join("foreign.txt")).unwrap(),
+        b"new owner's evidence"
+    );
+}
+
+#[test]
+fn b1_review_legacy_receipts_require_exact_evidence_without_guessing_install_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let transition = TransitionGuard::try_acquire(&dirs).unwrap();
+    let path = "BepInEx/plugins/legacy.dll";
+    let write = PublicationWrite::begin(
+        &dirs,
+        &db,
+        &transition,
+        WriteIntent::new(
+            "b1-review-legacy-stage",
+            None,
+            vec![source_fact_from_bytes_at_layer(
+                path,
+                SourceLayer::ModOverlay,
+                b"complete",
+            )],
+            None,
+        ),
+    )
+    .unwrap();
+    let paths = publication_paths(&dirs, write.id());
+    let receipt = std::fs::read(paths.stage.join("intent.json")).unwrap();
+    let old_format: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+    assert!(old_format.get("install_stage").is_none());
+    let before = db.headless_publication().unwrap();
+    let db = Mutex::new(db);
+
+    let error = verify_publication(&dirs, &db, &transition, write.id()).unwrap_err();
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains(write.id()));
+    assert!(diagnostic.contains("no authenticated location"));
+    assert!(diagnostic.contains("do not guess or adopt"));
+    assert!(diagnostic.contains("verify-publication"));
+    assert!(!diagnostic.contains(dirs.staging_dir().to_str().unwrap()));
+    assert_eq!(db.lock().headless_publication().unwrap(), before);
+    assert_eq!(
+        std::fs::read(paths.stage.join("intent.json")).unwrap(),
+        receipt
+    );
+
+    evidence_fact(&dirs, path, b"complete");
+    verify_publication(&dirs, &db, &transition, write.id()).unwrap();
+    assert!(db.lock().headless_publication().unwrap().active.is_none());
+    assert_eq!(
+        std::fs::read(dirs.mod_overlay().join(path)).unwrap(),
+        b"complete"
+    );
+}
+
+#[test]
+fn b1_review_mixed_startup_evidence_remains_blocked_without_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let transition = TransitionGuard::try_acquire(&dirs).unwrap();
+    let first = "BepInEx/plugins/Interrupted/first.dll";
+    let second = "BepInEx/plugins/Interrupted/second.dll";
+    let before = vec![
+        evidence_fact(&dirs, first, b"old first"),
+        evidence_fact(&dirs, second, b"old second"),
+    ];
+    let affected = vec![
+        source_fact_from_bytes_at_layer(first, SourceLayer::ModOverlay, b"new first"),
+        source_fact_from_bytes_at_layer(second, SourceLayer::ModOverlay, b"new second"),
+    ];
+    let write = PublicationWrite::begin(
+        &dirs,
+        &db,
+        &transition,
+        WriteIntent::new("b1-review-mixed-startup", None, affected, None).with_before(before),
+    )
+    .unwrap();
+    let paths = publication_paths(&dirs, write.id());
+    let receipt_before = std::fs::read(paths.stage.join("intent.json")).unwrap();
+    let write_id = write.id().to_owned();
+    let stage = crate::ops::staging_tempdir(&dirs).unwrap();
+    std::fs::create_dir_all(stage.path().join("BepInEx/plugins/Interrupted")).unwrap();
+    std::fs::write(stage.path().join(second), b"new second").unwrap();
+    std::fs::write(dirs.mod_overlay().join(first), b"new first").unwrap();
+    drop(write);
+    drop(transition);
+    drop(db);
+
+    let db = Mutex::new(Database::open(&dirs.db_path()).unwrap());
+    let state_before = db.lock().headless_publication().unwrap();
+    let dirty_before = db.lock().certification_dirty_reason().unwrap();
+    assert!(dirty_before.is_some());
+    let intent_before = db.lock().publication_intent(&write_id).unwrap().unwrap();
+    let guard = TransitionGuard::try_acquire(&dirs).unwrap();
+    let ready = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(crate::server_transition::test_prepare_stopped(
+            guard,
+            &dirs,
+            false,
+            false,
+            false,
+            |_| anyhow::bail!("synthetic recovery must not unmount anything"),
+        ))
+        .unwrap();
+
+    recover_write(&dirs, &db, &ready, &write_id)
+        .expect_err("mixed evidence must never be guessed into ExactOld or ExactNew");
+
+    assert_eq!(db.lock().headless_publication().unwrap(), state_before);
+    assert_eq!(
+        db.lock().certification_dirty_reason().unwrap(),
+        dirty_before
+    );
+    let intent_after = db.lock().publication_intent(&write_id).unwrap().unwrap();
+    assert!(same_publication_intent(&intent_before, &intent_after));
+    assert_eq!(
+        std::fs::read(dirs.mod_overlay().join(first)).unwrap(),
+        b"new first"
+    );
+    assert_eq!(
+        std::fs::read(dirs.mod_overlay().join(second)).unwrap(),
+        b"old second"
+    );
+    assert_eq!(
+        std::fs::read(stage.path().join(second)).unwrap(),
+        b"new second"
+    );
+    assert_eq!(
+        std::fs::read(paths.stage.join("intent.json")).unwrap(),
+        receipt_before
+    );
+    assert!(!paths.final_path.exists());
+}
+
+#[test]
 fn b1_verify_refuses_final_target_while_stale_old_only_path_remains() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = QumaDirs::from_root(temp.path().to_path_buf());

@@ -171,6 +171,157 @@ pub(crate) struct RetirementWitness {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InstallStage {
+    name: String,
+    identity: PublicationIdentity,
+}
+
+impl InstallStage {
+    pub(crate) fn capture(dirs: &QumaDirs, staging: &Path) -> Result<Self> {
+        let name = staging
+            .strip_prefix(dirs.staging_dir())?
+            .to_str()
+            .context("install stage name is not UTF-8")?
+            .to_owned();
+        let scope = install_stage_scope(dirs, &name)?;
+        let staging_root = dirs.staging_dir();
+        ScopedDir::open(&staging_root)?.sync_all()?;
+        ScopedDir::open(
+            staging_root
+                .parent()
+                .context("staging root has no parent")?,
+        )?
+        .sync_all()?;
+        ScopedDir::open(&dirs.root)?.sync_all()?;
+        Ok(Self {
+            name,
+            identity: scope.identity()?,
+        })
+    }
+
+    pub(crate) fn verify(&self, dirs: &QumaDirs) -> Result<()> {
+        let scope = install_stage_scope(dirs, &self.name)?;
+        anyhow::ensure!(
+            scope.identity()?.same_object(&self.identity),
+            "recorded install stage identity changed; preserve evidence and do not adopt its replacement"
+        );
+        Ok(())
+    }
+
+    fn validate_name(&self) -> Result<()> {
+        validate_install_stage_name(&self.name)
+    }
+}
+
+fn validate_install_stage_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "unsafe install stage reference; preserve evidence without following the reference"
+    );
+    Ok(())
+}
+
+fn install_stage_scope(dirs: &QumaDirs, name: &str) -> Result<ScopedDir> {
+    validate_install_stage_name(name)?;
+    let staging = dirs.staging_dir();
+    let relative = staging.strip_prefix(&dirs.root)?;
+    let root = ScopedDir::open(&dirs.root)?;
+    root.require_unaliased_directories(relative)?;
+    let mut ancestor = dirs.root.clone();
+    check_install_directory(&ancestor, 0o022)?;
+    for component in relative.components() {
+        ancestor.push(component.as_os_str());
+        check_install_directory(&ancestor, 0o022)?;
+    }
+    let parent = root.child(relative)?;
+    parent.require_unaliased_directories(Path::new(name))?;
+    let stage = parent.child(Path::new(name))?;
+    check_install_directory(&staging.join(name), 0o077)?;
+    stage.verify_identity()?;
+    Ok(stage)
+}
+
+fn check_install_directory(path: &Path, forbidden_mode: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    anyhow::ensure!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & forbidden_mode == 0,
+        "unsupported install staging directory ownership/permissions; preserve evidence and review the local directory permissions"
+    );
+    Ok(())
+}
+
+/// Shared install errors can reach HTTP task results, including full chains.
+/// Paths are available only through the explicit local-operator diagnostic.
+pub(crate) struct InstallRecoveryRequired {
+    id: String,
+    operator_message: String,
+    _cause: anyhow::Error,
+}
+
+impl InstallRecoveryRequired {
+    pub(crate) fn operator_message(&self) -> &str {
+        &self.operator_message
+    }
+
+    #[cfg(test)]
+    pub(crate) fn original_error(&self) -> &anyhow::Error {
+        &self._cause
+    }
+}
+
+impl std::fmt::Display for InstallRecoveryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "publication {} is unresolved; preserve evidence, stop the server, and run quma headless verify-publication {} locally for recovery guidance; do not retry or clear the intent",
+            self.id, self.id
+        )
+    }
+}
+
+impl std::fmt::Debug for InstallRecoveryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+// Deliberately no source(): alternate anyhow formatting is also sent to HTTP clients.
+impl std::error::Error for InstallRecoveryRequired {}
+
+fn recovery_required(
+    dirs: &QumaDirs,
+    id: &str,
+    install_stage: Option<&InstallStage>,
+    cause: anyhow::Error,
+) -> InstallRecoveryRequired {
+    let paths = publication_paths(dirs, id);
+    let staging = match install_stage {
+        Some(stage) => format!("recorded install stage {}", dirs.staging_dir().join(&stage.name).display()),
+        None => "legacy/unrecorded install stage: no authenticated location is available; do not guess or adopt another staging directory".into(),
+    };
+    InstallRecoveryRequired {
+        id: id.to_owned(),
+        operator_message: format!(
+            "publication {id} evidence is missing, mismatched, or ambiguous; preserve the intent and all files. Receipt evidence: {} or {}; {staging}; destination layer: {}. Stop the server and keep writers stopped. Review the authenticated receipt and restore one complete recorded file AND metadata state (old or new), including required absences; do not clear the intent or infer missing evidence. Then run quma headless verify-publication {id}. Verification never repairs or moves files automatically.",
+            paths.stage.join("intent.json").display(),
+            paths.final_path.join("intent.json").display(),
+            dirs.mod_overlay().display(),
+        ),
+        _cause: cause,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WriteIntent {
     pub id: String,
     pub predecessor: Option<Stamp>,
@@ -183,6 +334,8 @@ pub(crate) struct WriteIntent {
     pub target_kind: String,
     #[serde(default)]
     pub pending_update: Option<PendingUpdateIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_stage: Option<InstallStage>,
 }
 
 impl WriteIntent {
@@ -204,6 +357,7 @@ impl WriteIntent {
             boot_requirement,
             target_kind: "source".into(),
             pending_update: None,
+            install_stage: None,
         }
     }
 
@@ -234,6 +388,7 @@ pub(crate) struct PublicationWrite {
     stage_path: PathBuf,
     final_path: PathBuf,
     dirs: QumaDirs,
+    install_stage: Option<InstallStage>,
 }
 
 impl PublicationWrite {
@@ -253,6 +408,9 @@ impl PublicationWrite {
             validate_fact_set(&intent.before, true)?;
         }
         validate_fact_set(&intent.affected, false)?;
+        if let Some(stage) = &intent.install_stage {
+            stage.verify(dirs)?;
+        }
         for witness in &intent.retirements {
             let matching = intent.before.iter().find(|fact| {
                 fact.present
@@ -318,11 +476,16 @@ impl PublicationWrite {
             stage_path,
             final_path,
             dirs: dirs.clone(),
+            install_stage: intent.install_stage,
         })
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn install_failure(&self, cause: anyhow::Error) -> anyhow::Error {
+        recovery_required(&self.dirs, &self.id, self.install_stage.as_ref(), cause).into()
     }
 
     pub(crate) fn seal(self, db: &Database, transition: &TransitionGuard) -> Result<Stamp> {
@@ -1409,7 +1572,7 @@ pub(crate) fn verify_publication(
         .context("publication write is unresolved; restored evidence is unavailable")?;
     validate_intent_paths(dirs, &intent)?;
     let object = existing_publication_evidence_object(dirs, &intent)?;
-    let (_recorded, before, affected) = verified_intent_receipt(dirs, &intent, &object)?;
+    let (recorded, before, affected) = verified_intent_receipt(dirs, &intent, &object)?;
     let (old_ok, new_ok) = {
         let db_guard = db.lock();
         let state = db_guard.headless_publication()?;
@@ -1434,10 +1597,16 @@ pub(crate) fn verify_publication(
     let new_ok = new_ok
         && verify_source_facts(dirs, &affected).is_ok()
         && verify_union_absences(dirs, &before, &affected).is_ok();
-    anyhow::ensure!(
-        old_ok ^ new_ok,
-        "publication evidence is missing, mismatched, or ambiguous; preserve the intent and files"
-    );
+    if !(old_ok ^ new_ok) {
+        let refusal = recovery_required(
+            dirs,
+            id,
+            recorded.install_stage.as_ref(),
+            anyhow::anyhow!("publication evidence is missing, mismatched, or ambiguous"),
+        );
+        // This resolver is used only by startup and the local verification command.
+        bail!("{}", refusal.operator_message());
+    }
     let (facts, retirements, metadata) = if new_ok {
         (
             affected,
@@ -1737,6 +1906,17 @@ fn verified_intent_receipt(
     let bytes = verify_publication_object(dirs, intent, object)?;
     let recorded: WriteIntent =
         serde_json::from_slice(&bytes).context("invalid publication intent receipt")?;
+    if let Some(stage) = &recorded.install_stage {
+        stage.validate_name()?;
+        if intent.phase != "sealed" {
+            match stage.verify(dirs) {
+                Ok(()) => (),
+                // Exact source evidence can still be verified if the scratch stage is gone.
+                Err(error) if is_not_found(&error) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let before: Vec<SourceFact> =
         serde_json::from_str(&intent.before_facts).context("invalid publication before facts")?;
     let affected: Vec<SourceFact> = serde_json::from_str(&intent.affected_facts)

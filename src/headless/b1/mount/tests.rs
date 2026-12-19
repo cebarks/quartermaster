@@ -119,6 +119,45 @@ fn b1_mount_malformed_mountinfo_escape_is_not_mount_evidence() {
 }
 
 #[test]
+fn b1_review_mount_absence_rejects_any_filesystem_at_or_below_target() {
+    let target = Path::new("/srv/quma/client");
+    let root = "1 0 8:1 / / rw - ext4 /dev/sda rw\n";
+    require_no_mounts(root.as_bytes(), target).unwrap();
+    require_no_mounts(
+        format!("{root}2 1 0:2 / /srv/quma/client-two rw - tmpfs tmpfs rw\n").as_bytes(),
+        target,
+    )
+    .unwrap();
+    for row in [
+        "2 1 0:2 / /srv/quma/client rw - fuse.fuse-overlayfs quma rw\n",
+        "2 1 8:1 / /srv/quma/client rw - ext4 /dev/sda rw\n",
+        "2 1 0:2 / /srv/quma/client/nested rw - tmpfs tmpfs rw\n",
+    ] {
+        assert!(require_no_mounts(format!("{root}{row}").as_bytes(), target).is_err());
+    }
+    assert!(require_no_mounts(
+        b"2 1 8:1 / /srv/quma/client\\040one rw - ext4 /dev/sda rw\n",
+        Path::new("/srv/quma/client one"),
+    )
+    .is_err());
+}
+
+#[test]
+fn b1_review_mount_absence_rejects_missing_or_malformed_evidence() {
+    for table in [
+        b"".as_slice(),
+        b"\n",
+        b"truncated mountinfo\n",
+        b"1 0 8:1 / / rw -\n",
+        b"1 0 8:1 / / rw - ext4\n",
+        b"bad-id 0 8:1 / / rw - ext4 /dev/sda rw\n",
+        b"1 0 8:1 / /srv/quma/client\\09x rw - ext4 /dev/sda rw\n",
+    ] {
+        assert!(require_no_mounts(table, Path::new("/srv/quma/client")).is_err());
+    }
+}
+
+#[test]
 fn b1_mount_process_start_identity_uses_proc_stat_field_22() {
     let stat =
         "42 (fuse-overlayfs (worker)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9191 20";

@@ -75,7 +75,37 @@ pub(crate) async fn discover_for_start(dirs: &QumaDirs, forge: &ForgeClient) {
     }
 }
 
+#[cfg(test)]
+fn synthetic_discovery_fixture(dirs: &QumaDirs) -> Result<Option<GithubRelease>> {
+    let Some(release) = read_json(&policy(dirs).join("test-release-discovery.json"))? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        dirs.root.starts_with(std::env::temp_dir()) && dirs.root != std::env::temp_dir(),
+        "release discovery fixture requires a temporary installation"
+    );
+    let view = read_view(dirs, 1)?.context("discovery fixture has no preserved B1 prefix")?;
+    let mounted = view
+        .mount
+        .as_ref()
+        .context("discovery fixture prefix is not mounted")?;
+    anyhow::ensure!(
+        mounted.argv.is_empty(),
+        "discovery fixture requires a synthetic mount"
+    );
+    mount::verify(dirs, &dirs.headless_base, &view, mounted)?;
+    Ok(Some(release))
+}
+
 pub(crate) async fn discover(dirs: &QumaDirs, forge: &ForgeClient) -> Result<()> {
+    // Replace only metadata transport for an explicitly opted-in synthetic fixture.
+    // Candidate validation and all local release/generation verification stay real.
+    #[cfg(test)]
+    let release: GithubRelease = match synthetic_discovery_fixture(dirs)? {
+        Some(release) => release,
+        None => forge.get_external_json(RELEASE_API).await?,
+    };
+    #[cfg(not(test))]
     let release: GithubRelease = forge.get_external_json(RELEASE_API).await?;
     validate_tag(&release.tag_name)?;
     let mut assets = release

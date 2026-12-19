@@ -304,6 +304,75 @@ fn headless_profile_assignments(
     Ok(assignments)
 }
 
+pub(crate) fn validate_b1_profile_pins(dirs: &QumaDirs, headless: &HeadlessConfig) -> Result<()> {
+    let mut seen = HashSet::new();
+    for profile in headless
+        .clients
+        .iter()
+        .filter_map(|client| client.profile_id.as_deref())
+    {
+        anyhow::ensure!(
+            !profile.is_empty() && profiles::has_headless_profile(dirs, profile),
+            "Pinned headless profile {profile:?} is missing or is not a headless profile; restore the assignment, never substitute another profile"
+        );
+        anyhow::ensure!(
+            seen.insert(profile),
+            "Duplicate pinned headless profile {profile}"
+        );
+    }
+    Ok(())
+}
+
+/// Verify existing assignments by sealed ID before using any unassigned profiles.
+pub(crate) async fn b1_profile_pins(ctx: &ConvergeContext<'_>) -> Result<HeadlessConfig> {
+    let mut headless = ctx.headless_config.clone();
+    let b1_ctx = crate::headless::b1::Context {
+        dirs: ctx.dirs,
+        manager: ctx.container_mgr,
+        db: ctx.db.as_ref(),
+        spt: ctx.spt_client,
+        config: ctx.config,
+    };
+    for (offset, client) in headless.clients.iter_mut().enumerate() {
+        let Some(view) = crate::headless::b1::read_view(ctx.dirs, offset as u32 + 1)? else {
+            continue;
+        };
+        crate::headless::b1::binding::inspect(b1_ctx, &view).await?;
+        let id = &view.binding.as_ref().context("B1 binding missing")?.id;
+        let info = ctx.container_mgr.inspect(id).await?;
+        anyhow::ensure!(
+            info.id.as_deref() == Some(id.as_str()),
+            "B1 profile observation returned a different exact ID"
+        );
+        let assigned = info
+            .config
+            .and_then(|config| config.env)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|env| env.strip_prefix("PROFILE_ID=").map(str::to_owned))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            assigned.len() == 1 && !assigned[0].is_empty(),
+            "B1 client has no unique profile assignment"
+        );
+        let profile = &assigned[0];
+        anyhow::ensure!(
+            view.roots
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(profile.as_str()),
+            "B1 profile differs from the durable bootstrap assignment"
+        );
+        anyhow::ensure!(
+            client.profile_id.as_ref().is_none_or(|pin| pin == profile),
+            "Pinned B1 profile differs from its sealed container"
+        );
+        client.profile_id = Some(profile.clone());
+    }
+    validate_b1_profile_pins(ctx.dirs, &headless)?;
+    Ok(headless)
+}
+
 /// Write the UDP port into the Fika client config file in a per-client overlay.
 ///
 /// The Fika client reads its P2P port from `BepInEx/config/com.fika.core.cfg`
@@ -924,6 +993,10 @@ pub fn find_name_conflicts(
 /// The `converging` flag is an Arc<AtomicBool> that prevents concurrent convergence
 /// operations and signals to the supervisor that state is in flux.
 pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
+    anyhow::ensure!(
+        !crate::headless::service::b1_retirement_pending(ctx.dirs)?,
+        "B1 retirement is pending; use headless converge through the service to resume the recorded operation"
+    );
     let b1_enabled = crate::headless::b1::enabled(ctx.config);
     let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
         .map(|index| crate::headless::b1::read_view(ctx.dirs, index))
@@ -995,6 +1068,10 @@ pub(crate) async fn converge_locked(
     transition: Arc<crate::server_transition::TransitionGuard>,
 ) -> Result<()> {
     transition.validate(ctx.dirs)?;
+    anyhow::ensure!(
+        !crate::headless::service::b1_retirement_pending(ctx.dirs)?,
+        "B1 retirement is pending; resume the recorded service operation before convergence"
+    );
     // Set converging flag (atomic compare-exchange for race-free check-and-set)
     if ctx
         .converging
@@ -1160,6 +1237,20 @@ pub(crate) async fn converge_locked(
 
     // Determine current count
     let current_count = managed.len() as u32;
+    if crate::headless::b1::enabled(ctx.config) {
+        anyhow::ensure!((1..=current_count).all(|index| managed.contains(&client_container_name(index))),
+            "B1 convergence requires a contiguous preserved prefix; refusing to reuse a missing slot");
+        b1_profile_pins(ctx).await?;
+        for index in 1..=current_count {
+            let view = crate::headless::b1::read_view(dirs, index)?
+                .context("Managed B1 client has no durable view")?;
+            let name_info = container_mgr.inspect(&client_container_name(index)).await?;
+            anyhow::ensure!(
+                name_info.id.as_deref() == view.binding.as_ref().map(|binding| binding.id.as_str()),
+                "B1 managed name was replaced; refusing convergence"
+            );
+        }
+    }
 
     // Only ensure the headless plugin when we'll actually have containers.
     // The mod overlay publishes inputs to guarded private preparation; it is
@@ -1445,7 +1536,7 @@ async fn warn_active_players(spt_client: &SptClient, reason: &str) {
 }
 
 /// Ensure containers exist from current_count up to desired_count.
-async fn ensure_clients(
+pub(crate) async fn ensure_clients(
     ctx: &ConvergeContext<'_>,
     current_count: u32,
     desired_count: u32,
@@ -1455,6 +1546,41 @@ async fn ensure_clients(
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
     info!("Ensuring clients: {current_count} → {desired_count}");
+
+    if crate::headless::b1::enabled(ctx.config) {
+        let pinned = b1_profile_pins(ctx).await?;
+        let assignments = pinned
+            .clients
+            .get(current_count as usize..desired_count as usize)
+            .and_then(|clients| {
+                clients
+                    .iter()
+                    .map(|client| client.profile_id.clone())
+                    .collect::<Option<Vec<_>>>()
+            });
+        if let Some(assignments) = assignments {
+            // A retired suffix already has valid profiles. Recreating it must
+            // not restart the server or any member of the preserved prefix.
+            anyhow::ensure!(
+                await_server_ready(ctx.spt_client, ctx.headless_config.server_ready_timeout).await,
+                "SPT server is not ready; pinned B1 rebuild remains pending"
+            );
+            for (offset, profile) in assignments.into_iter().enumerate() {
+                let index = current_count + offset as u32 + 1;
+                create_client_container(
+                    ctx,
+                    index,
+                    Some(profile),
+                    ntsync_available,
+                    topology,
+                    fika_version,
+                    guards[(index - 1) as usize].clone(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    }
 
     // 1. Edit fika.jsonc to set amount
     {
@@ -1537,8 +1663,31 @@ async fn ensure_clients(
         .detect_containers_by_label(MANAGED_BY_LABEL, MANAGED_BY_VALUE)
         .await
         .unwrap_or_default();
-    let profile_assignments =
-        select_profiles_for_assignment(ctx.container_mgr, ctx.dirs, &managed, new_count).await?;
+    let profile_assignments = if crate::headless::b1::enabled(ctx.config) {
+        let pinned = b1_profile_pins(ctx).await?;
+        let mut used = pinned
+            .clients
+            .iter()
+            .filter_map(|client| client.profile_id.clone())
+            .collect::<HashSet<_>>();
+        let available = profiles::list_profiles(ctx.dirs)?;
+        let mut assignments = Vec::new();
+        for client in &pinned.clients[current_count as usize..desired_count as usize] {
+            let profile = match &client.profile_id {
+                Some(profile) => profile.clone(),
+                None => headless_profile_assignments(&available, &used, 1)?.remove(0),
+            };
+            anyhow::ensure!(
+                profiles::has_headless_profile(ctx.dirs, &profile),
+                "Selected B1 profile is missing or is not headless"
+            );
+            used.insert(profile.clone());
+            assignments.push(profile);
+        }
+        assignments
+    } else {
+        select_profiles_for_assignment(ctx.container_mgr, ctx.dirs, &managed, new_count).await?
+    };
 
     // 5. Create containers for new clients
     for (offset, profile_id) in profile_assignments.into_iter().enumerate() {
@@ -1715,6 +1864,79 @@ where
     recreate(profile_id).await
 }
 
+/// Build the native request without filesystem or engine mutation.
+/// B1 reservation and retry apply the same game/Wine bind replacement afterward.
+pub(crate) fn client_create_options(
+    dirs: &QumaDirs,
+    config: &Config,
+    headless_config: &HeadlessConfig,
+    index: u32,
+    profile_id: &str,
+    ntsync_available: bool,
+    topology: &NumaTopology,
+) -> Result<CreateContainerOpts> {
+    anyhow::ensure!(
+        (1..=crate::config::MAX_HEADLESS_CLIENTS).contains(&index) && !profile_id.trim().is_empty(),
+        "invalid headless client index or missing profile assignment"
+    );
+    let overlay_dir = dirs.headless_overlay(index);
+    let mut env = vec![
+        (
+            "UDP_PORT".to_owned(),
+            client_port(headless_config.base_udp_port, index)?.to_string(),
+        ),
+        ("PROFILE_ID".to_owned(), profile_id.to_owned()),
+    ];
+    let proxy_host = match config.web_bind.as_str() {
+        "0.0.0.0" | "127.0.0.1" | "localhost" | "" => "127.0.0.1",
+        other => other,
+    };
+    env.extend([
+        ("SERVER_URL".to_owned(), proxy_host.to_owned()),
+        ("SERVER_PORT".to_owned(), config.web_port.to_string()),
+        ("ESYNC".to_owned(), headless_config.esync.to_string()),
+        ("FSYNC".to_owned(), headless_config.fsync.to_string()),
+    ]);
+    let mut devices = vec![];
+    if ntsync_available && headless_config.ntsync {
+        devices.push(DeviceMapping {
+            path_on_host: Some("/dev/ntsync".to_owned()),
+            path_in_container: Some("/dev/ntsync".to_owned()),
+            cgroup_permissions: Some("rwm".to_owned()),
+        });
+    }
+    let client_index = (index - 1) as usize;
+    let (cpuset_cpus, cpuset_mems) = resolve_numa_cpuset(headless_config, client_index, topology)?;
+    Ok(CreateContainerOpts {
+        name: client_container_name(index),
+        image: headless_config.resolve_image(client_index).to_owned(),
+        env,
+        volumes: vec![VolumeMount {
+            host_path: overlay_dir.join("wine-prefix"),
+            container_path: "/.wine".to_owned(),
+            read_only: false,
+            selinux: SelinuxLabel::Private,
+        }],
+        overlay_mounts: vec![OverlayMount {
+            lower_dir: dirs.headless_base.clone(),
+            upper_dir: overlay_dir.join("upper"),
+            work_dir: overlay_dir.join("work"),
+        }],
+        ports: vec![],
+        labels: vec![
+            (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_VALUE.to_owned()),
+            ("quma.client.index".to_owned(), index.to_string()),
+        ],
+        user: None,
+        healthcheck: None,
+        devices,
+        security_opt: vec![],
+        cpuset_cpus,
+        cpuset_mems,
+        network_mode: Some("host".to_owned()),
+    })
+}
+
 async fn create_client_container(
     ctx: &ConvergeContext<'_>,
     index: u32,
@@ -1754,87 +1976,19 @@ async fn create_client_container(
         crate::overlay::prepare_work_dir(&work_dir)?;
     }
 
-    // Build volume mounts — wine prefix only (game dir uses overlay mount)
-    let volumes = vec![VolumeMount {
-        host_path: overlay_dir.join("wine-prefix"),
-        container_path: "/.wine".to_string(),
-        read_only: false,
-        selinux: SelinuxLabel::Private,
-    }];
-
-    // Overlay mount for game directory — use dirs.headless_base (the migrated
-    // location) rather than headless_config.install_dir (the pre-migration path).
-    let overlay_mounts = vec![OverlayMount {
-        lower_dir: dirs.headless_base.clone(),
-        upper_dir: upper_dir.clone(),
-        work_dir,
-    }];
-
-    // Environment variables
-    let mut env = vec![(
-        "UDP_PORT".to_string(),
-        client_port(headless_config.base_udp_port, index)?.to_string(),
-    )];
-
     info!("Assigning profile {profile_id} to client {index}");
-    env.push(("PROFILE_ID".to_string(), profile_id.clone()));
-
-    // Route through quma's HTTPS proxy.
-    // Host-networked containers are on the host's network stack directly,
-    // so use 127.0.0.1 instead of host.containers.internal.
-    let proxy_host = match ctx.config.web_bind.as_str() {
-        "0.0.0.0" | "127.0.0.1" | "localhost" | "" => "127.0.0.1",
-        other => other,
-    };
-    env.push(("SERVER_URL".to_string(), proxy_host.to_string()));
-    env.push(("SERVER_PORT".to_string(), ctx.config.web_port.to_string()));
-
-    env.push(("ESYNC".to_string(), headless_config.esync.to_string()));
-    env.push(("FSYNC".to_string(), headless_config.fsync.to_string()));
-
-    // Labels
-    let labels = vec![
-        (MANAGED_BY_LABEL.to_string(), MANAGED_BY_VALUE.to_string()),
-        ("quma.client.index".to_string(), index.to_string()),
-    ];
-
-    let ports = vec![];
-
-    let mut devices = vec![];
-    if ntsync_available && headless_config.ntsync {
-        devices.push(DeviceMapping {
-            path_on_host: Some("/dev/ntsync".to_string()),
-            path_in_container: Some("/dev/ntsync".to_string()),
-            cgroup_permissions: Some("rwm".to_string()),
-        });
-    }
-
-    let security_opt = vec![];
-
-    // Resolve NUMA pinning
-    let client_index = (index - 1) as usize;
-    let (cpuset_cpus, cpuset_mems) = resolve_numa_cpuset(headless_config, client_index, topology)?;
-    if let (Some(ref cpus), Some(ref mems)) = (&cpuset_cpus, &cpuset_mems) {
+    let opts = client_create_options(
+        dirs,
+        ctx.config,
+        headless_config,
+        index,
+        &profile_id,
+        ntsync_available,
+        topology,
+    )?;
+    if let (Some(cpus), Some(mems)) = (&opts.cpuset_cpus, &opts.cpuset_mems) {
         info!("Client {index}: NUMA pinning cpuset_cpus={cpus} cpuset_mems={mems}");
     }
-
-    // Create the container
-    let opts = CreateContainerOpts {
-        name: name.clone(),
-        image: headless_config.resolve_image(client_index).to_string(),
-        env,
-        volumes,
-        overlay_mounts,
-        ports,
-        labels,
-        user: None,
-        healthcheck: None,
-        devices,
-        security_opt,
-        cpuset_cpus,
-        cpuset_mems,
-        network_mode: Some("host".to_string()),
-    };
 
     if b1_enabled {
         let b1_ctx = crate::headless::b1::Context {

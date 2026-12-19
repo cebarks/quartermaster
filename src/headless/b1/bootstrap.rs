@@ -230,22 +230,11 @@ async fn create_inner(
     view.roots["profile_id"] = serde_json::json!(profile_id);
     let mut attempt = Attempt {
         id: token(),
-        phase: "reserved".into(),
+        phase: "create_pre_dispatch".into(),
     };
     view.bootstrap = Some(attempt.clone());
     binding::reserve(ctx.dirs, &ctx.dirs.headless_base, &mut view, &mut opts)?;
-    save_view(ctx.dirs, &view)?;
-    binding::seed_wine_registry(ctx.dirs, &view, t, p)?;
-
-    view.pending = Some(generation.selection());
-    save_view(ctx.dirs, &view)?;
-    switch::mount_target(ctx, t, p, &mut view, &generation).await?;
-
-    let id = ctx.manager.create_container(opts).await?;
-    binding::seal(ctx, &mut view, &id).await?;
-    advance(&mut attempt, "reserved", "created")?;
-    view.bootstrap = Some(attempt.clone());
-    save_view(ctx.dirs, &view)?;
+    create_reserved(ctx, t, p, &mut view, &mut attempt, opts, &generation).await?;
 
     // Config is observed through the merged B1 mount only. Never consult or
     // write the shared game base to decide whether this instance is initialized.
@@ -274,6 +263,31 @@ async fn create_inner(
     view.bootstrap = Some(attempt.clone());
     finish(ctx, &mut view, &mut attempt)?;
     Ok(false)
+}
+
+async fn create_reserved(
+    ctx: Context<'_>,
+    t: &T,
+    p: &P,
+    view: &mut View,
+    attempt: &mut Attempt,
+    opts: crate::container::CreateContainerOpts,
+    generation: &Generation,
+) -> Result<()> {
+    verify_attempt(view, attempt, "create_pre_dispatch")?;
+    binding::seed_wine_registry(ctx.dirs, view, t, p)?;
+    // Cross the existing mount protocol's reserved boundary before any RPC.
+    // A crash after seeding or inside mount/Create is deliberately not retried.
+    advance(attempt, "create_pre_dispatch", "reserved")?;
+    view.bootstrap = Some(attempt.clone());
+    view.pending = Some(generation.selection());
+    save_view(ctx.dirs, view)?;
+    switch::mount_target(ctx, t, p, view, generation).await?;
+    let id = ctx.manager.create_container(opts).await?;
+    binding::seal(ctx, view, &id).await?;
+    advance(attempt, "reserved", "created")?;
+    view.bootstrap = Some(attempt.clone());
+    save_view(ctx.dirs, view)
 }
 
 async fn continue_after_config(ctx: Context<'_>, index: u32, mut attempt: Attempt) -> Result<()> {
@@ -331,6 +345,31 @@ pub(crate) async fn resume_with_created_id(
         .clone()
         .context("client has no bootstrap attempt")?;
     ensure!(attempt.id == attempt_id, "bootstrap attempt ID is stale");
+    if attempt.phase == "create_pre_dispatch" {
+        ensure!(
+            created_id.is_none(),
+            "pre-dispatch retry cannot adopt a Create outcome"
+        );
+        let profile_id = view
+            .roots
+            .get("profile_id")
+            .and_then(serde_json::Value::as_str)
+            .context("pre-dispatch reservation has no profile assignment")?;
+        let topology = crate::numa::NumaTopology::detect()
+            .unwrap_or_else(|_| crate::numa::NumaTopology::empty());
+        let mut opts = crate::client::converge::client_create_options(
+            ctx.dirs,
+            ctx.config,
+            ctx.headless()?,
+            index,
+            profile_id,
+            Path::new("/dev/ntsync").exists(),
+            &topology,
+        )?;
+        binding::prepare_retry_options(ctx.dirs, &view, &mut opts)?;
+        let generation = generation::publish(ctx, &t).await?;
+        create_reserved(ctx, &t, &p, &mut view, &mut attempt, opts, &generation).await?;
+    }
     if view.binding.is_none() {
         ensure!(
             attempt.phase == "reserved" && view.start_id.is_none(),
@@ -403,6 +442,11 @@ pub(crate) async fn resume_with_created_id(
         return continue_after_config(ctx, index, attempt).await;
     }
 
+    // A stopped config Start may have flushed newer bytes than the old merged
+    // view exposes. Detach before choosing config evidence, including no-file.
+    if attempt.phase == "config_start_intent" {
+        switch::unmount(ctx, &t, &p, &mut view).await?;
+    }
     let phase = attempt.phase.clone();
     match phase.as_str() {
         "reserved" | "created" | "config_start_intent" => {

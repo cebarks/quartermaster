@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::overlay::require_no_mounts;
 
 #[cfg(test)]
 mod synthetic;
@@ -23,6 +24,10 @@ pub(crate) fn enable_synthetic(dirs: &QumaDirs) -> anyhow::Result<()> {
 #[cfg(test)]
 pub(crate) fn disable_synthetic(dirs: &QumaDirs) {
     synthetic::disable(dirs)
+}
+#[cfg(test)]
+pub(crate) fn replace_synthetic_helper(dirs: &QumaDirs, index: u32) -> anyhow::Result<()> {
+    synthetic::replace_helper(dirs, index)
 }
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,16 +186,16 @@ pub(crate) fn attach(dirs: &QumaDirs, base: &Path, v: &View, g: &Generation) -> 
     }
 }
 
-pub(crate) fn verify(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Result<()> {
-    #[cfg(test)]
-    if synthetic::enabled(dirs) {
-        return synthetic::verify(dirs, base, v, m);
-    }
+fn verify_receipt(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Result<()> {
     if dirs.is_legacy()
         || base != dirs.headless_base.as_path()
         || m.target != dirs.headless_runtime(v.index)
         || !valid_token(&m.generation)
         || !valid_token(&m.nonce)
+        || m.process_start == 0
+        || m.mount_id == 0
+        || m.mount_namespace == 0
+        || m.fuse_fd.is_empty()
     {
         bail!("B1 mount identity does not match its client");
     }
@@ -209,9 +214,18 @@ pub(crate) fn verify(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Resul
         || m.upper != upper(dirs, v.index)
         || m.work != work(dirs, v.index)
         || m.unit != format!("quma-headless-b1-{}-{}", v.index, m.nonce)
-        || m.argv != expected_argv(m)?
+        || m.argv != expected_argv(dirs, m)?
     {
         bail!("B1 mount backing differs from its durable receipt");
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Result<()> {
+    verify_receipt(dirs, base, v, m)?;
+    #[cfg(test)]
+    if synthetic::enabled(dirs) {
+        return synthetic::verify(dirs, base, v, m);
     }
     let proof = prove_runtime(m)?;
     if proof.process_start != m.process_start
@@ -222,6 +236,21 @@ pub(crate) fn verify(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Resul
         bail!("B1 mount helper or connection identity changed");
     }
     Ok(())
+}
+
+pub(crate) fn detach_or_verify_absent(
+    dirs: &QumaDirs,
+    base: &Path,
+    v: &View,
+    m: &Mount,
+) -> Result<()> {
+    verify_receipt(dirs, base, v, m)?;
+    // Absence is an independent proof, never a fallback that ignores a failed
+    // live-helper identity check. Otherwise require the normal exact detach.
+    if unmounted(dirs, v.index).is_err() {
+        detach(dirs, base, v, m)?;
+    }
+    unmounted(dirs, v.index)
 }
 
 pub(crate) fn detach(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Result<()> {
@@ -240,14 +269,12 @@ pub(crate) fn detach(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Resul
         .args(["--user", "stop", &m.unit])
         .output()
         .context("failed to stop the B1 user service after unmount")?;
-    if !output.status.success() && !service_inactive(&m.unit)? {
+    if !output.status.success() && unmounted(dirs, v.index).is_err() {
         require_success(&output, "systemctl --user stop")?;
     }
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
-        if !mountinfo_contains(&fs::read("/proc/self/mountinfo")?, &m.target)
-            && service_inactive(&m.unit)?
-        {
+        if unmounted(dirs, v.index).is_ok() {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -266,16 +293,14 @@ pub(crate) fn unmounted(dirs: &QumaDirs, index: u32) -> Result<()> {
         bail!("B1 mounts require the nested headless layout");
     }
     let target = dirs.headless_runtime(index);
-    if mountinfo_contains(&fs::read("/proc/self/mountinfo")?, &target) {
-        bail!("B1 client mount is still present");
-    }
+    require_no_mounts(&fs::read("/proc/self/mountinfo")?, &target)?;
     if let Some(view) = read_view(dirs, index)? {
         if let Some(mount) = view.mount.as_ref() {
-            if !service_inactive(&mount.unit)? {
-                bail!("B1 client helper service is still active");
-            }
+            verify_receipt(dirs, &dirs.headless_base, &view, mount)?;
         }
     }
+    // A successful empty census proves collected/rebooted transient units absent,
+    // without treating a failed `show` request as an inactive service.
     let pattern = format!("quma-headless-b1-{index}-*.service");
     let output = Command::new("systemctl")
         .args([
@@ -321,7 +346,11 @@ fn ensure_user_manager() -> Result<()> {
     Ok(())
 }
 
-fn expected_argv(m: &Mount) -> Result<Vec<String>> {
+fn expected_argv(_dirs: &QumaDirs, m: &Mount) -> Result<Vec<String>> {
+    #[cfg(test)]
+    if synthetic::enabled(_dirs) {
+        return Ok(Vec::new());
+    }
     let lower = ordered_lowerdir(&m.lower[0], &m.lower[1])?;
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
@@ -414,18 +443,6 @@ fn helper_path() -> Result<String> {
         }
     }
     bail!("fuse-overlayfs not found in a supported system directory")
-}
-
-fn service_inactive(unit: &str) -> Result<bool> {
-    let output = Command::new("systemctl")
-        .args(["--user", "show", unit, "--property=ActiveState", "--value"])
-        .output()
-        .context("cannot inspect B1 user service")?;
-    require_success(&output, "systemctl --user show B1 helper state")?;
-    Ok(matches!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "inactive" | "failed"
-    ))
 }
 
 fn proc_start_time(stat: &str) -> Result<u64> {

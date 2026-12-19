@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-type Roots = std::collections::HashSet<PathBuf>;
+type Roots = std::collections::HashMap<PathBuf, std::collections::HashMap<u32, Mount>>;
 static ROOT: OnceLock<Mutex<Roots>> = OnceLock::new();
 fn root() -> &'static Mutex<Roots> {
     ROOT.get_or_init(Default::default)
@@ -17,17 +17,19 @@ pub(super) fn enable(dirs: &QumaDirs) -> Result<()> {
         dirs.root.starts_with(std::env::temp_dir()) && dirs.root != std::env::temp_dir(),
         "fixture must be temporary"
     );
+    let mut roots = root().lock().unwrap();
     ensure!(
-        root().lock().unwrap().insert(dirs.root.clone()),
+        !roots.contains_key(&dirs.root),
         "fixture already registered"
     );
+    roots.insert(dirs.root.clone(), Default::default());
     Ok(())
 }
 pub(super) fn disable(dirs: &QumaDirs) {
     root().lock().unwrap().remove(&dirs.root);
 }
 pub(super) fn enabled(dirs: &QumaDirs) -> bool {
-    root().lock().unwrap().contains(&dirs.root)
+    root().lock().unwrap().contains_key(&dirs.root)
 }
 
 pub(super) fn attach(dirs: &QumaDirs, base: &Path, v: &View, g: &Generation) -> Result<Mount> {
@@ -38,6 +40,7 @@ pub(super) fn attach(dirs: &QumaDirs, base: &Path, v: &View, g: &Generation) -> 
         "synthetic mount is not explicitly enabled for this fixture and pin"
     );
     let target = dirs.headless_runtime(v.index);
+    unmounted(dirs, v.index)?;
     ensure!(
         fs::read_dir(&target)?.next().is_none(),
         "synthetic mount target is not empty"
@@ -54,15 +57,27 @@ pub(super) fn attach(dirs: &QumaDirs, base: &Path, v: &View, g: &Generation) -> 
         vec![tree(dirs, &g.id), base.to_owned()],
         v.index,
     );
+    root()
+        .lock()
+        .unwrap()
+        .get_mut(&dirs.root)
+        .unwrap()
+        .insert(v.index, mount.clone());
     Ok(mount)
 }
 pub(super) fn verify(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Result<()> {
+    ensure!(enabled(dirs), "synthetic backend is not enabled");
+    super::verify_receipt(dirs, base, v, m)?;
+    // The observation is independent of the durable receipt: an empty host
+    // directory alone is not evidence that a helper or mount is still alive.
+    let roots = root().lock().unwrap();
+    let observed = roots
+        .get(&dirs.root)
+        .and_then(|mounts| mounts.get(&v.index))
+        .context("B1 helper service is not active")?;
     ensure!(
-        enabled(dirs)
-            && m.target == dirs.headless_runtime(v.index)
-            && m.lower == vec![tree(dirs, &m.generation), base.to_owned()]
-            && m.upper == upper(dirs, v.index),
-        "synthetic mount receipt mismatch"
+        observed == m,
+        "B1 mount helper or connection identity changed"
     );
     ensure!(m.target.is_dir(), "synthetic merged view is absent");
     Ok(())
@@ -77,10 +92,31 @@ pub(super) fn detach(dirs: &QumaDirs, base: &Path, v: &View, m: &Mount) -> Resul
             fs::remove_file(child.path())?;
         }
     }
+    root()
+        .lock()
+        .unwrap()
+        .get_mut(&dirs.root)
+        .unwrap()
+        .remove(&v.index);
     Ok(())
 }
+
+pub(super) fn replace_helper(dirs: &QumaDirs, index: u32) -> Result<()> {
+    let mut roots = root().lock().unwrap();
+    let observed = roots
+        .get_mut(&dirs.root)
+        .and_then(|mounts| mounts.get_mut(&index))
+        .context("synthetic helper is absent")?;
+    observed.process_start += 1;
+    Ok(())
+}
+
 pub(super) fn unmounted(dirs: &QumaDirs, index: u32) -> Result<()> {
     ensure!(enabled(dirs), "synthetic backend is not enabled");
+    ensure!(
+        !root().lock().unwrap()[&dirs.root].contains_key(&index),
+        "B1 client helper or mount is still present"
+    );
     let target = dirs.headless_runtime(index);
     ensure!(
         fs::read_dir(target)?.next().is_none(),

@@ -337,3 +337,98 @@ async fn b1_status_ui_reports_retry_without_exposing_private_evidence() {
     assert!(body.contains("37s"), "retry timing missing from status");
     assert!(!body.contains("private-token-123") && !body.contains("/private/host"));
 }
+
+#[actix_web::test]
+async fn b1_review_delete_confirmation_discloses_suffix_rebuild_and_profile_retention() {
+    use spt_quartermaster::{
+        client::{ClientHealth, ClientState, ContainerStatus},
+        config::{HeadlessClientDef, HeadlessConfig},
+    };
+    // ContainerManager discovery is process-global. As in the status fixture,
+    // isolate it before construction and never connect to a developer daemon.
+    if std::env::var_os("QUMA_B1_REVIEW_DELETE_UI").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("offline.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "b1_review_delete_confirmation_discloses_suffix_rebuild_and_profile_retention",
+                "--nocapture",
+            ])
+            .env("QUMA_B1_REVIEW_DELETE_UI", "1")
+            .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+            .env("XDG_RUNTIME_DIR", tmp.path())
+            .status()
+            .unwrap();
+        assert!(outcome.success(), "rendered delete disclosure child failed");
+        return;
+    }
+    let mut app = TestAppBuilder::new()
+        .with_nested_layout()
+        .with_user("admin", "pass", "admin")
+        .with_headless_service()
+        .build()
+        .await;
+    {
+        let mut config = app.app_state.config.write();
+        config.headless = Some(HeadlessConfig {
+            immutable_generations: true,
+            clients: vec![HeadlessClientDef::default(); 3],
+            ..Default::default()
+        });
+        config.save(&app.dirs().config_path()).unwrap();
+    }
+    let service = app.app_state.headless_service().unwrap();
+    for index in 1..=3 {
+        service.client_states().write().await.push(ClientState {
+            index,
+            container_name: format!("fika-headless-{index}"),
+            container_status: ContainerStatus::Stopped,
+            fika_status: None,
+            players: vec![],
+            cpu_percent: None,
+            memory_mb: None,
+            restart_count: 0,
+            last_restart: None,
+            health: ClientHealth::Down,
+            restarting: false,
+            consecutive_failures: 0,
+            first_seen: chrono::Utc::now(),
+            manually_stopped: true,
+            profile_id: Some(format!("profile-{index}")),
+            prev_fika_status: None,
+        });
+    }
+    app.login_as("admin", "pass").await;
+    let response = app.get("/quma/headless/2").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    // Inspect the actual rendered confirmation attached to the destructive
+    // action, not documentation elsewhere or source/template ordering.
+    let delete_form = body
+        .split("<form")
+        .find(|form| form.contains("action=\"/quma/headless/2/delete\""))
+        .and_then(|form| form.split("</form>").next())
+        .expect("client detail must expose its delete action")
+        .to_ascii_lowercase();
+    assert!(delete_form.contains("csrf_token"));
+    for effect in [
+        "client 2", "client 3", "archiv", "rebuild", "profile", "preserv",
+    ] {
+        assert!(delete_form.contains(effect),
+            "delete confirmation omits {effect:?}; operators must see suffix/private-state/profile effects before submitting: {delete_form}");
+    }
+    assert!(
+        delete_form.contains("bootstrap"),
+        "fresh private roots require disclosure of bootstrap before delete"
+    );
+    assert!(
+        delete_form.contains("client 1"),
+        "confirmation must identify the lower client that remains untouched"
+    );
+    assert!(
+        !delete_form.contains("/private/") && !delete_form.contains("view.json"),
+        "disclosure must describe effects without exposing private evidence paths"
+    );
+}

@@ -402,6 +402,13 @@ pub async fn save_headless_settings(
     let restart_policy: RestartPolicy = form.restart_policy.parse().unwrap_or(RestartPolicy::Auto);
 
     let _guard = state.config_lock.lock();
+    if crate::headless::service::b1_retirement_pending(&state.dirs).map_err(WebError::Internal)? {
+        return Err(WebError::Conflict(
+            "Headless retirement is pending; select Force Converge on the Headless page before changing headless settings."
+                .into(),
+        )
+        .into());
+    }
     let mut config = Config::load(&state.config_path).map_err(WebError::from)?;
     let mut headless = config
         .headless

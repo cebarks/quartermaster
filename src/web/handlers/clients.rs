@@ -100,6 +100,7 @@ struct ClientDetailTemplate {
     client: ClientView,
     session_stats: Vec<crate::db::headless_stats::HeadlessSessionRow>,
     headless_image: String,
+    delete_warning: String,
 }
 
 #[derive(Template)]
@@ -326,12 +327,34 @@ pub async fn client_detail(
     .map_err(WebError::from)?
     .unwrap_or_default();
 
-    let headless_image = state
-        .config()
+    let config = state.config();
+    let headless_image = config
         .headless
         .as_ref()
         .map(|h| h.resolve_image((index - 1) as usize).to_string())
         .unwrap_or_default();
+    let delete_warning = if let Some(headless) =
+        config.headless.as_ref().filter(|h| h.immutable_generations)
+    {
+        let affected = (index..=headless.client_count())
+            .map(|i| format!("client {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let preserved = (1..index)
+            .map(|i| format!("client {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rebuild = if index < headless.client_count() {
+            "Surviving suffix clients will be renumbered; rebuild requires fresh private roots and bootstrap. "
+        } else {
+            "No surviving client needs a rebuild or bootstrap. "
+        };
+        format!("Delete client {index}? Stop and retire {affected}; private state will be archived. {rebuild}Survivor profile assignments will be preserved. {}",
+            if preserved.is_empty() { "There is no lower prefix to preserve.".into() }
+            else { format!("{preserved} will be preserved untouched.") })
+    } else {
+        format!("Delete headless client {index}? This will stop and remove the container.")
+    };
 
     let tmpl = ClientDetailTemplate {
         user,
@@ -341,6 +364,7 @@ pub async fn client_detail(
         client,
         session_stats,
         headless_image,
+        delete_warning,
     };
     Ok(web::Html::new(tmpl.render().map_err(WebError::from)?))
 }

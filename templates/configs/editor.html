@@ -6,8 +6,8 @@
 {% block content %}
 <h1>{{ mod_name }} / {{ filename }}</h1>
 
-{% if server_running %}
-<div class="alert alert-warning">Server is running. Config changes will take effect after a restart.</div>
+{% if !server_stopped %}
+<div class="alert alert-warning">Config editing is disabled until the server safety check passes. For a managed server, stop it and reload. For an unmanaged server, edits require a layered install, an explicitly unmounted runtime, and the configured local loopback endpoint actively refusing connections. Remote endpoints, timeouts, malformed responses, and accepted connections are not proof that editing is safe.</div>
 {% endif %}
 
 <div class="card">
@@ -40,6 +40,11 @@
     var status = document.getElementById('validation-status');
     var btn = document.getElementById('save-btn');
     var original = editor.value;
+
+    if (editor.readOnly) {
+        if (btn) btn.disabled = true;
+        return;
+    }
 
     function validate() {
         try {
