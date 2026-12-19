@@ -472,11 +472,6 @@ async fn build_tree(
         ),
     )?;
     File::open(&root)?.sync_all()?;
-    fs::create_dir_all(
-        receipt_path(dirs, &generation.id)
-            .parent()
-            .context("missing generation receipt parent")?,
-    )?;
     write_json(&receipt_path(dirs, &generation.id), &manifest)?;
     Ok(())
 }

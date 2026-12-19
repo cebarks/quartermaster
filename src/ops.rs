@@ -44,13 +44,16 @@ pub fn derive_name_from_path(path: &Path) -> String {
 /// `rename()` works instead of falling back to a byte-by-byte copy.
 pub fn staging_tempdir(dirs: &QumaDirs) -> Result<tempfile::TempDir> {
     let staging_root = dirs.staging_dir();
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&staging_root)
         .with_context(|| format!("failed to create staging dir: {}", staging_root.display()))?;
-    tempfile::tempdir_in(&staging_root).context("failed to create staging tempdir")
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&staging_root)
+        .context("failed to create staging tempdir")
 }
 
 /// Own a staging directory for the whole blocking update worker. The owner is
@@ -4417,6 +4420,61 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("SPT/user/mods")).unwrap();
         std::fs::create_dir_all(tmp.path().join("BepInEx/plugins")).unwrap();
         tmp
+    }
+
+    #[test]
+    fn staging_tempdir_authenticates_new_private_stage_under_umask_022() {
+        const CHILD_MARKER: &str = "QUMA_STAGING_UMASK_022_CHILD";
+        const CHILD_SENTINEL: &str = "staging-umask-022-child-ran";
+
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = TempDir::new().unwrap();
+            let dirs = QumaDirs::from_root(root.path().to_path_buf());
+            let staging = staging_tempdir(&dirs).unwrap();
+            let mode = std::fs::metadata(staging.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+
+            crate::headless::publication::InstallStage::capture(&dirs, staging.path())
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "new staging directory with mode {mode:o} was rejected by authentication: {error:#}"
+                    )
+                });
+            assert_eq!(mode, 0o700, "new staging directories must be private");
+            println!("{CHILD_SENTINEL}");
+            return;
+        }
+
+        let current_thread = std::thread::current();
+        let test_name = current_thread.name().expect("test thread must be named");
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"umask 022; exec "$1" --exact "$2" --nocapture"#,
+                "quma-staging-umask-022",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(test_name)
+            .env(CHILD_MARKER, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            output.status.success(),
+            "staging authentication child failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(CHILD_SENTINEL),
+            "staging authentication child did not run the exact test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     fn test_prepared(dirs: &QumaDirs) -> crate::server_transition::PreparedUpdate {

@@ -1,37 +1,10 @@
 #![deny(clippy::unwrap_used)]
 
-mod backup;
-mod cli;
-mod client;
-mod config;
-mod config_mgmt;
-mod container;
-mod convoy;
-mod db;
-mod dirs;
-mod fika;
-mod forge;
-mod github;
-mod headless;
-mod health;
-mod invite;
-mod logging;
-mod notify;
-mod numa;
-mod ops;
-mod overlay;
-mod queue;
-mod server_detect;
-mod server_transition;
-mod spt;
-mod svm;
-mod tls;
-mod web;
-
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use spt_quartermaster::{cli, config, dirs, logging};
 
 use cli::{Cli, Command};
 
