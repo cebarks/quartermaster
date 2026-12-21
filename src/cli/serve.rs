@@ -331,6 +331,7 @@ pub async fn run(bind: Option<&str>, port: Option<u16>, cli: &Cli) -> Result<()>
                                     forge: &forge,
                                     converging: &converging,
                                     db: &db_arc,
+                                    client_states: None,
                                 };
                                 if let Err(e) = crate::client::converge::converge(&ctx).await {
                                     tracing::error!(err = %e, "Initial convergence failed");
