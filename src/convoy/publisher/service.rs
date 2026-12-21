@@ -369,7 +369,7 @@ impl Worker {
         }
     }
 
-    fn reconcile(&self, attempted: &mut Option<(Stamp, ConvoyConfig, u64)>) {
+    fn reconcile(&self, attempted: &mut Option<(Stamp, ConvoyConfig, u64, u64)>) {
         let Some(policy) = policy(&self.config) else {
             let mut state = self.state.lock();
             if state
@@ -389,12 +389,21 @@ impl Worker {
             });
             return;
         };
+        // Config edits move no database row, so the DB stamp alone cannot
+        // notice them; the content fingerprint joins the memo key and the
+        // receipt key. Empty config lists fingerprint to 0 with no file I/O.
+        let Ok(fingerprint) = config_fingerprint(&self.dirs, &policy) else {
+            self.status.send_replace(PublicationStatus::Failed {
+                reason: "config_fingerprint",
+            });
+            return;
+        };
         let (ticket, mode, previous) = {
             let mut state = self.state.lock();
             let ticket = state.ticket;
             if attempted
                 .as_ref()
-                .is_some_and(|key| key == &(stamp.clone(), policy.clone(), ticket))
+                .is_some_and(|key| key == &(stamp.clone(), policy.clone(), ticket, fingerprint))
                 && !state
                     .pin_wait
                     .as_ref()
@@ -425,6 +434,7 @@ impl Worker {
             let recovering = previous.is_none();
             let mut input =
                 CatalogInput::capture_metadata(&self.capture_db, &self.dirs, &policy, recovering)?;
+            input.config_fingerprint = fingerprint;
             observed = input.stamp.clone();
             let store = ObjectStore::new(&self.dirs.convoy_store_dir(), policy.max_store_bytes)?;
             let (runtime, spt_version) = installation(&input)?;
@@ -564,7 +574,7 @@ impl Worker {
                             }
                             Err(err) if still_current(&state, &config) => {
                                 tracing::warn!(%err, "Convoy publication commit failed");
-                                *attempted = Some((observed, policy.clone(), ticket));
+                                *attempted = Some((observed, policy.clone(), ticket, fingerprint));
                                 self.status.send_replace(PublicationStatus::Failed {
                                     reason: "commit_failed",
                                 });
@@ -643,7 +653,7 @@ impl Worker {
                     if let Some(active) = state.active.as_mut() {
                         active.admissible = true;
                     }
-                    *attempted = Some((published_stamp, policy.clone(), ticket));
+                    *attempted = Some((published_stamp, policy.clone(), ticket, fingerprint));
                     self.status
                         .send_replace(PublicationStatus::Ready { generation, bytes });
                 }
@@ -657,7 +667,7 @@ impl Worker {
                     }
                     return;
                 }
-                *attempted = Some((observed, policy.clone(), ticket));
+                *attempted = Some((observed, policy.clone(), ticket, fingerprint));
                 let reason = if let Some(super::super::object_store::BudgetDeficit(deficit)) =
                     err.downcast_ref()
                 {
