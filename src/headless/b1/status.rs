@@ -47,6 +47,16 @@ impl SyncStatus {
         }
         let record = read_record(&record_path(dirs, index));
         let view = super::read_view(dirs, index).ok().flatten();
+        // A worker can report an incomplete bootstrap after the bound selection was committed.
+        let record = record.filter(|record| {
+            !(matches!(record.state.as_str(), "blocked" | "retrying")
+                && record.reason.as_deref() == Some("bootstrap_incomplete")
+                && view.as_ref().is_some_and(|view| {
+                    view.bootstrap.is_none()
+                        && view.selected.is_some()
+                        && super::binding::has_verified_saved_binding(view)
+                }))
+        });
         let desired = read_desired_ref(dirs);
         let selected = view.as_ref().and_then(|view| view.selected.as_ref());
         let same_selection = selected
@@ -251,6 +261,208 @@ fn safe_reason(reason: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headless::b1::{self, binding::tests::set_sealed_binding, Selection, View};
+    use serde_json::json;
+
+    fn save_desired(dirs: &QumaDirs, selection: &Selection) {
+        b1::write_json(
+            &b1::policy(dirs).join("generations/current.json"),
+            &serde_json::json!({
+                "version": 1,
+                "generation": selection.id,
+                "certificate": selection.certificate,
+                "lineage": selection.lineage,
+                "revision": selection.revision,
+            }),
+        )
+        .expect("save desired selector");
+    }
+
+    fn completed_bootstrap(dirs: &QumaDirs) -> (View, Selection) {
+        let selection = Selection {
+            id: "a".repeat(32),
+            certificate: "cert".into(),
+            lineage: "lineage".into(),
+            revision: 7,
+        };
+        let mut view = View::new(1);
+        view.selected = Some(selection.clone());
+        set_sealed_binding(&mut view, &"b".repeat(64));
+        save_desired(dirs, &selection);
+        std::fs::create_dir_all(b1::tree(dirs, &selection.id)).expect("create selected tree");
+        b1::save_view(dirs, &view).expect("save completed view");
+        (view, selection)
+    }
+
+    #[test]
+    fn b1_status_late_bootstrap_record_does_not_override_completed_view() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        completed_bootstrap(&dirs);
+        for (state, retry) in [("blocked", None), ("retrying", Some(30))] {
+            record(&dirs, 1, state, Some("bootstrap_incomplete"), retry).unwrap();
+            let path = record_path(&dirs, 1);
+            let stored = std::fs::read(&path).unwrap();
+            let status = SyncStatus::read(&dirs, 1);
+            assert_eq!(status.state, "current", "late {state} record");
+            assert_eq!(status.reason, None);
+            assert_eq!(status.retry_secs, None);
+            assert_eq!(status.applied_revision, Some(7));
+            assert_eq!(std::fs::read(path).unwrap(), stored);
+        }
+    }
+
+    #[test]
+    fn b1_status_keeps_unrelated_blocker_and_genuine_bootstrap_retry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        let (mut view, _) = completed_bootstrap(&dirs);
+        record(&dirs, 1, "blocked", Some("private_shadow"), None).unwrap();
+        let status = SyncStatus::read(&dirs, 1);
+        assert_eq!(status.state, "blocked");
+        assert_eq!(status.reason.as_deref(), Some("private_shadow"));
+
+        view.bootstrap = Some(b1::bootstrap::Attempt {
+            id: b1::token(),
+            phase: "config_stop_intent".into(),
+        });
+        b1::save_view(&dirs, &view).unwrap();
+        record(&dirs, 1, "retrying", Some("bootstrap_incomplete"), Some(30)).unwrap();
+        let status = SyncStatus::read(&dirs, 1);
+        assert_eq!(status.state, "retrying");
+        assert_eq!(status.reason.as_deref(), Some("bootstrap_incomplete"));
+        assert_eq!(status.retry_secs, Some(30));
+    }
+
+    #[test]
+    fn b1_status_bootstrap_blocker_requires_contradictory_view_evidence() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        let (mut view, _) = completed_bootstrap(&dirs);
+        let path = b1::client_dir(&dirs, 1).join("view.json");
+        record(&dirs, 1, "blocked", Some("bootstrap_incomplete"), None).unwrap();
+        let assert_blocked = |case: &str| {
+            let status = SyncStatus::read(&dirs, 1);
+            assert_eq!(status.state, "blocked", "{case}");
+            assert_eq!(
+                status.reason.as_deref(),
+                Some("bootstrap_incomplete"),
+                "{case}"
+            );
+        };
+
+        std::fs::remove_file(&path).unwrap();
+        assert_blocked("absent view");
+        std::fs::write(&path, b"{").unwrap();
+        assert_blocked("unreadable view");
+
+        view.binding = None;
+        b1::save_view(&dirs, &view).unwrap();
+        assert_blocked("unbound view");
+        for (case, id) in [
+            ("truncated binding", "b".repeat(63)),
+            ("non-hex binding", "z".repeat(64)),
+        ] {
+            set_sealed_binding(&mut view, &id);
+            b1::save_view(&dirs, &view).unwrap();
+            assert_blocked(case);
+        }
+        set_sealed_binding(&mut view, &"b".repeat(64));
+        view.selected = None;
+        b1::save_view(&dirs, &view).unwrap();
+        assert_blocked("unselected view");
+    }
+
+    #[test]
+    fn b1_status_bootstrap_retry_requires_a_matching_seal_and_intact_request() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        let (sealed, _) = completed_bootstrap(&dirs);
+        record(&dirs, 1, "retrying", Some("bootstrap_incomplete"), Some(30)).unwrap();
+
+        let mut mismatches = Vec::new();
+        for case in [
+            "missing seal",
+            "id",
+            "instance",
+            "runtime_root",
+            "upper_root",
+            "work_root",
+            "wine_root",
+            "request_hash",
+            "tampered request",
+        ] {
+            let mut view = sealed.clone();
+            let receipt = &mut view.roots["b1_binding_sealed"];
+            match case {
+                "missing seal" => {
+                    view.roots
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("b1_binding_sealed");
+                }
+                "id" => receipt[case] = json!("c".repeat(64)),
+                "instance" => receipt[case] = json!(b1::token()),
+                "request_hash" => receipt[case] = json!("0".repeat(64)),
+                "tampered request" => {
+                    view.roots["b1_binding_request"]["network_mode"] = json!("bridge");
+                }
+                root => receipt[root]["inode"] = json!(99),
+            }
+            b1::save_view(&dirs, &view).unwrap();
+            let status = SyncStatus::read(&dirs, 1);
+            let observed = (
+                status.state.as_str(),
+                status.reason.as_deref(),
+                status.retry_secs,
+            );
+            if observed != ("retrying", Some("bootstrap_incomplete"), Some(30)) {
+                mismatches.push(format!("{case}: {observed:?}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "lost bootstrap retry: {mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn b1_status_late_bootstrap_retry_defers_to_normal_selection_checks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dirs = QumaDirs::from_root(temp.path().to_path_buf());
+        let (view, selection) = completed_bootstrap(&dirs);
+        record(&dirs, 1, "retrying", Some("bootstrap_incomplete"), Some(30)).unwrap();
+        for (case, state, reason) in [
+            ("pending switch", "pending", None),
+            ("pending start", "pending", None),
+            ("new selector", "pending", None),
+            ("missing tree", "blocked", Some("publication_incomplete")),
+        ] {
+            let mut view = view.clone();
+            let mut desired = selection.clone();
+            match case {
+                "pending switch" => {
+                    view.pending = Some(Selection {
+                        id: "c".repeat(32),
+                        ..selection.clone()
+                    });
+                }
+                "pending start" => view.start_id = Some(b1::token()),
+                "new selector" => {
+                    desired.id = "c".repeat(32);
+                    desired.revision += 1;
+                }
+                "missing tree" => std::fs::remove_dir(b1::tree(&dirs, &selection.id)).unwrap(),
+                _ => unreachable!(),
+            }
+            b1::save_view(&dirs, &view).unwrap();
+            save_desired(&dirs, &desired);
+            let status = SyncStatus::read(&dirs, 1);
+            assert_eq!(status.state, state, "{case}");
+            assert_eq!(status.reason.as_deref(), reason, "{case}");
+            assert_eq!(status.retry_secs, None, "{case}");
+        }
+    }
 
     #[test]
     fn b1_status_missing_record_is_unknown() {

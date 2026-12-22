@@ -395,6 +395,31 @@ pub(crate) async fn inspect(ctx: Context<'_>, v: &View) -> Result<bool> {
 }
 
 pub(crate) async fn inspect_process(ctx: Context<'_>, v: &View) -> Result<(bool, Option<i64>)> {
+    let (binding, proof) = verify_saved_binding(v)?;
+    verify_private_roots(&proof)?;
+    let info = ctx.manager.inspect(&binding.id).await?;
+    verify_inspect(&info, &binding.id, &proof, true)?;
+    let state = info
+        .state
+        .as_ref()
+        .context("container inspect has no state")?;
+    let running = state
+        .running
+        .context("container inspect did not establish running or stopped state")?;
+    match state.status.as_ref().map(ToString::to_string).as_deref() {
+        Some("running") if running => Ok((true, state.pid)),
+        Some("created" | "exited") if !running => Ok((false, None)),
+        _ => bail!("container inspect returned an ineligible or contradictory state"),
+    }
+}
+
+pub(super) fn has_verified_saved_binding(v: &View) -> bool {
+    verify_saved_binding(v).is_ok_and(|(binding, _)| {
+        binding.id.len() == 64 && binding.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn verify_saved_binding(v: &View) -> Result<(&Binding, RequestProof)> {
     let binding = v
         .binding
         .as_ref()
@@ -419,21 +444,7 @@ pub(crate) async fn inspect_process(ctx: Context<'_>, v: &View) -> Result<(bool,
         bail!("B1 request proof belongs to a different client instance");
     }
     verify_request_proof(&proof)?;
-    verify_private_roots(&proof)?;
-    let info = ctx.manager.inspect(&binding.id).await?;
-    verify_inspect(&info, &binding.id, &proof, true)?;
-    let state = info
-        .state
-        .as_ref()
-        .context("container inspect has no state")?;
-    let running = state
-        .running
-        .context("container inspect did not establish running or stopped state")?;
-    match state.status.as_ref().map(ToString::to_string).as_deref() {
-        Some("running") if running => Ok((true, state.pid)),
-        Some("created" | "exited") if !running => Ok((false, None)),
-        _ => bail!("container inspect returned an ineligible or contradictory state"),
-    }
+    Ok((binding, proof))
 }
 
 fn verify_request_proof(proof: &RequestProof) -> Result<()> {
@@ -869,8 +880,37 @@ fn hash_request(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::headless::b1) fn set_sealed_binding(view: &mut View, id: &str) {
+        let mut proof = RequestProof {
+            index: view.index,
+            instance: view.instance.clone(),
+            ..proof()
+        };
+        proof
+            .labels
+            .insert(INSTANCE_LABEL.into(), proof.instance.clone());
+        proof.request_hash = proof_hash(&proof, &proof.labels).unwrap();
+        proof
+            .labels
+            .insert(REQUEST_LABEL.into(), proof.request_hash.clone());
+        view.binding = Some(Binding { id: id.to_owned() });
+        view.roots[PROOF_KEY] = json!(proof);
+        view.roots[CREATED_ID_KEY] = json!(id);
+        view.roots["b1_binding_sealed"] = json!({
+            "id": id,
+            "instance": proof.instance,
+            "request_hash": proof.request_hash,
+            "image": proof.image,
+            "name": proof.name,
+            "runtime_root": proof.runtime_root,
+            "upper_root": proof.upper_root,
+            "work_root": proof.work_root,
+            "wine_root": proof.wine_root,
+        });
+    }
 
     fn proof() -> RequestProof {
         RequestProof {
