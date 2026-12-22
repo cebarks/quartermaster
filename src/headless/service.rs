@@ -266,6 +266,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         tokio::spawn(async move {
@@ -278,6 +279,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge(&ctx).await {
                 Ok(()) => {
@@ -442,6 +444,12 @@ impl HeadlessService {
         let profile_id = profile_id
             .filter(|profile| !profile.is_empty())
             .ok_or_else(|| HeadlessError::Internal(anyhow::anyhow!("No profile ID")))?;
+        let auto_restart = |config: &Config| {
+            config.headless.as_ref().is_some_and(|headless| {
+                headless.immutable_generations
+                    && headless.restart_policy == crate::config::RestartPolicy::Auto
+            })
+        };
         let sealed = {
             let transition = crate::server_transition::acquire(&self.dirs)
                 .await
@@ -466,17 +474,23 @@ impl HeadlessService {
             }
             let config = self.config.read().clone();
             let spt = self.spt_client();
-            crate::headless::b1::binding::inspect(
-                crate::headless::b1::Context {
-                    dirs: &self.dirs,
-                    manager: &self.container_mgr,
-                    db: &self.db,
-                    spt: &spt,
-                    config: &config,
-                },
-                &view,
-            )
-            .await
+            let ctx = crate::headless::b1::Context {
+                dirs: &self.dirs,
+                manager: &self.container_mgr,
+                db: &self.db,
+                spt: &spt,
+                config: &config,
+            };
+            if auto_restart(&config) && !manually_stopped {
+                crate::headless::b1::binding::inspect_for_start(
+                    ctx,
+                    &view,
+                    crate::client::ntsync::DeviceId::live_ntsync(),
+                )
+                .await
+            } else {
+                crate::headless::b1::binding::inspect(ctx, &view).await
+            }
             .map_err(HeadlessError::Internal)?;
             self.fika_client
                 .as_ref()
@@ -511,14 +525,10 @@ impl HeadlessService {
                 spt: &spt,
                 config: &config,
             };
-            if !crate::headless::b1::binding::inspect(ctx, &sealed)
+            let (info, running) = crate::headless::b1::binding::inspect_with_running(ctx, &sealed)
                 .await
-                .map_err(HeadlessError::Internal)?
-            {
-                let auto = config.headless.as_ref().is_some_and(|headless| {
-                    headless.immutable_generations
-                        && headless.restart_policy == crate::config::RestartPolicy::Auto
-                });
+                .map_err(HeadlessError::Internal)?;
+            if !running {
                 let stopped = manually_stopped
                     || self
                         .client_states
@@ -527,9 +537,17 @@ impl HeadlessService {
                         .iter()
                         .find(|client| client.index == index)
                         .is_none_or(|client| client.manually_stopped);
-                if !auto || stopped {
+                if !auto_restart(&config) || stopped {
                     return Ok(GracefulResult::Exited);
                 }
+                // Auto may have been enabled while waiting. Use the exit inspection
+                // to validate the mapping without probing it on running polls.
+                crate::headless::b1::binding::verify_start_mapping(
+                    ctx,
+                    &info,
+                    crate::client::ntsync::DeviceId::live_ntsync(),
+                )
+                .map_err(HeadlessError::Internal)?;
                 let configured = config
                     .headless
                     .as_ref()
@@ -980,6 +998,7 @@ impl HeadlessService {
                         forge: &forge,
                         converging: &converging,
                         db: &db,
+                        client_states: Some(Arc::clone(&client_states)),
                     },
                 )
                 .await?;
@@ -1165,6 +1184,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge(&ctx).await {
                 Ok(()) => {
@@ -1363,6 +1383,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         let mut updated_config = headless_config;
@@ -1438,6 +1459,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {
@@ -1523,6 +1545,7 @@ impl HeadlessService {
         let converging = Arc::clone(&self.converging);
         let db = Arc::clone(&self.db);
         let ops = self.operations.clone();
+        let client_states = self.client_states.clone();
         let events = self.events.clone();
 
         tokio::spawn(async move {
@@ -1591,6 +1614,7 @@ impl HeadlessService {
                 forge: &forge,
                 converging: &converging,
                 db: &db,
+                client_states: Some(client_states),
             };
             match crate::client::converge::converge_locked(&ctx, transition).await {
                 Ok(()) => {

@@ -44,6 +44,8 @@ If the reservation has crossed `create_pre_dispatch` into mount/Create dispatch,
 
 Stop remains guarded when a helper is lost: it accepts either a verified live helper or independent positive proof that the mount is already absent, and still verifies the binding roots before clearing mount state. Ordinary Start does not bypass unresolved binding or bootstrap evidence. Use the exact recorded recovery instructions; do not start the container directly.
 
+After a host reboot, Podman can retain a stale `/dev/ntsync` mapping. Unlike native convergence, generation mode does not automatically recreate a bound container. If a managed Start or Restart reports a stale NTSync mapping, check the host device first. Restart refuses the operation before stopping the existing process. If the mapping remains stale, back up private state and use the managed retirement and recreation flow; do not remove the container directly.
+
 ## Isolated qualification and rollback
 
 1. Obtain operator approval. Keep the original endpoint, database-safe backup, queue, files, profiles, image IDs, proofs and Wine data intact. Fence players and automatic starts. Use independent clean data and no shared writers. Do not use two socket aliases for the same engine.

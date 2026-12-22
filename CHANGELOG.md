@@ -18,6 +18,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Refuse managed Start and Restart for an immutable-generation client with a stale NTSync device mapping before stopping the existing process. Native clients retain automatic mapping repair.
 - Restore dashboard online-player presence with current Fika responses, which omit profile IDs. Only show per-player messaging when an explicit player identity is available.
 - Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Reject malformed, duplicate, or contradictory response fields and HTTP failures instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
 - Require headless-management permission for the JSON raid pre-start API while preserving administrative API-token access.

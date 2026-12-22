@@ -4,7 +4,11 @@ mod middle_success;
 
 use super::{certification_fixture, B1Publication};
 use crate::{
-    client::{ClientHealth, ClientState, ContainerStatus},
+    client::{
+        converge::{restart_running_clients, ConvergeContext},
+        ntsync::DeviceId,
+        ClientHealth, ClientState, ContainerStatus,
+    },
     config::{Config, HeadlessClientDef, HeadlessConfig, RestartPolicy},
     container::{CreateContainerOpts, OverlayMount, VolumeMount},
     headless::{
@@ -17,6 +21,7 @@ use crate::{
 use std::{
     collections::HashMap,
     fs,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -36,6 +41,7 @@ struct EngineClient {
     lose_delete_response: Arc<AtomicBool>,
     removed: Arc<AtomicBool>,
     inspect_unavailable: Arc<AtomicBool>,
+    stale_ntsync: Arc<AtomicBool>,
     pins_at_delete: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
 }
 
@@ -144,6 +150,8 @@ impl Fleet {
             let inspect_removed = removed.clone();
             let inspect_unavailable = Arc::new(AtomicBool::new(false));
             let reject_inspect = inspect_unavailable.clone();
+            let stale_ntsync = Arc::new(AtomicBool::new(false));
+            let inspect_stale_ntsync = stale_ntsync.clone();
             let inspect_id = id.clone();
             let inspect_name = format!("/{name}");
             let image = opts.image.clone();
@@ -159,10 +167,18 @@ impl Fleet {
                     }
                     let live = inspect_running.load(Ordering::SeqCst);
                     let was_started = inspect_started.load(Ordering::SeqCst);
+                    let mut host_config = serde_json::json!({"Binds": binds});
+                    if inspect_stale_ntsync.load(Ordering::SeqCst) {
+                        host_config["Devices"] = serde_json::json!([{
+                            "PathOnHost": "/dev/zero",
+                            "PathInContainer": "/dev/ntsync",
+                            "CgroupPermissions": "rwm"
+                        }]);
+                    }
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({
                         "Id": inspect_id, "Name": if inspect_renamed.load(Ordering::SeqCst) {"/retained-original-client"} else {inspect_name.as_str()},
                         "Config": {"Image": image, "Labels": labels, "Env": env},
-                        "HostConfig": {"Binds": binds},
+                        "HostConfig": host_config,
                         "State": {"Status": if live {"running"} else if was_started {"exited"} else {"created"},
                             "Running": live, "Paused": false, "Restarting": false,
                             "StartedAt": if was_started {"2026-12-17T10:00:00Z"} else {"0001-01-01T00:00:00Z"}}
@@ -242,6 +258,7 @@ impl Fleet {
                 lose_delete_response,
                 removed,
                 inspect_unavailable,
+                stale_ntsync,
                 pins_at_delete,
             });
             states.push(ClientState {
@@ -317,6 +334,152 @@ impl Fleet {
             "fixture failed before retirement/config persistence: {status:?}"
         );
     }
+}
+
+async fn fleet_with_stale_ntsync() -> (Fleet, usize) {
+    let f = Fleet::new(1).await;
+    {
+        let mut config = f.service.config.write();
+        let headless = config.headless.as_mut().unwrap();
+        headless.ntsync = true;
+        headless.restart_policy = RestartPolicy::Auto;
+        config.save(&f.publication.dirs.config_path()).unwrap();
+    }
+    f.service
+        .client_lifecycle(1, LifecycleAction::Start)
+        .await
+        .unwrap();
+    assert!(f.clients[0].running.load(Ordering::SeqCst));
+    f.clients[0].stale_ntsync.store(true, Ordering::SeqCst);
+    let offset = f
+        .publication
+        ._docker
+        .received_requests()
+        .await
+        .unwrap()
+        .len();
+    (f, offset)
+}
+
+async fn assert_stale_ntsync_refusal(
+    f: &Fleet,
+    offset: usize,
+    result: Result<impl std::fmt::Debug, impl std::fmt::Display>,
+) {
+    let client = &f.clients[0];
+    let exact_inspect = format!("/containers/{}/json", client.id);
+    let requests = f.publication._docker.received_requests().await.unwrap();
+    let requests = &requests[offset..];
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "GET" && request.url.path().ends_with(exact_inspect.as_str())
+        }),
+        "did not inspect the sealed ID"
+    );
+    let mutations = requests
+        .iter()
+        .filter(|request| request.method.as_str() != "GET")
+        .map(|request| (request.method.as_str(), request.url.path()))
+        .collect::<Vec<_>>();
+    assert!(
+        mutations.is_empty(),
+        "stale mapping caused engine mutations: {mutations:?}"
+    );
+    assert!(client.running.load(Ordering::SeqCst));
+    let error = result.expect_err("stale NTSync mapping must block restart");
+    assert!(
+        error.to_string().contains("stale NTSync mapping"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn b1_scale_up_reconnect_refuses_stale_ntsync_before_stop() {
+    let (f, offset) = fleet_with_stale_ntsync().await;
+    let p = &f.publication;
+    let config = f.service.config.read().clone();
+    let forge = crate::forge::client::ForgeClient::with_base_url(p._docker.uri()).unwrap();
+    let converging = Arc::new(AtomicBool::new(true));
+    let ctx = ConvergeContext {
+        container_mgr: &p.manager,
+        headless_config: config.headless.as_ref().unwrap(),
+        config: &config,
+        dirs: &p.dirs,
+        spt_client: &p.spt,
+        forge: &forge,
+        converging: &converging,
+        db: &p.db,
+        client_states: None,
+    };
+    let guard = crate::headless::exclusions::test_support::preparation_guard(&p.dirs, 1).unwrap();
+    let guards = [guard];
+    let reconnect = || {
+        binding::TEST_LIVE_NTSYNC.scope(
+            DeviceId::of(Path::new("/dev/null")).unwrap(),
+            restart_running_clients(&ctx, 1, &guards),
+        )
+    };
+    assert_stale_ntsync_refusal(&f, offset, reconnect().await).await;
+
+    f.clients[0].running.store(false, Ordering::SeqCst);
+    reconnect().await.expect("skip an already stopped client");
+    assert!(!f.clients[0].running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn b1_graceful_auto_restart_refuses_stale_ntsync_before_fika_shutdown() {
+    let (mut f, offset) = fleet_with_stale_ntsync().await;
+    let fika = wiremock::MockServer::start().await;
+    let running = f.clients[0].running.clone();
+    Mock::given(method("POST"))
+        .and(path_regex(r"/fika/api/restartheadless$"))
+        .respond_with(move |_: &Request| {
+            running.store(false, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&fika)
+        .await;
+    f.service.fika_client = Some(Arc::new(
+        crate::fika::client::FikaClient::new(&fika.uri(), "fixture".into()).unwrap(),
+    ));
+    let result = binding::TEST_LIVE_NTSYNC
+        .scope(
+            DeviceId::of(Path::new("/dev/null")).unwrap(),
+            f.service.graceful_restart(1),
+        )
+        .await;
+    assert!(
+        fika.received_requests().await.unwrap().is_empty(),
+        "stale mapping reached Fika instead of refusing shutdown: {result:?}"
+    );
+    assert_stale_ntsync_refusal(&f, offset, result).await;
+
+    f.service
+        .config
+        .write()
+        .headless
+        .as_mut()
+        .unwrap()
+        .restart_policy = RestartPolicy::Manual;
+    let shutdown = binding::TEST_LIVE_NTSYNC.scope(
+        DeviceId::of(Path::new("/dev/null")).unwrap(),
+        f.service.graceful_restart(1),
+    );
+    assert!(matches!(shutdown.await, Ok(GracefulResult::Exited)));
+    assert_eq!(fika.received_requests().await.unwrap().len(), 1);
+    assert!(!f.clients[0].running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn b1_ordinary_restart_refuses_stale_ntsync_before_stop() {
+    let (f, offset) = fleet_with_stale_ntsync().await;
+    let result = binding::TEST_LIVE_NTSYNC
+        .scope(
+            DeviceId::of(Path::new("/dev/null")).unwrap(),
+            f.service.client_lifecycle(1, LifecycleAction::Restart),
+        )
+        .await;
+    assert_stale_ntsync_refusal(&f, offset, result).await;
 }
 
 // These tests catch retries that require a still-present sealed container after
@@ -1007,6 +1170,7 @@ async fn b1_review_rebuild_consumes_pins_without_restarting_prefix_or_reallocati
         forge: &forge,
         converging: &converging,
         db: &f.publication.db,
+        client_states: None,
     };
     // Missing, player, duplicate and stale live assignments must refuse rather
     // than selecting another available headless profile.
@@ -1037,6 +1201,7 @@ async fn b1_review_rebuild_consumes_pins_without_restarting_prefix_or_reallocati
         let bad_ctx = crate::client::converge::ConvergeContext {
             config: &bad,
             headless_config: bad.headless.as_ref().unwrap(),
+            client_states: ctx.client_states.clone(),
             ..ctx
         };
         assert!(

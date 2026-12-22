@@ -257,7 +257,8 @@ where
     if let Some(expected_id) = expected_id {
         ensure!(id == expected_id, "authorized restart binding changed");
     }
-    let running = binding::inspect(ctx, &v).await?;
+    let running =
+        binding::inspect_for_start(ctx, &v, crate::client::ntsync::DeviceId::live_ntsync()).await?;
     ensure!(!running || restart, "client already running");
     if expected_id.is_some() && (!running || !admission().await) {
         return Ok(false);

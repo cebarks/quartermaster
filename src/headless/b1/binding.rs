@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::ntsync;
 use crate::container::{CreateContainerOpts, SelinuxLabel, VolumeMount};
 use anyhow::{bail, Context as _, Result};
 use bollard::models::ContainerInspectResponse;
@@ -394,11 +395,70 @@ pub(crate) async fn inspect(ctx: Context<'_>, v: &View) -> Result<bool> {
     Ok(inspect_process(ctx, v).await?.0)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_LIVE_NTSYNC: ntsync::DeviceId;
+}
+
+pub(crate) async fn inspect_for_start(
+    ctx: Context<'_>,
+    v: &View,
+    live: Option<ntsync::DeviceId>,
+) -> Result<bool> {
+    let (info, running) = inspect_with_running(ctx, v).await?;
+    verify_start_mapping(ctx, &info, live)?;
+    Ok(running)
+}
+
+pub(crate) async fn inspect_running_for_start(ctx: Context<'_>, v: &View) -> Result<bool> {
+    let (info, running) = inspect_with_running(ctx, v).await?;
+    if running {
+        verify_start_mapping(ctx, &info, ntsync::DeviceId::live_ntsync())?;
+    }
+    Ok(running)
+}
+
+pub(crate) async fn inspect_with_running(
+    ctx: Context<'_>,
+    v: &View,
+) -> Result<(ContainerInspectResponse, bool)> {
+    let info = inspect_sealed(ctx, v).await?;
+    let (running, _) = process_state(&info)?;
+    Ok((info, running))
+}
+
+pub(crate) fn verify_start_mapping(
+    ctx: Context<'_>,
+    info: &ContainerInspectResponse,
+    live: Option<ntsync::DeviceId>,
+) -> Result<()> {
+    #[cfg(test)]
+    let live = TEST_LIVE_NTSYNC.try_with(|id| *id).ok().or(live);
+    if matches!(
+        ntsync::drift(info, ctx.headless()?.ntsync, live),
+        Some(ntsync::Drift::Stale { .. })
+    ) {
+        bail!(
+            "stale NTSync mapping; check the host device and, if the problem persists, \
+             use the managed workflow to retire and recreate the container"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn inspect_process(ctx: Context<'_>, v: &View) -> Result<(bool, Option<i64>)> {
+    process_state(&inspect_sealed(ctx, v).await?)
+}
+
+async fn inspect_sealed(ctx: Context<'_>, v: &View) -> Result<ContainerInspectResponse> {
     let (binding, proof) = verify_saved_binding(v)?;
     verify_private_roots(&proof)?;
     let info = ctx.manager.inspect(&binding.id).await?;
     verify_inspect(&info, &binding.id, &proof, true)?;
+    Ok(info)
+}
+
+fn process_state(info: &ContainerInspectResponse) -> Result<(bool, Option<i64>)> {
     let state = info
         .state
         .as_ref()
@@ -1187,26 +1247,7 @@ pub(super) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn b1_binding_journals_and_recovers_exact_create_outcomes() {
-        use wiremock::{
-            matchers::{method, path_regex},
-            Mock, MockServer, ResponseTemplate,
-        };
-        let server = MockServer::start().await;
-        let root = tempfile::tempdir().unwrap();
-        let dirs = QumaDirs::from_root(root.path().into());
-        let manager = crate::container::tests::manager(&server.uri());
-        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
-        let spt = crate::spt::server::SptClient::new("127.0.0.1", 6969).unwrap();
-        let config = crate::config::Config::default();
-        let ctx = super::super::Context {
-            dirs: &dirs,
-            manager: &manager,
-            db: &db,
-            spt: &spt,
-            config: &config,
-        };
+    fn reserved_binding_view(dirs: &QumaDirs) -> View {
         let mut view = View::new(1);
         let mut opts = CreateContainerOpts {
             name: "fika-headless-1".into(),
@@ -1228,7 +1269,105 @@ pub(super) mod tests {
             cpuset_mems: None,
             network_mode: None,
         };
-        reserve(&dirs, &dirs.headless_base, &mut view, &mut opts).unwrap();
+        reserve(dirs, &dirs.headless_base, &mut view, &mut opts).unwrap();
+        view
+    }
+
+    #[tokio::test]
+    async fn b1_binding_inspect_for_start_refuses_only_enabled_stale_ntsync() {
+        use crate::client::ntsync::DeviceId;
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let manager = crate::container::tests::manager(&server.uri());
+        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", 6969).unwrap();
+        let mut config = crate::config::Config::default();
+        config.headless = Some(crate::config::HeadlessConfig {
+            immutable_generations: true,
+            ntsync: true,
+            ..Default::default()
+        });
+        let ctx = Context {
+            dirs: &dirs,
+            manager: &manager,
+            db: &db,
+            spt: &spt,
+            config: &config,
+        };
+        let mut view = reserved_binding_view(&dirs);
+        let proof = request_proof(&view).unwrap();
+        let id = "a".repeat(64);
+        let mut info = inspect_for(&proof);
+        info.image = Some(proof.image);
+        let response =
+            std::sync::Arc::new(parking_lot::Mutex::new(serde_json::to_value(info).unwrap()));
+        let inspect_response = response.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(format!(r"/containers/{id}/json$")))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(inspect_response.lock().clone())
+            })
+            .mount(&server)
+            .await;
+        seal(ctx, &mut view, &id).await.unwrap();
+
+        let live = Some(DeviceId::of(Path::new("/dev/null")).unwrap());
+        assert!(!inspect_for_start(ctx, &view, live).await.unwrap()); // Unknown list.
+        response.lock()["HostConfig"]["Devices"] = json!([{
+            "PathOnHost": "/dev/null",
+            "PathInContainer": "/dev/null",
+            "CgroupPermissions": "rwm"
+        }]);
+        assert!(!inspect_for_start(ctx, &view, live).await.unwrap()); // Missing mapping.
+        response.lock()["HostConfig"]["Devices"][0]["PathInContainer"] = json!("/dev/ntsync");
+        assert!(!inspect_for_start(ctx, &view, live).await.unwrap()); // Correct mapping.
+        response.lock()["HostConfig"]["Devices"][0]["PathOnHost"] = json!("/dev/zero");
+        assert!(!inspect(ctx, &view).await.unwrap());
+        assert!(!inspect_for_start(ctx, &view, None).await.unwrap());
+
+        let mut disabled = config.clone();
+        disabled.headless.as_mut().unwrap().ntsync = false;
+        let disabled_ctx = Context {
+            config: &disabled,
+            ..ctx
+        };
+        assert!(!inspect_for_start(disabled_ctx, &view, live).await.unwrap());
+
+        let error = inspect_for_start(ctx, &view, live)
+            .await
+            .expect_err("Start must refuse an enabled, stale NTSync mapping")
+            .to_string();
+        assert!(error.contains("NTSync"), "{error}");
+        assert!(error.to_ascii_lowercase().contains("retire"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn b1_binding_journals_and_recovers_exact_create_outcomes() {
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let manager = crate::container::tests::manager(&server.uri());
+        let db = parking_lot::Mutex::new(crate::db::Database::open_in_memory().unwrap());
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", 6969).unwrap();
+        let config = crate::config::Config::default();
+        let ctx = super::super::Context {
+            dirs: &dirs,
+            manager: &manager,
+            db: &db,
+            spt: &spt,
+            config: &config,
+        };
+        let mut view = reserved_binding_view(&dirs);
         let proof = request_proof(&view).unwrap();
         let id = "a".repeat(64);
         let mut info = inspect_for(&proof);

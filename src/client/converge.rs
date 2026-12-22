@@ -36,7 +36,13 @@ pub struct ConvergeContext<'a> {
     pub forge: &'a ForgeClient,
     pub converging: &'a Arc<AtomicBool>,
     pub db: &'a Arc<Mutex<crate::db::Database>>,
+    /// Supervisor's per-client state when convergence runs inside the daemon. Automatic
+    /// repair consults it so an operator's explicit stop is not silently undone.
+    pub client_states: Option<ClientStates>,
 }
+
+/// Shared supervisor view of client state.
+pub type ClientStates = Arc<tokio::sync::RwLock<Vec<crate::client::ClientState>>>;
 
 /// Label key for marking containers as managed by quartermaster
 pub const MANAGED_BY_LABEL: &str = "quma.managed-by";
@@ -1153,13 +1159,17 @@ pub(crate) async fn converge_locked(
         );
     }
 
-    let ntsync_available = std::path::Path::new("/dev/ntsync").exists();
+    let ntsync_available = std::path::Path::new(crate::client::ntsync::HOST_PATH).exists();
     if !ntsync_available {
         tracing::warn!(
             "ntsync not available — headless clients will run with degraded performance. \
              Run `sudo modprobe ntsync` or upgrade to kernel 6.14+."
         );
     }
+
+    // Captured once per convergence: existing container mappings are compared against
+    // the device the host actually provides now, not the one recorded at creation.
+    let ntsync_device = crate::client::ntsync::DeviceId::live_ntsync();
 
     let topology = NumaTopology::detect().unwrap_or_else(|e| {
         tracing::warn!("Failed to detect NUMA topology: {e} — proceeding without NUMA pinning");
@@ -1291,8 +1301,8 @@ pub(crate) async fn converge_locked(
         info!("Already at desired count ({desired_count}), checking for overlay updates");
     }
 
-    // Reconcile NUMA pinning on containers that existed before this convergence.
-    // New containers (from scale-up) already have the correct pinning; only
+    // Reconcile persisted container settings on clients that existed before this
+    // convergence. New containers (from scale-up) are created from current config; only
     // pre-existing ones can be stale.
     let pre_existing_count = current_count.min(desired_count);
     for i in 1..=pre_existing_count {
@@ -1322,9 +1332,22 @@ pub(crate) async fn converge_locked(
             .filter(|s| !s.is_empty())
             .cloned();
 
-        if current_cpus == desired_cpus && current_mems == desired_mems {
+        // Podman freezes device mappings when it creates a container, so a reboot can
+        // leave it bound to a device node that is no longer NTSync.
+        let ntsync_drift =
+            crate::client::ntsync::drift(&container_info, headless_config.ntsync, ntsync_device);
+        let numa_drift = current_cpus != desired_cpus || current_mems != desired_mems;
+        if !numa_drift && ntsync_drift.is_none() {
             continue;
         }
+        let reason = match (numa_drift, ntsync_drift.as_ref()) {
+            (true, Some(drift)) => format!(
+                "NUMA pinning changed ({current_cpus:?} → {desired_cpus:?}); NTSync {drift}"
+            ),
+            (true, None) => format!("NUMA pinning changed ({current_cpus:?} → {desired_cpus:?})"),
+            (false, Some(drift)) => format!("NTSync {drift}"),
+            (false, None) => continue,
+        };
 
         let profile_id = container_info
             .config
@@ -1336,23 +1359,35 @@ pub(crate) async fn converge_locked(
             })
             .filter(|s| !s.is_empty());
 
+        // Repair is destructive, and a stale device mapping is not urgent: unlike a NUMA
+        // config change it can appear by itself, so it can also wait for a moment when
+        // nobody is losing anything.
+        if ntsync_drift.is_some() && !numa_drift {
+            if operator_stopped(ctx.client_states.as_ref(), i).await {
+                info!("Client {i}: deferring repair ({reason}) — client was stopped manually");
+                continue;
+            }
+            if client_in_raid(ctx.spt_client, profile_id.as_deref()).await {
+                info!("Client {i}: deferring repair ({reason}) — client is in a live raid");
+                continue;
+            }
+        }
+
         let topology = &topology;
         let fika_version = fika_version.as_deref();
         let policy_guard = policy_guards[(i - 1) as usize].clone();
         recreate_assigned_client(profile_id, |profile_id| async move {
-            info!(
-                "Client {i}: NUMA pinning changed ({:?} → {:?}), recreating container",
-                current_cpus, desired_cpus
-            );
+            info!("Client {i}: {reason}, recreating container");
             if container_mgr.is_running(&name).await.unwrap_or(false) {
-                container_mgr.stop(&name).await.with_context(|| {
-                    format!("failed to stop client {i} for NUMA reconciliation")
-                })?;
+                container_mgr
+                    .stop(&name)
+                    .await
+                    .with_context(|| format!("failed to stop client {i} for reconciliation"))?;
             }
             container_mgr
                 .remove_container(&name)
                 .await
-                .with_context(|| format!("failed to remove client {i} for NUMA reconciliation"))?;
+                .with_context(|| format!("failed to remove client {i} for reconciliation"))?;
             create_client_container(
                 ctx,
                 i,
@@ -1410,7 +1445,7 @@ async fn await_server_ready(spt_client: &SptClient, timeout_secs: u64) -> bool {
 /// After the SPT server is restarted (for config changes, scale-up, or scale-down),
 /// existing headless containers retain stale connections and won't appear in the Fika
 /// headless API. Restarting them forces a fresh connection to the new server instance.
-async fn restart_running_clients(
+pub(crate) async fn restart_running_clients(
     ctx: &ConvergeContext<'_>,
     count: u32,
     guards: &[crate::headless::exclusions::PreparationGuard],
@@ -1423,23 +1458,6 @@ async fn restart_running_clients(
                 view.bootstrap.is_none(),
                 "bootstrap_incomplete: refusing convergence restart"
             );
-            if !crate::headless::b1::binding::inspect(
-                crate::headless::b1::Context {
-                    dirs: ctx.dirs,
-                    manager: ctx.container_mgr,
-                    db: ctx.db.as_ref(),
-                    spt: ctx.spt_client,
-                    config: ctx.config,
-                },
-                &view,
-            )
-            .await?
-            {
-                continue;
-            }
-            let guard = &guards[(index - 1) as usize];
-            let t = guard.transition().clone();
-            let p = guard.policy().clone();
             let b1_ctx = crate::headless::b1::Context {
                 dirs: ctx.dirs,
                 manager: ctx.container_mgr,
@@ -1447,6 +1465,12 @@ async fn restart_running_clients(
                 spt: ctx.spt_client,
                 config: ctx.config,
             };
+            if !crate::headless::b1::binding::inspect_running_for_start(b1_ctx, &view).await? {
+                continue;
+            }
+            let guard = &guards[(index - 1) as usize];
+            let t = guard.transition().clone();
+            let p = guard.policy().clone();
             let id = view
                 .binding
                 .as_ref()
@@ -1509,6 +1533,34 @@ async fn restart_running_clients(
             errors.len(),
             errors.join("; ")
         )
+    }
+}
+
+/// True when the operator explicitly stopped this client, so automatic repair must not
+/// bring it back unasked.
+async fn operator_stopped(states: Option<&ClientStates>, index: u32) -> bool {
+    let Some(states) = states else {
+        return false;
+    };
+    states
+        .read()
+        .await
+        .iter()
+        .any(|state| state.index == index && state.manually_stopped)
+}
+
+/// True when this client's profile is in a live raid, so replacing the container would
+/// disconnect players.
+async fn client_in_raid(spt_client: &SptClient, profile_id: Option<&str>) -> bool {
+    let Some(profile_id) = profile_id else {
+        return false;
+    };
+    match spt_client.headless_clients().await {
+        Ok(resp) => resp.headlesses.get(profile_id).is_some_and(|info| {
+            matches!(info.state, crate::spt::headless::EHeadlessStatus::InRaid)
+        }),
+        // An unreachable server cannot be hosting a raid.
+        Err(_) => false,
     }
 }
 
@@ -1860,7 +1912,7 @@ where
 {
     let profile_id = profile_id
         .filter(|profile| !profile.trim().is_empty())
-        .context("missing headless profile assignment for NUMA recreation")?;
+        .context("missing headless profile assignment for container recreation")?;
     recreate(profile_id).await
 }
 
@@ -1900,8 +1952,8 @@ pub(crate) fn client_create_options(
     let mut devices = vec![];
     if ntsync_available && headless_config.ntsync {
         devices.push(DeviceMapping {
-            path_on_host: Some("/dev/ntsync".to_owned()),
-            path_in_container: Some("/dev/ntsync".to_owned()),
+            path_on_host: Some(crate::client::ntsync::HOST_PATH.to_owned()),
+            path_in_container: Some(crate::client::ntsync::CONTAINER_PATH.to_owned()),
             cgroup_permissions: Some("rwm".to_owned()),
         });
     }
@@ -2177,6 +2229,7 @@ pub(crate) mod tests {
             forge: &forge,
             converging: &converging,
             db: &db,
+            client_states: None,
         };
         let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
         let guards = crate::headless::exclusions::lifecycle::acquire_all(&dirs)
@@ -2246,6 +2299,7 @@ pub(crate) mod tests {
             forge: &forge,
             converging: &flag,
             db,
+            client_states: None,
         };
         super::create_client_container(
             &ctx,
@@ -2280,6 +2334,7 @@ pub(crate) mod tests {
             forge: &forge,
             converging: &flag,
             db: &f.db,
+            client_states: None,
         };
         super::create_client_container(
             &ctx,
@@ -2477,6 +2532,7 @@ pub(crate) mod tests {
                     let ctx = super::ConvergeContext {
                         container_mgr: &f.manager, headless_config: &hc, config: &config,
                         dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                        client_states: None,
                     };
                     let scaling = std::env::var("QUMA_TASK2_CASE").unwrap() == "generation-scale";
                     let transition = crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
@@ -2589,6 +2645,7 @@ pub(crate) mod tests {
                         forge: &forge,
                         converging: &flag,
                         db: &f.db,
+                        client_states: None,
                     };
                     let transition =
                         crate::server_transition::TransitionGuard::try_acquire(&f.dirs).unwrap();
@@ -2645,7 +2702,7 @@ pub(crate) mod tests {
                     let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
                     let forge = crate::forge::client::ForgeClient::new().unwrap();
                     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db};
+                    let ctx = super::ConvergeContext {container_mgr:&f.manager,headless_config:&hc,config:&config,dirs:&f.dirs,spt_client:&spt,forge:&forge,converging:&flag,db:&f.db,client_states:None};
                     let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs,1).unwrap();
                     let topology=crate::numa::NumaTopology::empty();
                     let mut future = Box::pin(super::create_client_container(&ctx,1,Some("profile".into()),false,&topology,None,guard));
@@ -2693,6 +2750,7 @@ pub(crate) mod tests {
                 let ctx = super::ConvergeContext {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                    client_states: None,
                 };
                 let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 super::create_client_container(&ctx, 1, Some("profile".into()), false,
@@ -3052,6 +3110,7 @@ pub(crate) mod tests {
                 let ctx = super::ConvergeContext {
                     container_mgr: &f.manager, headless_config: &hc, config: &config,
                     dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                    client_states: None,
                 };
                 let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                 assert!(super::create_client_container(&ctx, 1, Some("profile".into()), false,
@@ -3105,6 +3164,7 @@ pub(crate) mod tests {
                         let ctx = super::ConvergeContext {
                             container_mgr: &f.manager, headless_config: &hc, config: &config,
                             dirs: &f.dirs, spt_client: &spt, forge: &forge, converging: &flag, db: &f.db,
+                            client_states: None,
                         };
                         let guard = crate::headless::exclusions::test_support::preparation_guard(&f.dirs, 1).unwrap();
                         super::create_client_container(&ctx, 1, Some("profile".into()), false,
