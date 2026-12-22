@@ -17,7 +17,7 @@ pub(crate) use reconcile::{
 };
 pub use reconcile::{check_private_overlay, reconcile_private_overlay, ReconcileReport};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -81,6 +81,13 @@ fn private_metadata(metadata: &Identity, private: bool) -> Result<()> {
         bail!("unsupported policy namespace ownership/permissions");
     }
     Ok(())
+}
+
+impl Drop for PolicyOperationGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl PolicyOperationGuard {
@@ -239,62 +246,52 @@ impl PolicySnapshot {
 
     pub fn load(db: &Database) -> Result<Self> {
         let tx = db.begin_transaction()?;
-        let groups: HashMap<_, _> = db
-            .list_groups()?
-            .into_iter()
-            .map(|g| (g.id, g.exclude_headless))
-            .collect();
-        let mut mods = HashMap::new();
-        for m in db.list_mods()? {
-            let excluded = match m.group_id {
-                Some(id) => *groups.get(&id).context("orphaned mod group membership")?,
-                None => false,
-            };
-            mods.insert(m.id, excluded);
-        }
-        let addons: HashMap<_, _> = db
-            .list_addons()?
-            .into_iter()
-            .map(|a| (a.id, a.parent_mod_id))
-            .collect();
+        let facts = crate::headless::provisioning::inventory::load_in_snapshot(db)?;
+        let policy = Self::from_facts(&facts, false)?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
+    pub(crate) fn from_facts(
+        facts: &crate::headless::provisioning::inventory::Facts,
+        effective_availability: bool,
+    ) -> Result<Self> {
         let mut files: BTreeMap<PathBuf, PolicyFile> = BTreeMap::new();
-        for file in db.get_all_tracked_files()? {
+        for file in &facts.tracked {
             // Rebuild actual validated components: PathBuf retains internal './'
             // and repeated separators in its string spelling.
-            let path: PathBuf = crate::spt::scoped::relative_path(&file.file_path)?
+            let path: PathBuf = crate::spt::scoped::relative_path(&file.path)?
                 .components()
                 .collect();
             let normalized = path.to_str().context("non-UTF8 policy path")?;
             if !crate::ops::is_client_file(normalized) {
                 continue;
             }
-            let owner = match (file.mod_id, file.addon_id) {
-                (Some(id), None) => id,
-                (None, Some(id)) => *addons.get(&id).context("orphaned addon file")?,
-                _ => bail!("ambiguous file ownership"),
-            };
-            let excluded = *mods.get(&owner).context("orphaned file owner")?;
+            // Keep ordinary reconciliation's group-only policy. Full diagnostic
+            // availability also suppresses disabled owners; actual preparation
+            // and start adapter changes belong to the later slices.
+            let excluded = facts.owners[&file.owner].excluded
+                || (effective_availability && !facts.enabled(file));
             if let Some(previous) = files.get_mut(&path) {
                 if previous.excluded != excluded
-                    || previous.hash != file.file_hash
-                    || previous.size != file.file_size
+                    || previous.hash != file.hash
+                    || previous.size != file.size
                 {
                     bail!("conflicting owners for tracked client path");
                 }
-                previous.legacy_pending |= file.legacy_pending;
+                previous.legacy_pending |= file.pending;
             } else {
                 files.insert(
                     path,
                     PolicyFile {
                         excluded,
-                        hash: file.file_hash,
-                        size: file.file_size,
-                        legacy_pending: file.legacy_pending,
+                        hash: file.hash.clone(),
+                        size: file.size,
+                        legacy_pending: file.pending,
                     },
                 );
             }
         }
-        tx.commit()?;
         Ok(Self { files })
     }
 }
@@ -331,23 +328,10 @@ mod tests {
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
         std::fs::remove_dir_all(dirs.headless_overlay(1)).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
+        // A forked child can still hold the same open file description until exec.
+        let _inherited = guard.file.try_clone().unwrap();
         drop(guard);
-        // Other parallel tests may be between fork and exec and briefly inherit
-        // this CLOEXEC fd. Only retry real busy, never namespace/permission errors.
-        let mut acquired = None;
-        for _ in 0..100 {
-            match super::PolicyOperationGuard::acquire(&dirs, 1) {
-                Ok(g) => {
-                    acquired = Some(g);
-                    break;
-                }
-                Err(e) if e.to_string().contains("busy") => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => panic!("unexpected guard reacquisition failure: {e:#}"),
-            }
-        }
-        assert!(acquired.is_some());
+        let _next = super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 0).is_err());
     }
 

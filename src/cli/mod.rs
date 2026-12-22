@@ -285,6 +285,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_bootstrap_accepts_explicit_created_id_with_exact_attempt() {
+        let id = "a".repeat(64);
+        let cli = Cli::try_parse_from([
+            "quma",
+            "headless",
+            "resume-bootstrap",
+            "1",
+            "--attempt",
+            "reviewed-attempt",
+            "--created-id",
+            &id,
+        ])
+        .expect("reviewed exact-ID bootstrap recovery should parse");
+        assert!(matches!(cli.command, Command::Headless {
+            action: headless::HeadlessAction::ResumeBootstrap { client: 1, ref attempt, ref created_id }
+        } if attempt == "reviewed-attempt" && created_id.as_deref() == Some(id.as_str())));
+        assert!(Cli::try_parse_from([
+            "quma",
+            "headless",
+            "resume-bootstrap",
+            "1",
+            "--created-id",
+            &id
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn rebaseline_requires_explicit_trust_and_selected_record_ids() {
         assert!(Cli::try_parse_from(["quma", "rebaseline"]).is_err());
         assert!(Cli::try_parse_from(["quma", "rebaseline", "--file-id", "1"]).is_err());

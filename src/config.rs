@@ -569,6 +569,9 @@ pub fn slugify(name: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct HeadlessClientDef {
+    /// Durable B1 assignment; never replace a missing pinned profile implicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
@@ -581,6 +584,9 @@ pub struct HeadlessClientDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HeadlessConfig {
+    /// Use independently mounted immutable generations on qualified hosts.
+    #[serde(default)]
+    pub immutable_generations: bool,
     /// Deprecated: headless directory is derived from quma_dir.
     /// For legacy configs, this will be populated from TOML; for new configs, use dirs.headless.
     #[deprecated(note = "use QumaDirs.headless instead")]
@@ -622,10 +628,37 @@ pub struct HeadlessConfig {
     pub memory_restart_threshold: u64,
 }
 
+#[cfg(test)]
+#[test]
+fn immutable_sync_requires_explicit_opt_in() {
+    let original: HeadlessConfig = toml::from_str("").unwrap();
+    let experimental: HeadlessConfig = toml::from_str("immutable_generations = true").unwrap();
+    assert_eq!(original, HeadlessConfig::default());
+    assert_ne!(original, experimental);
+    assert_eq!(
+        serde_json::to_value(experimental).unwrap()["immutable_generations"],
+        true
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn b1_review_profile_pin_is_optional_and_round_trips_without_changing_old_clients() {
+    let old: HeadlessClientDef = toml::from_str("image = 'local:old'\n").unwrap();
+    assert!(old.profile_id.is_none());
+    assert!(!toml::to_string(&old).unwrap().contains("profile_id"));
+    let pinned: HeadlessClientDef =
+        toml::from_str("image = 'local:old'\nprofile_id = 'retained-profile'\n").unwrap();
+    let restored: HeadlessClientDef = toml::from_str(&toml::to_string(&pinned).unwrap()).unwrap();
+    assert_eq!(restored.profile_id.as_deref(), Some("retained-profile"));
+    assert_eq!(restored.image, old.image);
+}
+
 impl Default for HeadlessConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
+            immutable_generations: false,
             install_dir: PathBuf::new(),
             restart_policy: RestartPolicy::Auto,
             max_restart_attempts: 5,

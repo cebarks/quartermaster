@@ -9,6 +9,21 @@ use anyhow::{bail, Context, Result};
 
 type Svm = Arc<parking_lot::RwLock<Option<crate::svm::SvmManager>>>;
 
+/// A known running server refused stopped-state preparation.
+#[derive(Debug)]
+pub(crate) struct ServerRunning;
+
+impl std::fmt::Display for ServerRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "server is running; stop it or queue the update before applying"
+        )
+    }
+}
+
+impl std::error::Error for ServerRunning {}
+
 #[derive(Debug)]
 pub struct TransitionGuard {
     root: PathBuf,
@@ -103,6 +118,54 @@ impl PreparedUpdate {
     pub(crate) fn transition_guard(&self) -> &TransitionGuard {
         &self.guard
     }
+
+    pub(crate) fn retained_transition(&self) -> Arc<TransitionGuard> {
+        Arc::clone(&self.guard)
+    }
+}
+
+/// Recover linked pending updates under already-prepared stopped-server authority,
+/// then refuse any source publication that is still dirty.
+pub(crate) fn recover_and_require_clean(
+    prepared: &PreparedUpdate,
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    crate::ops::recover_pending_updates(prepared, db, dirs)
+        .context("pending update recovery failed; preserve its evidence")?;
+    require_clean_publication(prepared, db, dirs)
+}
+
+pub(crate) fn recover_and_require_clean_shared(
+    prepared: &PreparedUpdate,
+    db: &Arc<parking_lot::Mutex<crate::db::Database>>,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    crate::ops::recover_pending_updates_shared(prepared, Arc::clone(db), dirs)
+        .context("pending update recovery failed; preserve its evidence")?;
+    let db = db.lock();
+    require_clean_publication(prepared, &db, dirs)
+}
+
+pub(crate) fn require_clean_publication(
+    prepared: &PreparedUpdate,
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+) -> Result<()> {
+    prepared.validate(dirs)?;
+    if let Some(reason) = db.certification_dirty_reason()? {
+        bail!("server operation refused: {reason}; resolve the pending publication/update first");
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_clean_publication(db: &crate::db::Database) -> Result<()> {
+    if let Some(reason) = db.certification_dirty_reason()? {
+        bail!("server operation refused before lifecycle changes: {reason}");
+    }
+    Ok(())
 }
 
 /// Acquire outside synchronous SVM/DB guards, without blocking the async executor.
@@ -111,15 +174,59 @@ pub async fn acquire(dirs: &QumaDirs) -> Result<Arc<TransitionGuard>> {
     tokio::task::spawn_blocking(move || TransitionGuard::try_acquire(&dirs)).await?
 }
 
-pub async fn prepare_update(
+/// Local retirement must never stop or detach the operator's server.
+pub(crate) async fn require_stopped_unmounted(
     guard: Arc<TransitionGuard>,
     config: &Config,
     dirs: &QumaDirs,
-    container_mgr: Option<&ContainerManager>,
-    svm: Option<Svm>,
+    manager: &ContainerManager,
 ) -> Result<PreparedUpdate> {
     guard.validate(dirs)?;
-    let managed = config.server_container.is_some();
+    anyhow::ensure!(
+        !dirs.is_legacy(),
+        "retirement requires a nested server layout"
+    );
+    let name = config
+        .server_container
+        .as_deref()
+        .context("retirement requires a managed server")?;
+    let info = manager.inspect(name).await?;
+    let state = info.state.context("managed server state is unknown")?;
+    anyhow::ensure!(
+        info.id
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && info
+                .config
+                .and_then(|c| c.labels)
+                .is_some_and(|labels| labels
+                    .get("managed-by")
+                    .is_some_and(|owner| owner == "quma"))
+            && state.running == Some(false)
+            && matches!(
+                state.status.as_ref().map(|s| s.as_ref()),
+                Some("exited" | "created")
+            ),
+        "retirement requires a positively stopped Quartermaster server"
+    );
+    prepare_stopped(
+        guard,
+        dirs,
+        false,
+        false,
+        None,
+        |d| d.spt_overlay().is_mounted(),
+        |_| bail!("retirement cannot unmount the server"),
+    )
+    .await
+}
+
+/// Read-only state observation shared by update admission and config views.
+/// Mutation still requires stopped-state preparation under the transition guard.
+pub(crate) async fn server_running_for_update(
+    config: &Config,
+    dirs: &QumaDirs,
+    container_mgr: Option<&ContainerManager>,
+) -> Result<bool> {
     let running = if let Some(container) = &config.server_container {
         let mgr =
             container_mgr.context("Podman socket not available — cannot inspect managed server")?;
@@ -140,6 +247,45 @@ pub async fn prepare_update(
     } else {
         crate::server_detect::is_server_running(config, dirs, container_mgr).await?
     };
+    Ok(running)
+}
+
+/// Prepare an unmanaged config edit after the caller has proved local TCP refusal.
+/// Retain the transition guard and recheck strict mount absence without a fallback
+/// HTTP probe or any attempt to unmount the operator's runtime.
+pub(crate) async fn prepare_unmanaged_config_update(
+    guard: Arc<TransitionGuard>,
+    dirs: &QumaDirs,
+) -> Result<PreparedUpdate> {
+    anyhow::ensure!(
+        !dirs.is_legacy(),
+        "config editing requires a layered runtime"
+    );
+    prepare_stopped(
+        guard,
+        dirs,
+        false,
+        false,
+        None,
+        |dirs| {
+            dirs.spt_overlay().require_unmounted()?;
+            Ok(false)
+        },
+        |_| bail!("unmanaged config preparation cannot unmount the runtime"),
+    )
+    .await
+}
+
+pub async fn prepare_update(
+    guard: Arc<TransitionGuard>,
+    config: &Config,
+    dirs: &QumaDirs,
+    container_mgr: Option<&ContainerManager>,
+    svm: Option<Svm>,
+) -> Result<PreparedUpdate> {
+    guard.validate(dirs)?;
+    let managed = config.server_container.is_some();
+    let running = server_running_for_update(config, dirs, container_mgr).await?;
     prepare_stopped(
         guard,
         dirs,
@@ -163,7 +309,7 @@ async fn prepare_stopped(
 ) -> Result<PreparedUpdate> {
     guard.validate(dirs)?;
     if running {
-        bail!("server is running; stop it or queue the update before applying");
+        return Err(ServerRunning.into());
     }
     let dirs = dirs.clone();
     let prepared = PreparedUpdate { guard, svm };
@@ -177,6 +323,22 @@ async fn prepare_stopped(
         drop(_svm);
         Ok(prepared)
     }).await?
+}
+
+/// Run the durable Fika publication boundary with a shared daemon database.
+/// The DB lock is held only for snapshots/sealing inside the release module,
+/// never across filesystem work.
+pub async fn activate_fika_release_shared(
+    dirs: &QumaDirs,
+    db: Arc<parking_lot::Mutex<crate::db::Database>>,
+    prepared: PreparedUpdate,
+) -> Result<()> {
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::headless::b1::release::activate_release_shared(&dirs, &db, &prepared).map(|_| ())
+    })
+    .await??;
+    Ok(())
 }
 
 /// Mount only after stopped-state preparation, retaining ownership through container Start.
@@ -331,7 +493,7 @@ mod tests {
             staging.path().into(),
             vec![crate::spt::mods::ExtractedFile {
                 path: path.into(),
-                hash: "new-hash".into(),
+                hash: crate::spt::mods::compute_hash_public(b"new"),
                 size: 3,
             }],
             id,

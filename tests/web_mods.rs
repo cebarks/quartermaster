@@ -294,6 +294,21 @@ async fn svm_update_refreshes_selected_preset() {
         .unwrap()
         .unwrap()
         .id;
+    {
+        let db = app.db.lock();
+        for (path, bytes) in [(
+            "SPT/user/mods/SVM/Loader/loader.json",
+            br#"{"CurrentlySelectedPreset":"null"}"# as &[u8],
+        )] {
+            db.insert_file(
+                id,
+                path,
+                Some(&spt_quartermaster::spt::mods::compute_hash_public(bytes)),
+                Some(bytes.len() as i64),
+            )
+            .unwrap();
+        }
+    }
     app.login_as("admin", "pass").await;
     let csrf = app.csrf_token_from(&format!("/quma/mods/{id}")).await;
     let resp = app
@@ -474,4 +489,70 @@ async fn mounted_overlay_blocks_url_mod_remove_and_toggle() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(!backing.exists());
     assert!(app.db.lock().get_mod(id).unwrap().is_none());
+}
+
+#[actix_web::test]
+async fn toggle_disable_unknown_server_state_preserves_mod_source_and_database() {
+    let mut app = TestAppBuilder::new()
+        .with_user("admin", "password", "admin")
+        .with_mod(123, "TestMod", "1.0.0")
+        .build()
+        .await;
+    app.login_as("admin", "password").await;
+    let id = app.db.lock().get_mod_by_forge_id(123).unwrap().unwrap().id;
+    let relative = "SPT/user/mods/TestMod/package.json";
+    let source = app.dirs().mod_overlay().join(relative);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"unchanged mod bytes").unwrap();
+    app.db
+        .lock()
+        .insert_file(id, relative, Some("hash"), Some(20))
+        .unwrap();
+
+    let before_source = app
+        .db
+        .lock()
+        .conn()
+        .query_row(
+            "SELECT revision, active_id, boot_fence FROM headless_publication WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    app.app_state.config.write().server_container = Some("unknown-managed-server".into());
+
+    let csrf = app.csrf_token_from(&format!("/quma/mods/{id}")).await;
+    let resp = app
+        .post_form(
+            &format!("/quma/mods/{id}/toggle-disable"),
+            &format!("csrf_token={csrf}"),
+        )
+        .await;
+    assert_ne!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(std::fs::read(&source).unwrap(), b"unchanged mod bytes");
+    assert!(!app.dirs().disabled_dir().join(relative).exists());
+    let db = app.db.lock();
+    assert!(!db.get_mod(id).unwrap().unwrap().disabled);
+    assert_eq!(db.get_files_for_mod(id).unwrap()[0].file_path, relative);
+    let after_source = db
+        .conn()
+        .query_row(
+            "SELECT revision, active_id, boot_fence FROM headless_publication WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after_source, before_source);
 }

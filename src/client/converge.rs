@@ -168,6 +168,13 @@ pub async fn remove_all_managed_containers(
     dirs: &crate::dirs::QumaDirs,
     guards: &[Arc<crate::headless::exclusions::PolicyOperationGuard>],
 ) -> Result<u32> {
+    for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+        if crate::headless::b1::read_view(dirs, index)?.is_some() {
+            bail!(
+                "B1 instances require exact guarded retirement; refusing native container cleanup"
+            );
+        }
+    }
     if guards.len() != crate::config::MAX_HEADLESS_CLIENTS as usize {
         bail!("incomplete destructive headless guard set");
     }
@@ -301,6 +308,75 @@ fn headless_profile_assignments(
         );
     }
     Ok(assignments)
+}
+
+pub(crate) fn validate_b1_profile_pins(dirs: &QumaDirs, headless: &HeadlessConfig) -> Result<()> {
+    let mut seen = HashSet::new();
+    for profile in headless
+        .clients
+        .iter()
+        .filter_map(|client| client.profile_id.as_deref())
+    {
+        anyhow::ensure!(
+            !profile.is_empty() && profiles::has_headless_profile(dirs, profile),
+            "Pinned headless profile {profile:?} is missing or is not a headless profile; restore the assignment, never substitute another profile"
+        );
+        anyhow::ensure!(
+            seen.insert(profile),
+            "Duplicate pinned headless profile {profile}"
+        );
+    }
+    Ok(())
+}
+
+/// Verify existing assignments by sealed ID before using any unassigned profiles.
+pub(crate) async fn b1_profile_pins(ctx: &ConvergeContext<'_>) -> Result<HeadlessConfig> {
+    let mut headless = ctx.headless_config.clone();
+    let b1_ctx = crate::headless::b1::Context {
+        dirs: ctx.dirs,
+        manager: ctx.container_mgr,
+        db: ctx.db.as_ref(),
+        spt: ctx.spt_client,
+        config: ctx.config,
+    };
+    for (offset, client) in headless.clients.iter_mut().enumerate() {
+        let Some(view) = crate::headless::b1::read_view(ctx.dirs, offset as u32 + 1)? else {
+            continue;
+        };
+        crate::headless::b1::binding::inspect(b1_ctx, &view).await?;
+        let id = &view.binding.as_ref().context("B1 binding missing")?.id;
+        let info = ctx.container_mgr.inspect(id).await?;
+        anyhow::ensure!(
+            info.id.as_deref() == Some(id.as_str()),
+            "B1 profile observation returned a different exact ID"
+        );
+        let assigned = info
+            .config
+            .and_then(|config| config.env)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|env| env.strip_prefix("PROFILE_ID=").map(str::to_owned))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            assigned.len() == 1 && !assigned[0].is_empty(),
+            "B1 client has no unique profile assignment"
+        );
+        let profile = &assigned[0];
+        anyhow::ensure!(
+            view.roots
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(profile.as_str()),
+            "B1 profile differs from the durable bootstrap assignment"
+        );
+        anyhow::ensure!(
+            client.profile_id.as_ref().is_none_or(|pin| pin == profile),
+            "Pinned B1 profile differs from its sealed container"
+        );
+        client.profile_id = Some(profile.clone());
+    }
+    validate_b1_profile_pins(ctx.dirs, &headless)?;
+    Ok(headless)
 }
 
 /// Write the UDP port into the Fika client config file in a per-client overlay.
@@ -475,6 +551,57 @@ fn apply_fika_overlay_config(
         write_fika_last_version(overlay_dir, ver)?;
     }
     Ok(())
+}
+
+/// Validate and render all requested B1 settings in memory. The waiter discards
+/// this output; only the stopped client’s persisted input is rendered for patching.
+pub(crate) fn render_b1_fika_config(
+    input: Option<&[u8]>,
+    port: u16,
+    force_ip: Option<&str>,
+    use_upnp: bool,
+    fika_version: Option<String>,
+) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(input.context("Fika did not generate a config")?)?;
+    let port = port.to_string();
+    let upnp = use_upnp.to_string();
+    let mut edits = std::collections::BTreeMap::from([
+        ("UDP Port", Some(port.as_str())),
+        ("Use UPnP", Some(upnp.as_str())),
+        ("Force IP", force_ip),
+        ("Last Version", fika_version.as_deref()),
+    ]);
+    let required = edits
+        .iter()
+        .filter_map(|(key, value)| value.is_some().then_some(*key))
+        .collect::<Vec<_>>();
+    let mut output = String::with_capacity(text.len());
+    let mut seen = std::collections::HashSet::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some((key, value)) = body.split_once('=') {
+            let key = match key.trim() {
+                "Use Port Mapping" => "Use UPnP",
+                key => key,
+            };
+            if let Some(replacement) = edits.get_mut(key) {
+                anyhow::ensure!(seen.insert(key), "duplicate Fika setting: {key}");
+                if let Some(next) = replacement.take() {
+                    anyhow::ensure!(!next.contains(['\r', '\n']), "invalid multiline Fika value");
+                    let start = body.len() - value.trim_start().len();
+                    output.push_str(&body[..start]);
+                    output.push_str(next);
+                    output.push_str(&line[body.len()..]);
+                    continue;
+                }
+            }
+        }
+        output.push_str(line);
+    }
+    for key in required {
+        anyhow::ensure!(seen.contains(key), "missing Fika {key}");
+    }
+    Ok(output.into_bytes())
 }
 
 /// Poll for Fika config generation after first boot.
@@ -695,6 +822,21 @@ pub fn setup_client_overlay(
     Ok(())
 }
 
+const WINHTTP_ENTRY: &str = r#""winhttp"="native,builtin""#;
+const PROXY_SECTION: &str =
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]";
+const PROXY_ENTRY: &str = "\"ProxyEnable\"=dword:00000000";
+
+/// Minimal Wine registry for a newly allocated client prefix.
+///
+/// B1 creates this only through its descriptor-bound fresh-prefix path; legacy
+/// setup may still patch an existing registry through `ensure_wine_registry`.
+pub(crate) fn initial_wine_registry() -> String {
+    format!(
+        "WINE REGISTRY Version 2\n;; All keys relative to \\\\Registry\\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n[Software\\\\Wine\\\\DllOverrides]\n{WINHTTP_ENTRY}\n\n{PROXY_SECTION}\n{PROXY_ENTRY}\n\n"
+    )
+}
+
 /// Ensure the wine prefix `user.reg` has the registry keys EFT needs under Proton:
 ///
 /// 1. `winhttp=native,builtin` DLL override — BepInEx uses a `winhttp.dll` doorstop
@@ -712,16 +854,12 @@ pub fn setup_client_overlay(
 fn ensure_wine_registry(wine_prefix_dir: &Path) -> Result<()> {
     let user_reg = wine_prefix_dir.join("user.reg");
 
-    let winhttp_entry = r#""winhttp"="native,builtin""#;
-    let proxy_section = "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]";
-    let proxy_entry = "\"ProxyEnable\"=dword:00000000";
-
     if user_reg.exists() {
         let content = std::fs::read_to_string(&user_reg)
             .with_context(|| format!("failed to read {}", user_reg.display()))?;
 
-        let needs_winhttp = !content.contains(winhttp_entry);
-        let needs_proxy = !content.contains(proxy_entry);
+        let needs_winhttp = !content.contains(WINHTTP_ENTRY);
+        let needs_proxy = !content.contains(PROXY_ENTRY);
 
         if !needs_winhttp && !needs_proxy {
             return Ok(());
@@ -735,36 +873,23 @@ fn ensure_wine_registry(wine_prefix_dir: &Path) -> Result<()> {
                     .find('\n')
                     .map(|i| pos + i + 1)
                     .unwrap_or(patched.len());
-                patched.insert_str(insert_at, &format!("{winhttp_entry}\n"));
+                patched.insert_str(insert_at, &format!("{WINHTTP_ENTRY}\n"));
             } else {
                 patched.push_str(&format!(
-                    "\n[Software\\\\Wine\\\\DllOverrides]\n{winhttp_entry}\n\n"
+                    "\n[Software\\\\Wine\\\\DllOverrides]\n{WINHTTP_ENTRY}\n\n"
                 ));
             }
         }
 
         if needs_proxy {
-            patched.push_str(&format!("\n{proxy_section}\n{proxy_entry}\n\n"));
+            patched.push_str(&format!("\n{PROXY_SECTION}\n{PROXY_ENTRY}\n\n"));
         }
 
         std::fs::write(&user_reg, patched)
             .with_context(|| format!("failed to patch {}", user_reg.display()))?;
         debug!("Patched wine registry in {}", user_reg.display());
     } else {
-        let seed = format!(
-            "WINE REGISTRY Version 2\n\
-             ;; All keys relative to \\\\Registry\\\\User\\\\S-1-5-21-0-0-0-1000\n\
-             \n\
-             #arch=win64\n\
-             \n\
-             [Software\\\\Wine\\\\DllOverrides]\n\
-             {winhttp_entry}\n\
-             \n\
-             {proxy_section}\n\
-             {proxy_entry}\n\
-             \n"
-        );
-        std::fs::write(&user_reg, seed)
+        std::fs::write(&user_reg, initial_wine_registry())
             .with_context(|| format!("failed to seed {}", user_reg.display()))?;
         debug!("Seeded wine registry in {}", user_reg.display());
     }
@@ -814,7 +939,7 @@ pub fn client_container_name(index: u32) -> String {
 /// - index 1 → base_udp_port
 /// - index 2 → base_udp_port + 1
 /// - index 3 → base_udp_port + 2
-pub fn client_port(base: u16, index: u32) -> Result<u16> {
+pub(crate) fn client_port(base: u16, index: u32) -> Result<u16> {
     let offset = u16::try_from(index.checked_sub(1).context("client index must be >= 1")?)
         .context("client index too large for u16 port offset")?;
     base.checked_add(offset)
@@ -874,8 +999,73 @@ pub fn find_name_conflicts(
 /// The `converging` flag is an Arc<AtomicBool> that prevents concurrent convergence
 /// operations and signals to the supervisor that state is in flux.
 pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
+    anyhow::ensure!(
+        !crate::headless::service::b1_retirement_pending(ctx.dirs)?,
+        "B1 retirement is pending; use headless converge through the service to resume the recorded operation"
+    );
+    let b1_enabled = crate::headless::b1::enabled(ctx.config);
+    let has_b1_views = (1..=crate::config::MAX_HEADLESS_CLIENTS)
+        .map(|index| crate::headless::b1::read_view(ctx.dirs, index))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .any(|view| view.is_some());
+    anyhow::ensure!(
+        b1_enabled || !has_b1_views,
+        "B1 client state exists while immutable generations are disabled; refusing native mutation"
+    );
+    if b1_enabled {
+        anyhow::ensure!(
+            !ctx.dirs.is_legacy(),
+            "B1 requires the nested installation layout"
+        );
+        if ctx.headless_config.client_count() > 0 {
+            crate::headless::b1::release::discover_for_start(ctx.dirs, ctx.forge).await;
+        }
+    }
     let transition = crate::server_transition::acquire(ctx.dirs).await?;
-    converge_locked(ctx, transition).await
+    let previous_attempts = if b1_enabled {
+        (1..=crate::config::MAX_HEADLESS_CLIENTS)
+            .map(|index| {
+                Ok(crate::headless::b1::read_view(ctx.dirs, index)?
+                    .and_then(|view| view.bootstrap.map(|attempt| attempt.id)))
+            })
+            .collect::<Result<Vec<Option<String>>>>()?
+    } else {
+        Vec::new()
+    };
+
+    converge_locked(ctx, transition).await?;
+
+    // Continue only attempts created by this successful convergence call. If
+    // that call is interrupted, the durable attempt predates the next run and
+    // only explicit resume-bootstrap may continue it.
+    if b1_enabled {
+        for index in 1..=crate::config::MAX_HEADLESS_CLIENTS {
+            let Some(attempt) =
+                crate::headless::b1::read_view(ctx.dirs, index)?.and_then(|view| view.bootstrap)
+            else {
+                continue;
+            };
+            let prior = previous_attempts
+                .get((index - 1) as usize)
+                .and_then(|value| value.as_deref());
+            if prior != Some(attempt.id.as_str()) && attempt.phase == "config_running" {
+                crate::headless::b1::bootstrap::resume(
+                    crate::headless::b1::Context {
+                        dirs: ctx.dirs,
+                        manager: ctx.container_mgr,
+                        db: ctx.db.as_ref(),
+                        spt: ctx.spt_client,
+                        config: ctx.config,
+                    },
+                    index,
+                    &attempt.id,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(deprecated)]
@@ -884,6 +1074,10 @@ pub(crate) async fn converge_locked(
     transition: Arc<crate::server_transition::TransitionGuard>,
 ) -> Result<()> {
     transition.validate(ctx.dirs)?;
+    anyhow::ensure!(
+        !crate::headless::service::b1_retirement_pending(ctx.dirs)?,
+        "B1 retirement is pending; resume the recorded service operation before convergence"
+    );
     // Set converging flag (atomic compare-exchange for race-free check-and-set)
     if ctx
         .converging
@@ -1053,12 +1247,26 @@ pub(crate) async fn converge_locked(
 
     // Determine current count
     let current_count = managed.len() as u32;
+    if crate::headless::b1::enabled(ctx.config) {
+        anyhow::ensure!((1..=current_count).all(|index| managed.contains(&client_container_name(index))),
+            "B1 convergence requires a contiguous preserved prefix; refusing to reuse a missing slot");
+        b1_profile_pins(ctx).await?;
+        for index in 1..=current_count {
+            let view = crate::headless::b1::read_view(dirs, index)?
+                .context("Managed B1 client has no durable view")?;
+            let name_info = container_mgr.inspect(&client_container_name(index)).await?;
+            anyhow::ensure!(
+                name_info.id.as_deref() == view.binding.as_ref().map(|binding| binding.id.as_str()),
+                "B1 managed name was replaced; refusing convergence"
+            );
+        }
+    }
 
     // Only ensure the headless plugin when we'll actually have containers.
     // The mod overlay publishes inputs to guarded private preparation; it is
     // not a lower layer in a headless client's game mount. Changes become
     // visible only after a stopped client's next successful preparation.
-    if desired_count > 0 {
+    if desired_count > 0 && !crate::headless::b1::enabled(ctx.config) {
         // Ensure Fika.Headless plugin is installed (GitHub-only, not on Forge).
         // Publish to mod_overlay for the SPT server and for private headless
         // preparation without modifying the base headless installation.
@@ -1098,6 +1306,9 @@ pub(crate) async fn converge_locked(
     // pre-existing ones can be stale.
     let pre_existing_count = current_count.min(desired_count);
     for i in 1..=pre_existing_count {
+        if crate::headless::b1::enabled(ctx.config) {
+            continue;
+        }
         let name = client_container_name(i);
         let client_index = (i - 1) as usize;
         let (desired_cpus, desired_mems) =
@@ -1191,16 +1402,18 @@ pub(crate) async fn converge_locked(
         .await?;
     }
 
-    // Update overlays for all defined clients
-    for (i, _client_def) in headless_config.clients.iter().enumerate() {
-        let index = (i + 1) as u32;
-        let overlay_dir = dirs.headless_overlay(index);
-        setup_client_overlay(
-            &dirs.headless_base,
-            &overlay_dir,
-            index,
-            headless_config.physical_cores_only,
-        )?;
+    // Native overlay preparation is never run against B1-owned view roots.
+    if !crate::headless::b1::enabled(ctx.config) {
+        for (i, _client_def) in headless_config.clients.iter().enumerate() {
+            let index = (i + 1) as u32;
+            let overlay_dir = dirs.headless_overlay(index);
+            setup_client_overlay(
+                &dirs.headless_base,
+                &overlay_dir,
+                index,
+                headless_config.physical_cores_only,
+            )?;
+        }
     }
 
     info!("Convergence complete");
@@ -1232,11 +1445,48 @@ async fn await_server_ready(spt_client: &SptClient, timeout_secs: u64) -> bool {
 /// After the SPT server is restarted (for config changes, scale-up, or scale-down),
 /// existing headless containers retain stale connections and won't appear in the Fika
 /// headless API. Restarting them forces a fresh connection to the new server instance.
-async fn restart_running_clients(
+pub(crate) async fn restart_running_clients(
     ctx: &ConvergeContext<'_>,
     count: u32,
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
+    if crate::headless::b1::enabled(ctx.config) {
+        for index in 1..=count {
+            let mut view = crate::headless::b1::read_view(ctx.dirs, index)?
+                .context("B1 client has no durable view receipt")?;
+            anyhow::ensure!(
+                view.bootstrap.is_none(),
+                "bootstrap_incomplete: refusing convergence restart"
+            );
+            let b1_ctx = crate::headless::b1::Context {
+                dirs: ctx.dirs,
+                manager: ctx.container_mgr,
+                db: ctx.db.as_ref(),
+                spt: ctx.spt_client,
+                config: ctx.config,
+            };
+            if !crate::headless::b1::binding::inspect_running_for_start(b1_ctx, &view).await? {
+                continue;
+            }
+            let guard = &guards[(index - 1) as usize];
+            let t = guard.transition().clone();
+            let p = guard.policy().clone();
+            let id = view
+                .binding
+                .as_ref()
+                .context("B1 binding missing")?
+                .id
+                .clone();
+            info!("Restarting B1 client {index} against the ready SPT server");
+            let generation = crate::headless::b1::generation::publish(b1_ctx, &t).await?;
+            ctx.container_mgr.stop(&id).await?;
+            crate::headless::b1::switch::unmount(b1_ctx, &t, &p, &mut view).await?;
+            crate::headless::b1::switch::mount_target(b1_ctx, &t, &p, &mut view, &generation)
+                .await?;
+            crate::headless::b1::switch::launch(b1_ctx, &t, &p, &mut view, &generation).await?;
+        }
+        return Ok(());
+    }
     let container_mgr = ctx.container_mgr;
     let futs: Vec<_> = (1..=count)
         .map(|i| {
@@ -1338,7 +1588,7 @@ async fn warn_active_players(spt_client: &SptClient, reason: &str) {
 }
 
 /// Ensure containers exist from current_count up to desired_count.
-async fn ensure_clients(
+pub(crate) async fn ensure_clients(
     ctx: &ConvergeContext<'_>,
     current_count: u32,
     desired_count: u32,
@@ -1348,6 +1598,41 @@ async fn ensure_clients(
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
     info!("Ensuring clients: {current_count} → {desired_count}");
+
+    if crate::headless::b1::enabled(ctx.config) {
+        let pinned = b1_profile_pins(ctx).await?;
+        let assignments = pinned
+            .clients
+            .get(current_count as usize..desired_count as usize)
+            .and_then(|clients| {
+                clients
+                    .iter()
+                    .map(|client| client.profile_id.clone())
+                    .collect::<Option<Vec<_>>>()
+            });
+        if let Some(assignments) = assignments {
+            // A retired suffix already has valid profiles. Recreating it must
+            // not restart the server or any member of the preserved prefix.
+            anyhow::ensure!(
+                await_server_ready(ctx.spt_client, ctx.headless_config.server_ready_timeout).await,
+                "SPT server is not ready; pinned B1 rebuild remains pending"
+            );
+            for (offset, profile) in assignments.into_iter().enumerate() {
+                let index = current_count + offset as u32 + 1;
+                create_client_container(
+                    ctx,
+                    index,
+                    Some(profile),
+                    ntsync_available,
+                    topology,
+                    fika_version,
+                    guards[(index - 1) as usize].clone(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    }
 
     // 1. Edit fika.jsonc to set amount
     {
@@ -1374,10 +1659,34 @@ async fn ensure_clients(
         .context("failed to stop SPT server for headless config update")?;
 
     info!("Starting SPT server");
-    ctx.container_mgr
-        .start(container)
-        .await
-        .context("failed to start SPT server after headless config update")?;
+    if crate::headless::b1::enabled(ctx.config) {
+        let prepared = crate::server_transition::prepare_update(
+            Arc::clone(
+                guards
+                    .first()
+                    .context("missing convergence authority")?
+                    .transition(),
+            ),
+            ctx.config,
+            ctx.dirs,
+            Some(ctx.container_mgr),
+            None,
+        )
+        .await?;
+        crate::server_transition::activate_fika_release_shared(
+            ctx.dirs,
+            Arc::clone(ctx.db),
+            prepared.clone(),
+        )
+        .await?;
+        crate::server_transition::start_prepared(prepared, ctx.dirs, ctx.container_mgr, container)
+            .await?;
+    } else {
+        ctx.container_mgr
+            .start(container)
+            .await
+            .context("failed to start SPT server after headless config update")?;
+    }
 
     info!(
         "Waiting for SPT server to become ready (timeout: {}s)",
@@ -1406,8 +1715,31 @@ async fn ensure_clients(
         .detect_containers_by_label(MANAGED_BY_LABEL, MANAGED_BY_VALUE)
         .await
         .unwrap_or_default();
-    let profile_assignments =
-        select_profiles_for_assignment(ctx.container_mgr, ctx.dirs, &managed, new_count).await?;
+    let profile_assignments = if crate::headless::b1::enabled(ctx.config) {
+        let pinned = b1_profile_pins(ctx).await?;
+        let mut used = pinned
+            .clients
+            .iter()
+            .filter_map(|client| client.profile_id.clone())
+            .collect::<HashSet<_>>();
+        let available = profiles::list_profiles(ctx.dirs)?;
+        let mut assignments = Vec::new();
+        for client in &pinned.clients[current_count as usize..desired_count as usize] {
+            let profile = match &client.profile_id {
+                Some(profile) => profile.clone(),
+                None => headless_profile_assignments(&available, &used, 1)?.remove(0),
+            };
+            anyhow::ensure!(
+                profiles::has_headless_profile(ctx.dirs, &profile),
+                "Selected B1 profile is missing or is not headless"
+            );
+            used.insert(profile.clone());
+            assignments.push(profile);
+        }
+        assignments
+    } else {
+        select_profiles_for_assignment(ctx.container_mgr, ctx.dirs, &managed, new_count).await?
+    };
 
     // 5. Create containers for new clients
     for (offset, profile_id) in profile_assignments.into_iter().enumerate() {
@@ -1437,6 +1769,9 @@ async fn remove_excess_clients(
     desired_count: u32,
     guards: &[crate::headless::exclusions::PreparationGuard],
 ) -> Result<()> {
+    if crate::headless::b1::enabled(ctx.config) {
+        bail!("B1 scale-down is allowed only through the explicit guarded service operation");
+    }
     info!("Removing excess clients: {current_count} → {desired_count}");
 
     // 1. Remove containers for clients above desired_count
@@ -1581,6 +1916,79 @@ where
     recreate(profile_id).await
 }
 
+/// Build the native request without filesystem or engine mutation.
+/// B1 reservation and retry apply the same game/Wine bind replacement afterward.
+pub(crate) fn client_create_options(
+    dirs: &QumaDirs,
+    config: &Config,
+    headless_config: &HeadlessConfig,
+    index: u32,
+    profile_id: &str,
+    ntsync_available: bool,
+    topology: &NumaTopology,
+) -> Result<CreateContainerOpts> {
+    anyhow::ensure!(
+        (1..=crate::config::MAX_HEADLESS_CLIENTS).contains(&index) && !profile_id.trim().is_empty(),
+        "invalid headless client index or missing profile assignment"
+    );
+    let overlay_dir = dirs.headless_overlay(index);
+    let mut env = vec![
+        (
+            "UDP_PORT".to_owned(),
+            client_port(headless_config.base_udp_port, index)?.to_string(),
+        ),
+        ("PROFILE_ID".to_owned(), profile_id.to_owned()),
+    ];
+    let proxy_host = match config.web_bind.as_str() {
+        "0.0.0.0" | "127.0.0.1" | "localhost" | "" => "127.0.0.1",
+        other => other,
+    };
+    env.extend([
+        ("SERVER_URL".to_owned(), proxy_host.to_owned()),
+        ("SERVER_PORT".to_owned(), config.web_port.to_string()),
+        ("ESYNC".to_owned(), headless_config.esync.to_string()),
+        ("FSYNC".to_owned(), headless_config.fsync.to_string()),
+    ]);
+    let mut devices = vec![];
+    if ntsync_available && headless_config.ntsync {
+        devices.push(DeviceMapping {
+            path_on_host: Some(crate::client::ntsync::HOST_PATH.to_owned()),
+            path_in_container: Some(crate::client::ntsync::CONTAINER_PATH.to_owned()),
+            cgroup_permissions: Some("rwm".to_owned()),
+        });
+    }
+    let client_index = (index - 1) as usize;
+    let (cpuset_cpus, cpuset_mems) = resolve_numa_cpuset(headless_config, client_index, topology)?;
+    Ok(CreateContainerOpts {
+        name: client_container_name(index),
+        image: headless_config.resolve_image(client_index).to_owned(),
+        env,
+        volumes: vec![VolumeMount {
+            host_path: overlay_dir.join("wine-prefix"),
+            container_path: "/.wine".to_owned(),
+            read_only: false,
+            selinux: SelinuxLabel::Private,
+        }],
+        overlay_mounts: vec![OverlayMount {
+            lower_dir: dirs.headless_base.clone(),
+            upper_dir: overlay_dir.join("upper"),
+            work_dir: overlay_dir.join("work"),
+        }],
+        ports: vec![],
+        labels: vec![
+            (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_VALUE.to_owned()),
+            ("quma.client.index".to_owned(), index.to_string()),
+        ],
+        user: None,
+        healthcheck: None,
+        devices,
+        security_opt: vec![],
+        cpuset_cpus,
+        cpuset_mems,
+        network_mode: Some("host".to_owned()),
+    })
+}
+
 async fn create_client_container(
     ctx: &ConvergeContext<'_>,
     index: u32,
@@ -1601,108 +2009,57 @@ async fn create_client_container(
     let name = client_container_name(index);
     let overlay_dir = dirs.headless_overlay(index);
 
-    // Set up overlay directory
-    setup_client_overlay(
-        &dirs.headless_base,
-        &overlay_dir,
-        index,
-        headless_config.physical_cores_only,
-    )?;
-
+    let b1_enabled = crate::headless::b1::enabled(ctx.config);
     let upper_dir = overlay_dir.join("upper");
     let work_dir = overlay_dir.join("work");
-    apply_private_affinity(
-        &dirs.headless_base,
-        &upper_dir,
-        headless_config.physical_cores_only,
-    )?;
-
-    // Workdir must be empty before overlayfs mount — clean it here,
-    // not in setup_client_overlay, because the overlay update loop in
-    // converge() also calls setup_client_overlay for running containers.
-    crate::overlay::prepare_work_dir(&work_dir)?;
-
-    // Build volume mounts — wine prefix only (game dir uses overlay mount)
-    let volumes = vec![VolumeMount {
-        host_path: overlay_dir.join("wine-prefix"),
-        container_path: "/.wine".to_string(),
-        read_only: false,
-        selinux: SelinuxLabel::Private,
-    }];
-
-    // Overlay mount for game directory — use dirs.headless_base (the migrated
-    // location) rather than headless_config.install_dir (the pre-migration path).
-    let overlay_mounts = vec![OverlayMount {
-        lower_dir: dirs.headless_base.clone(),
-        upper_dir: upper_dir.clone(),
-        work_dir,
-    }];
-
-    // Environment variables
-    let mut env = vec![(
-        "UDP_PORT".to_string(),
-        client_port(headless_config.base_udp_port, index)?.to_string(),
-    )];
-
-    info!("Assigning profile {profile_id} to client {index}");
-    env.push(("PROFILE_ID".to_string(), profile_id));
-
-    // Route through quma's HTTPS proxy.
-    // Host-networked containers are on the host's network stack directly,
-    // so use 127.0.0.1 instead of host.containers.internal.
-    let proxy_host = match ctx.config.web_bind.as_str() {
-        "0.0.0.0" | "127.0.0.1" | "localhost" | "" => "127.0.0.1",
-        other => other,
-    };
-    env.push(("SERVER_URL".to_string(), proxy_host.to_string()));
-    env.push(("SERVER_PORT".to_string(), ctx.config.web_port.to_string()));
-
-    env.push(("ESYNC".to_string(), headless_config.esync.to_string()));
-    env.push(("FSYNC".to_string(), headless_config.fsync.to_string()));
-
-    // Labels
-    let labels = vec![
-        (MANAGED_BY_LABEL.to_string(), MANAGED_BY_VALUE.to_string()),
-        ("quma.client.index".to_string(), index.to_string()),
-    ];
-
-    let ports = vec![];
-
-    let mut devices = vec![];
-    if ntsync_available && headless_config.ntsync {
-        devices.push(DeviceMapping {
-            path_on_host: Some(crate::client::ntsync::HOST_PATH.to_string()),
-            path_in_container: Some(crate::client::ntsync::CONTAINER_PATH.to_string()),
-            cgroup_permissions: Some("rwm".to_string()),
-        });
+    if !b1_enabled {
+        setup_client_overlay(
+            &dirs.headless_base,
+            &overlay_dir,
+            index,
+            headless_config.physical_cores_only,
+        )?;
+        apply_private_affinity(
+            &dirs.headless_base,
+            &upper_dir,
+            headless_config.physical_cores_only,
+        )?;
+        // Native overlay workdirs must be empty before their first mount.
+        crate::overlay::prepare_work_dir(&work_dir)?;
     }
 
-    let security_opt = vec![];
-
-    // Resolve NUMA pinning
-    let client_index = (index - 1) as usize;
-    let (cpuset_cpus, cpuset_mems) = resolve_numa_cpuset(headless_config, client_index, topology)?;
-    if let (Some(ref cpus), Some(ref mems)) = (&cpuset_cpus, &cpuset_mems) {
+    info!("Assigning profile {profile_id} to client {index}");
+    let opts = client_create_options(
+        dirs,
+        ctx.config,
+        headless_config,
+        index,
+        &profile_id,
+        ntsync_available,
+        topology,
+    )?;
+    if let (Some(cpus), Some(mems)) = (&opts.cpuset_cpus, &opts.cpuset_mems) {
         info!("Client {index}: NUMA pinning cpuset_cpus={cpus} cpuset_mems={mems}");
     }
 
-    // Create the container
-    let opts = CreateContainerOpts {
-        name: name.clone(),
-        image: headless_config.resolve_image(client_index).to_string(),
-        env,
-        volumes,
-        overlay_mounts,
-        ports,
-        labels,
-        user: None,
-        healthcheck: None,
-        devices,
-        security_opt,
-        cpuset_cpus,
-        cpuset_mems,
-        network_mode: Some("host".to_string()),
-    };
+    if b1_enabled {
+        let b1_ctx = crate::headless::b1::Context {
+            dirs,
+            manager: container_mgr,
+            db: ctx.db.as_ref(),
+            spt: ctx.spt_client,
+            config: ctx.config,
+        };
+        return crate::headless::b1::bootstrap::create_locked(
+            b1_ctx,
+            index,
+            opts,
+            &profile_id,
+            guard.transition(),
+            guard.policy(),
+        )
+        .await;
+    }
 
     let created = crate::headless::exclusions::runtime::create_owned_client(
         container_mgr,
@@ -1797,6 +2154,129 @@ async fn create_client_container(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    #[tokio::test]
+    async fn b1_scale_up_verifies_local_release_before_spt_start() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use wiremock::{
+            matchers::{method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let docker = MockServer::start().await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let observed = stopped.clone();
+        Mock::given(method("POST"))
+            .and(path_regex("/containers/server/stop$"))
+            .respond_with(move |_: &wiremock::Request| {
+                observed.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(204)
+            })
+            .expect(1)
+            .mount(&docker)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/containers/server/json$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"State":{"Status":"exited","Running":false}}),
+                ),
+            )
+            .mount(&docker)
+            .await;
+        let manager = crate::container::tests::manager(&docker.uri());
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(root.path().into());
+        std::fs::create_dir_all(dirs.mod_overlay()).unwrap();
+        let fika = dirs.fika_config().unwrap();
+        std::fs::create_dir_all(fika.parent().unwrap()).unwrap();
+        std::fs::write(&fika, r#"{"headless":{"profiles":{"amount":0}}}"#).unwrap();
+        let marker = dirs.mod_overlay().join(".fika-headless-version");
+        std::fs::write(&marker, "invalid/local-release").unwrap();
+        // Even a regression must fail directory preparation before executing FUSE.
+        let runtime = dirs.spt_runtime();
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(runtime, b"mount forbidden in this fixture").unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(
+            crate::db::Database::open(&dirs.db_path()).unwrap(),
+        ));
+        db.lock()
+            .conn()
+            .execute(
+                "UPDATE headless_publication SET pending_fika_id = ?1",
+                ["invalid/local-release"],
+            )
+            .unwrap();
+        let hc = crate::config::HeadlessConfig {
+            immutable_generations: true,
+            ..Default::default()
+        };
+        let config = crate::config::Config {
+            server_container: Some("server".into()),
+            headless: Some(hc.clone()),
+            ..Default::default()
+        };
+        let (_http, spt) = crate::headless::exclusions::test_support::empty_manifest_client().await;
+        let forge = crate::forge::client::ForgeClient::new().unwrap();
+        let converging = Arc::new(AtomicBool::new(false));
+        let ctx = super::ConvergeContext {
+            container_mgr: &manager,
+            headless_config: &hc,
+            config: &config,
+            dirs: &dirs,
+            spt_client: &spt,
+            forge: &forge,
+            converging: &converging,
+            db: &db,
+            client_states: None,
+        };
+        let transition = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+        let guards = crate::headless::exclusions::lifecycle::acquire_all(&dirs)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                crate::headless::exclusions::PreparationGuard::from_held(
+                    &dirs,
+                    i as u32 + 1,
+                    transition.clone(),
+                    p,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let result = super::ensure_clients(
+            &ctx,
+            0,
+            1,
+            false,
+            &crate::numa::NumaTopology::empty(),
+            None,
+            &guards,
+        )
+        .await;
+        let error = result.expect_err("bad local release was admitted");
+        assert!(
+            error.to_string().contains("invalid Fika candidate ID"),
+            "unexpected failure: {error:#}"
+        );
+        assert!(stopped.load(Ordering::SeqCst));
+        let requests = docker.received_requests().await.unwrap();
+        assert!(
+            requests.iter().any(|r| r.url.path().ends_with("/json")),
+            "stopped state was not inspected"
+        );
+        assert!(
+            !requests.iter().any(|r| r.url.path().ends_with("/start")),
+            "SPT started before release verification"
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "invalid/local-release"
+        );
+    }
+
     /// Real consumer with an explicit private provider and fixture-owned guard.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn native_create(
@@ -2999,6 +3479,108 @@ pub(crate) mod tests {
         std::fs::write(plugins.join("Fika.Compat.dll"), b"compat mod").unwrap();
 
         assert!(!is_fika_client_present(tmp.path()));
+    }
+
+    #[test]
+    fn b1_readiness_render_mapping_aliases() {
+        for key in ["Use UPnP", "Use Port Mapping"] {
+            for (old, new) in [("true", false), ("false", true)] {
+                let input = format!("[Network]\r\n# retained\r\nUDP Port = 1\r\n{key} = {old}\r\nOther = unchanged\r\n");
+                let expected = format!("[Network]\r\n# retained\r\nUDP Port = 1\r\n{key} = {new}\r\nOther = unchanged\r\n");
+                assert_eq!(
+                    render_b1_fika_config(Some(input.as_bytes()), 1, None, new, None).unwrap(),
+                    expected.as_bytes()
+                );
+            }
+        }
+        for settings in [
+            "",
+            "Use UPnP = true\nUse Port Mapping = false\n",
+            "Use Port Mapping = false\nUse UPnP = true\n",
+            "Use UPnP = true\nUse UPnP = false\n",
+            "Use Port Mapping = true\nUse Port Mapping = false\n",
+        ] {
+            let input = format!("UDP Port = 1\n{settings}");
+            let error = render_b1_fika_config(Some(input.as_bytes()), 1, None, false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Use UPnP"), "{error}");
+            assert!(!error.contains("true") && !error.contains("false"));
+        }
+    }
+
+    #[test]
+    fn b1_readiness_render_requires_requested_keys() {
+        let complete = "UDP Port = 1\nUse UPnP = true\nForce IP = \nLast Version = old\n";
+        for missing in ["UDP Port", "Use UPnP", "Force IP", "Last Version"] {
+            let input = complete
+                .lines()
+                .filter(|line| !line.starts_with(missing))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let result = render_b1_fika_config(
+                Some(input.as_bytes()),
+                25565,
+                Some("127.0.0.1"),
+                false,
+                Some("2.4.6".into()),
+            );
+            assert!(result.is_err(), "missing requested {missing} was accepted");
+            assert!(result.unwrap_err().to_string().contains(missing));
+        }
+    }
+
+    #[test]
+    fn b1_readiness_render_allows_absent_unrequested_keys() {
+        assert!(render_b1_fika_config(
+            Some(b"UDP Port = 1\nUse UPnP = true\n"),
+            25565,
+            None,
+            false,
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn b1_readiness_render_rejects_ambiguous_input() {
+        for key in ["UDP Port", "Use UPnP", "Force IP", "Last Version"] {
+            let input = format!("UDP Port = 1\nUse UPnP = true\nForce IP = \nLast Version = old\n{key} = duplicate\n");
+            assert!(
+                render_b1_fika_config(Some(input.as_bytes()), 25565, None, false, None).is_err()
+            );
+        }
+        assert!(render_b1_fika_config(Some(b"\xff"), 25565, None, false, None).is_err());
+        assert!(render_b1_fika_config(
+            Some(b"UDP Port = 1\nUse UPnP = true\nForce IP = \n"),
+            25565,
+            Some("bad\nvalue"),
+            false,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn b1_boot_render_preserves_unknown_fika_settings() {
+        let input = b"[Network]\r\n# operator comment\r\nForce IP = \r\nUDP Port = 25565\r\nUse UPnP = false\r\n[Hidden]\r\nLast Version = old\r\n[Unknown]\r\nKeep = yes\r\n";
+        let output = render_b1_fika_config(
+            Some(input),
+            25567,
+            Some("192.0.2.4"),
+            true,
+            Some("1.2.3".into()),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("UDP Port = 25567"));
+        assert!(rendered.contains("Force IP = 192.0.2.4"));
+        assert!(rendered.contains("Use UPnP = true"));
+        assert!(rendered.contains("Last Version = 1.2.3"));
+        assert!(rendered.contains("# operator comment\r\n"));
+        assert!(rendered.contains("Keep = yes\r\n"));
+        assert!(rendered.contains("Use UPnP = true\r\n"));
+        assert!(!rendered.contains("UDP Port = 25565"));
     }
 
     #[test]

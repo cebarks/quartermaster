@@ -320,6 +320,13 @@ pub async fn apply_update_by_version(
     installed: &InstalledMod,
     target_version_id: i64,
 ) -> Result<bool> {
+    let claim = CliUpdateClaim::capture_mod(ctx, installed.id)?;
+    anyhow::ensure!(
+        claim.owner.id == Some(installed.id)
+            && claim.owner.forge_id == installed.forge_mod_id
+            && claim.owner.version == installed.version,
+        "stale update: installed mod changed before download"
+    );
     let versions = ctx
         .forge
         .get_versions(
@@ -369,6 +376,7 @@ pub async fn apply_update_by_version(
         None,
     )
     .await?;
+    claim.revalidate_mod(ctx, installed.id)?;
     crate::ops::update_mod_from_archive(
         &prepared,
         &ctx.db,
@@ -394,6 +402,87 @@ pub async fn apply_update_by_version(
     check_addon_compatibility_after_update(ctx, &updated_mod).await?;
 
     Ok(true)
+}
+
+#[derive(Clone)]
+struct CliUpdateClaim {
+    owner: crate::headless::publication::MetadataOwner,
+    parent: Option<crate::headless::publication::MetadataOwner>,
+    spt_version: String,
+    runtime_layout: String,
+}
+
+impl CliUpdateClaim {
+    fn capture_mod(ctx: &CliContext, id: i64) -> Result<Self> {
+        let (owner, files) = ctx.db.read_snapshot(|| {
+            let owner = ctx
+                .db
+                .get_mod(id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((owner, ctx.db.get_files_for_mod(id)?))
+        })?;
+        Self::capture(crate::ops::metadata_mod(&owner, &files), None, ctx)
+    }
+
+    fn capture_addon(ctx: &CliContext, id: i64) -> Result<Self> {
+        let (owner, files, parent, parent_files) = ctx.db.read_snapshot(|| {
+            let owner = ctx
+                .db
+                .get_addon(id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let files = ctx.db.get_files_for_addon(id)?;
+            let parent = ctx
+                .db
+                .get_mod(owner.parent_mod_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let parent_files = ctx.db.get_files_for_mod(parent.id)?;
+            Ok((owner, files, parent, parent_files))
+        })?;
+        Self::capture(
+            crate::ops::metadata_addon(&owner, &files),
+            Some(crate::ops::metadata_mod(&parent, &parent_files)),
+            ctx,
+        )
+    }
+
+    fn capture(
+        owner: crate::headless::publication::MetadataOwner,
+        parent: Option<crate::headless::publication::MetadataOwner>,
+        ctx: &CliContext,
+    ) -> Result<Self> {
+        Ok(Self {
+            owner,
+            parent,
+            spt_version: crate::spt::detect::read_spt_version(&ctx.dirs.spt_server)?.spt_version,
+            runtime_layout: format!(
+                "{:?}",
+                crate::spt::layout::detect_layout(&ctx.dirs.spt_server)?
+            ),
+        })
+    }
+
+    fn revalidate_mod(&self, ctx: &CliContext, id: i64) -> Result<()> {
+        let current = Self::capture_mod(ctx, id)?;
+        anyhow::ensure!(
+            current.owner == self.owner
+                && current.spt_version == self.spt_version
+                && current.runtime_layout == self.runtime_layout,
+            "stale update: mod ownership, file claims, SPT version, or runtime layout changed during download"
+        );
+        Ok(())
+    }
+
+    fn revalidate_addon(&self, ctx: &CliContext, id: i64) -> Result<()> {
+        let current = Self::capture_addon(ctx, id)?;
+        anyhow::ensure!(
+            current.owner == self.owner
+                && current.parent == self.parent
+                && current.spt_version == self.spt_version
+                && current.runtime_layout == self.runtime_layout,
+            "stale update: addon, parent, constraint, file claims, SPT version, or runtime layout changed during download"
+        );
+        Ok(())
+    }
 }
 
 async fn check_addon_compatibility_after_update(
@@ -425,6 +514,13 @@ async fn run_addon_update(addon_ref: &str, force: bool, ctx: &CliContext) -> Res
     use super::common::resolve_installed_addon;
 
     let installed = resolve_installed_addon(addon_ref, ctx)?;
+    let claim = CliUpdateClaim::capture_addon(ctx, installed.id)?;
+    anyhow::ensure!(
+        claim.owner.id == Some(installed.id)
+            && claim.owner.forge_id == Some(installed.forge_addon_id)
+            && claim.owner.version == installed.version,
+        "stale update: installed addon changed before download"
+    );
     println!("Checking for updates to {}...", installed.name);
 
     let versions = ctx
@@ -538,6 +634,7 @@ async fn run_addon_update(addon_ref: &str, force: bool, ctx: &CliContext) -> Res
         None,
     )
     .await?;
+    claim.revalidate_addon(ctx, installed.id)?;
     crate::ops::update_addon_from_archive(
         &prepared,
         &ctx.db,

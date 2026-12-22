@@ -86,8 +86,18 @@ impl ClientSupervisor {
     }
 
     pub fn run(self) -> JoinHandle<()> {
+        let worker = crate::headless::b1::worker::Worker::default();
+        let worker_task = tokio::spawn(worker.run(
+            self.cancel_token.clone(),
+            Arc::clone(&self.dirs),
+            self.container_mgr.clone(),
+            Arc::clone(&self.db),
+            Arc::clone(&self.config),
+            Arc::clone(&self.state),
+        ));
         tokio::spawn(async move {
             self.monitor_loop().await;
+            let _ = worker_task.await;
         })
     }
 
@@ -284,6 +294,58 @@ impl ClientSupervisor {
     }
 
     async fn restart_ready_client(&self, index: u32) -> anyhow::Result<()> {
+        let config = self.config.read().clone();
+        if crate::headless::b1::enabled(&config) {
+            let states = self.state.read().await;
+            let eligible = states.iter().any(|s| {
+                s.index == index
+                    && s.container_status == ContainerStatus::Running
+                    && s.fika_status == Some(EHeadlessStatus::Ready)
+                    && !s.restarting
+                    && !s.manually_stopped
+            });
+            if !eligible
+                || self.cancel_token.is_cancelled()
+                || self.converging.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            let Some(expected_id) = crate::headless::b1::read_view(&self.dirs, index)?
+                .and_then(|view| view.binding.map(|binding| binding.id))
+            else {
+                return Ok(());
+            };
+            drop(states);
+            let ctx = crate::headless::b1::Context {
+                dirs: &self.dirs,
+                manager: &self.container_mgr,
+                db: &self.db,
+                spt: &self.spt_client,
+                config: &config,
+            };
+            let mut first_check = true;
+            return crate::headless::b1::switch::restart_if(ctx, index, expected_id, || {
+                let require_running = std::mem::replace(&mut first_check, false);
+                async move {
+                    if self.cancel_token.is_cancelled() || self.converging.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    self.state.read().await.iter().any(|s| {
+                        s.index == index
+                            && (!require_running || s.container_status == ContainerStatus::Running)
+                            && (!require_running || s.fika_status == Some(EHeadlessStatus::Ready))
+                            && !s.restarting
+                            && !s.manually_stopped
+                    })
+                }
+            })
+            .await;
+        }
+
+        anyhow::ensure!(
+            crate::headless::b1::read_view(&self.dirs, index)?.is_none(),
+            "native restart cannot start a generation-backed client"
+        );
         let transition = crate::server_transition::acquire(&self.dirs).await?;
         let policy = crate::headless::exclusions::lifecycle::acquire(&self.dirs, index)?;
         let guard = crate::headless::exclusions::PreparationGuard::from_held(
@@ -824,6 +886,44 @@ async fn automatic_start(
     if ctx.converging.load(Ordering::Acquire) {
         return Ok(Deferred);
     }
+    let config = ctx.config.read().clone();
+    if crate::headless::b1::enabled(&config) {
+        let (host, port) = crate::server_detect::resolve_server_addr(&config, &ctx.dirs);
+        let spt = SptClient::new(&host, port)?;
+        if spt.loaded_server_mods().await.is_err() {
+            return Ok(Deferred);
+        }
+        if cancel.is_cancelled()
+            || !eligible(ctx, index).await
+            || ctx.converging.load(Ordering::Acquire)
+        {
+            return Ok(Cancelled);
+        }
+        let b1_ctx = crate::headless::b1::Context {
+            dirs: &ctx.dirs,
+            manager: &ctx.container_mgr,
+            db: &ctx.db,
+            spt: &spt,
+            config: &config,
+        };
+        return match crate::headless::b1::switch::start_if(b1_ctx, index, async {
+            eligible(ctx, index).await
+                && !cancel.is_cancelled()
+                && !ctx.converging.load(Ordering::Acquire)
+                && crate::headless::b1::enabled(&ctx.config.read())
+        })
+        .await
+        {
+            Ok(true) => Ok(Started),
+            Ok(false) => Ok(Cancelled),
+            Err(error) if busy(&error) => Ok(Deferred),
+            Err(error) => Err(error),
+        };
+    }
+    anyhow::ensure!(
+        crate::headless::b1::read_view(&ctx.dirs, index)?.is_none(),
+        "native automatic recovery cannot start a generation-backed client"
+    );
     let transition = match crate::server_transition::acquire(&ctx.dirs).await {
         Err(e) if busy(&e) => return Ok(Deferred),
         other => other?,
@@ -884,10 +984,23 @@ async fn recover_stopped(
     clean: bool,
 ) -> bool {
     loop {
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return false,
-            r = automatic_start(ctx,index,name,cancel) => r,
+        let result = if ctx
+            .config
+            .read()
+            .headless
+            .as_ref()
+            .is_some_and(|h| h.immutable_generations)
+        {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            automatic_start(ctx, index, name, cancel).await
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                r = automatic_start(ctx,index,name,cancel) => r,
+            }
         };
         let delay = match result {
             Ok(AutomaticStart::Started) => {

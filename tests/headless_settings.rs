@@ -50,6 +50,14 @@ fn configured_headless() -> HeadlessConfig {
     }
 }
 
+fn b1_configured_headless() -> HeadlessConfig {
+    let mut headless = configured_headless();
+    headless.immutable_generations = true;
+    headless.clients[0].profile_id = Some("profile-alpha".into());
+    headless.clients[1].profile_id = Some("profile-bravo".into());
+    headless
+}
+
 fn expected_after_save(mut headless: HeadlessConfig) -> HeadlessConfig {
     headless.restart_policy = RestartPolicy::Manual;
     headless.max_restart_attempts = 9;
@@ -89,6 +97,100 @@ fn assert_saved(app: &common::TestApp, expected: &HeadlessConfig) {
         app.app_state.config.read().headless.as_ref(),
         Some(expected)
     );
+}
+
+async fn seeded_b1_app() -> common::TestApp {
+    let app = seeded_app().await;
+    let mut config = Config::load(&app.app_state.config_path).unwrap();
+    config.headless = Some(b1_configured_headless());
+    std::fs::write(
+        &app.app_state.config_path,
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    *app.app_state.config.write() = config;
+    app
+}
+
+fn write_pending_b1_retirement(
+    app: &common::TestApp,
+    original: &HeadlessConfig,
+) -> std::path::PathBuf {
+    let mut updated = original.clone();
+    updated.clients.truncate(1);
+    let plan = serde_json::json!({
+        "original": original,
+        "updated": updated,
+        "indices": [2],
+        "survivors": [1],
+        "views": [{
+            "schema": 1,
+            "index": 2,
+            "instance": "0123456789abcdef0123456789abcdef",
+            "selected": null,
+            "pending": null,
+            "start_id": null,
+            "binding": {
+                "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            },
+            "mount": null,
+            "bootstrap": null,
+            "baseline": {},
+            "private": null,
+            "roots": {"profile_id": "profile-bravo"}
+        }]
+    });
+    let path = app
+        .dirs()
+        .root
+        .join("headless-policy/retirement-operation.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    path
+}
+
+#[actix_web::test]
+async fn b1_review_settings_pending_retirement_blocks_save_without_mutation() {
+    let mut app = seeded_b1_app().await;
+    let original = b1_configured_headless();
+    let plan_path = write_pending_b1_retirement(&app, &original);
+    let config_before = std::fs::read(&app.app_state.config_path).unwrap();
+    let plan_before = std::fs::read(&plan_path).unwrap();
+    let handle_before = app.app_state.config.read().clone();
+
+    app.login_as("admin", "fixture-password").await;
+    let csrf = app.csrf_token_from("/quma/headless").await;
+    let response = app.post_form(ROUTE, &form(&csrf, None)).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(&app.app_state.config_path).unwrap(),
+        config_before
+    );
+    assert_eq!(*app.app_state.config.read(), handle_before);
+    assert_eq!(std::fs::read(&plan_path).unwrap(), plan_before);
+    assert_saved(&app, &original);
+}
+
+#[actix_web::test]
+async fn b1_review_settings_normal_save_preserves_mode_and_profile_pins() {
+    let mut app = seeded_b1_app().await;
+    app.login_as("admin", "fixture-password").await;
+    let csrf = app.csrf_token_from("/quma/headless").await;
+    let response = app.post_form(ROUTE, &form(&csrf, None)).await;
+
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let expected = expected_after_save(b1_configured_headless());
+    assert!(expected.immutable_generations);
+    assert_eq!(
+        expected.clients[0].profile_id.as_deref(),
+        Some("profile-alpha")
+    );
+    assert_eq!(
+        expected.clients[1].profile_id.as_deref(),
+        Some("profile-bravo")
+    );
+    assert_saved(&app, &expected);
 }
 
 #[actix_web::test]

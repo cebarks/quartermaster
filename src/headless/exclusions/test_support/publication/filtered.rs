@@ -11,6 +11,437 @@ use futures_util::FutureExt;
 use sha2::Digest;
 use std::{collections::BTreeSet, path::Path, sync::atomic::Ordering};
 
+#[test]
+fn b1_input_availability() {
+    let db = Database::open_in_memory().unwrap();
+    let id = db
+        .insert_mod(
+            None,
+            None,
+            "Disabled parent",
+            None,
+            "1",
+            "local",
+            None,
+            None,
+        )
+        .unwrap();
+    db.insert_file(id, "BepInEx/plugins/Disabled.dll", None, None)
+        .unwrap();
+    db.conn()
+        .execute("UPDATE installed_mods SET disabled = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let legacy = PolicySnapshot::load(&db).unwrap();
+    assert!(
+        !legacy.files[Path::new("BepInEx/plugins/Disabled.dll")].excluded,
+        "non-full group-only reconciliation must remain unchanged"
+    );
+    let facts = crate::headless::provisioning::inventory::Facts::load(&db).unwrap();
+    let policy = facts.policy().unwrap();
+    assert!(
+        policy.files[Path::new("BepInEx/plugins/Disabled.dll")].excluded,
+        "disabled owner was rediscovered as an eligible untracked source"
+    );
+}
+
+#[tokio::test]
+async fn b1_input_availability_owners_and_sealed_uninstall() {
+    use crate::headless::provisioning::inventory::{observe, Availability, Facts};
+    for case in [
+        "parent-disabled",
+        "addon-disabled",
+        "parent-excluded",
+        "missing-enabled",
+        "unsealed-uninstall",
+        "sealed-uninstall",
+    ] {
+        let f = manifest::B1Publication::new("SPT_Runtime").await;
+        let path = "BepInEx/plugins/Owned.dll";
+        let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"owned"));
+        let mut facts = {
+            let db = f.db.lock();
+            let parent = db
+                .insert_mod(None, None, "Owner", None, "1", "local", None, None)
+                .unwrap();
+            if case == "addon-disabled" || case == "parent-disabled" {
+                let addon = db
+                    .insert_addon(1, parent, 1, "Addon", None, "1", None)
+                    .unwrap();
+                db.insert_addon_file(addon, path, Some(&hash), Some(5))
+                    .unwrap();
+                if case == "addon-disabled" {
+                    db.conn()
+                        .execute(
+                            "UPDATE installed_addons SET disabled = 1 WHERE id = ?1",
+                            [addon],
+                        )
+                        .unwrap();
+                } else {
+                    db.conn()
+                        .execute(
+                            "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                            [parent],
+                        )
+                        .unwrap();
+                }
+            } else if !case.ends_with("uninstall") {
+                db.insert_file(parent, path, Some(&hash), Some(5)).unwrap();
+            }
+            if case == "parent-excluded" {
+                let group = db
+                    .insert_group("Excluded", "excluded", "optional", true)
+                    .unwrap();
+                db.set_mod_group(parent, Some(group)).unwrap();
+            }
+            Facts::load(&db).unwrap()
+        };
+        if case == "parent-disabled" || case == "addon-disabled" || case == "parent-excluded" {
+            f.write(path, b"owned");
+        }
+        if case.ends_with("uninstall") {
+            let prior = format!("{:x}", sha2::Sha256::digest(b"owned"));
+            facts
+                .previous
+                .insert(Path::new(path).to_owned(), prior.clone());
+            if case == "sealed-uninstall" {
+                facts
+                    .sealed_removals
+                    .insert(Path::new(path).to_owned(), prior);
+            }
+        }
+        let before = f.snapshot();
+        let observed = observe(&f.source(), facts).await;
+        if case == "unsealed-uninstall" {
+            let error = observed
+                .err()
+                .expect("absence was treated as uninstall evidence");
+            assert!(
+                error.to_string().contains("without removal evidence"),
+                "{error:#}"
+            );
+        } else {
+            let observation = observed.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            assert_eq!(observation.complete, case != "missing-enabled", "{case}");
+            assert!(
+                !observation.inventory.files.contains_key(Path::new(path)),
+                "{case}"
+            );
+            let expected = match case {
+                "missing-enabled" => Availability::Unavailable,
+                "sealed-uninstall" => Availability::Removed,
+                _ => Availability::Exclude,
+            };
+            assert_eq!(
+                observation.availability[Path::new(path)],
+                expected,
+                "{case}"
+            );
+        }
+        assert_eq!(f.snapshot(), before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn b1_input_availability_managed_and_conflicting_claims() {
+    use crate::headless::provisioning::inventory::{observe, Role};
+    for case in [
+        "valid",
+        "pending",
+        "wrong-hash",
+        "missing-size",
+        "nested",
+        "unknown-client",
+        "portable-alias",
+    ] {
+        let f = manifest::B1Publication::new("SPT_Runtime").await;
+        let path = match case {
+            "nested" => "EscapeFromTarkov_Data/Managed/nested/Dep.dll",
+            "unknown-client" => "BepInEx/unknown/Dep.dll",
+            _ => "EscapeFromTarkov_Data/Managed/Dep.dll",
+        };
+        let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"managed"));
+        {
+            let db = f.db.lock();
+            let id = db
+                .insert_mod(None, None, "Managed", None, "1", "local", None, None)
+                .unwrap();
+            let file = db
+                .insert_file(
+                    id,
+                    path,
+                    Some(if case == "wrong-hash" {
+                        "00000000000000000000000000000000"
+                    } else {
+                        &hash
+                    }),
+                    if case == "missing-size" {
+                        None
+                    } else {
+                        Some(7)
+                    },
+                )
+                .unwrap();
+            if case == "pending" {
+                db.conn()
+                    .execute(
+                        "INSERT INTO pending_file_rehashes (file_id) VALUES (?1)",
+                        [file],
+                    )
+                    .unwrap();
+            }
+            if case == "portable-alias" {
+                let other = db
+                    .insert_mod(None, None, "Other", None, "1", "local", None, None)
+                    .unwrap();
+                db.insert_file(
+                    other,
+                    "EscapeFromTarkov_Data/Managed/dep.dll",
+                    Some("00000000000000000000000000000000"),
+                    Some(7),
+                )
+                .unwrap();
+            }
+        }
+        f.write(path, b"managed");
+        f.write(
+            "EscapeFromTarkov_Data/Managed/Untracked.dll",
+            b"never sweep",
+        );
+        let observed = observe(&f.source(), f.facts()).await;
+        if case == "valid" {
+            let observation = observed.unwrap();
+            assert!(observation.complete);
+            assert_eq!(observation.roles[Path::new(path)], Role::Managed);
+            assert_eq!(observation.inventory.files.len(), 1);
+        } else {
+            let error = observed
+                .err()
+                .unwrap_or_else(|| panic!("{case} was admitted"));
+            let expected = match case {
+                "pending" => "pending recorded baseline",
+                "wrong-hash" | "missing-size" => "recorded hash/size verification",
+                "nested" | "unknown-client" => "unsupported tracked client payload",
+                "portable-alias" => "portable tracked path alias",
+                _ => unreachable!(),
+            };
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+        }
+    }
+}
+
+// Counterfactual: group exclusion skips validation of an enabled tracked source.
+async fn excluded_source_refuses(case: &str) {
+    use crate::headless::provisioning::inventory::{observe, Availability};
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for path in [
+            "BepInEx/plugins/Excluded.dll",
+            "EscapeFromTarkov_Data/Managed/Excluded.dll",
+        ] {
+            let f = manifest::B1Publication::new(runtime).await;
+            {
+                let db = f.db.lock();
+                let owner = db
+                    .insert_mod(None, None, "Excluded", None, "1", "local", None, None)
+                    .unwrap();
+                let group = db
+                    .insert_group("Excluded", "excluded", "optional", true)
+                    .unwrap();
+                db.set_mod_group(owner, Some(group)).unwrap();
+                let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"original"));
+                let file = db.insert_file(owner, path, Some(&hash), Some(8)).unwrap();
+                if case == "pending" {
+                    db.conn()
+                        .execute(
+                            "INSERT INTO pending_file_rehashes (file_id) VALUES (?1)",
+                            [file],
+                        )
+                        .unwrap();
+                }
+            }
+            if case != "missing" {
+                f.write(
+                    path,
+                    if case == "changed" {
+                        b"replaced"
+                    } else {
+                        b"original"
+                    },
+                );
+            }
+            if case == "masked" {
+                let mask = f
+                    .dirs
+                    .mod_overlay()
+                    .join(Path::new(path).parent().unwrap())
+                    .join(".wh.Excluded.dll");
+                std::fs::create_dir_all(mask.parent().unwrap()).unwrap();
+                std::fs::write(mask, b"").unwrap();
+            }
+            let mut facts = f.facts();
+            facts.previous.insert(
+                Path::new(path).to_owned(),
+                format!("{:x}", sha2::Sha256::digest(b"original")),
+            );
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            let accepted = result.as_ref().is_ok_and(|o| o.complete);
+            assert_eq!(
+                accepted,
+                case == "valid",
+                "{runtime} {path} {case}: excluded enabled source escaped validation"
+            );
+            if case == "valid" {
+                assert_eq!(
+                    result.unwrap().availability[Path::new(path)],
+                    Availability::Exclude
+                );
+            }
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_excluded_missing() {
+    excluded_source_refuses("missing").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_masked() {
+    excluded_source_refuses("masked").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_pending() {
+    excluded_source_refuses("pending").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_changed() {
+    excluded_source_refuses("changed").await;
+}
+#[tokio::test]
+async fn b1_fix_excluded_valid() {
+    excluded_source_refuses("valid").await;
+}
+
+// Counterfactuals: tombstones match only exact names, ignore replacement bytes,
+// or let a disabled owner excuse contradictory historical digest evidence.
+#[tokio::test]
+async fn b1_fix_history_suppression() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for case in ["case-alias", "replacement", "inconsistent", "stale-control"] {
+            let f = manifest::B1Publication::new(runtime).await;
+            let source = Path::new("BepInEx/plugins/Old.dll");
+            let digest = format!("{:x}", sha2::Sha256::digest(b"original"));
+            if case == "inconsistent" {
+                let db = f.db.lock();
+                let owner = db
+                    .insert_mod(None, None, "Disabled", None, "1", "local", None, None)
+                    .unwrap();
+                db.insert_file(owner, source.to_str().unwrap(), None, None)
+                    .unwrap();
+                db.conn()
+                    .execute(
+                        "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                        [owner],
+                    )
+                    .unwrap();
+            }
+            let mut facts = f.facts();
+            facts.previous.insert(source.to_owned(), digest.clone());
+            facts.sealed_removals.insert(
+                source.to_owned(),
+                if case == "inconsistent" {
+                    "0".repeat(64)
+                } else {
+                    digest
+                },
+            );
+            if case != "inconsistent" {
+                f.write(
+                    if case == "case-alias" {
+                        "BepInEx/plugins/old.dll"
+                    } else {
+                        source.to_str().unwrap()
+                    },
+                    if case == "replacement" {
+                        b"replaced"
+                    } else {
+                        b"original"
+                    },
+                );
+            }
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert_eq!(
+                result.as_ref().is_ok_and(|o| o.complete),
+                case == "stale-control",
+                "{runtime} {case}: historical suppression admitted inconsistent source evidence"
+            );
+            if case == "stale-control" {
+                assert!(result.unwrap().inventory.files.is_empty());
+            }
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_historical_managed_requires_current_owner() {
+    use crate::headless::provisioning::inventory::observe;
+    for runtime in ["SPT", "SPT_Runtime"] {
+        for (case, bytes) in [("unchanged", b"original"), ("replacement", b"replaced")] {
+            let f = manifest::B1Publication::new(runtime).await;
+            let source = Path::new("EscapeFromTarkov_Data/Managed/Dep.dll");
+            f.write(source.to_str().unwrap(), bytes);
+            let mut facts = f.facts();
+            facts.previous.insert(
+                source.to_owned(),
+                format!("{:x}", sha2::Sha256::digest(b"original")),
+            );
+            let before = f.snapshot();
+            let result = observe(&f.source(), facts).await;
+            assert!(
+                result.is_err(),
+                "{runtime} {case}: historical Managed source without a current owner was admitted"
+            );
+            if let Ok(observation) = result {
+                assert!(!observation.inventory.files.contains_key(source));
+            }
+            assert_eq!(f.snapshot(), before, "{runtime} {case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_fix_history_inconsistent_disabled() {
+    use crate::headless::provisioning::inventory::observe;
+    let f = manifest::B1Publication::new("SPT_Runtime").await;
+    let path = "BepInEx/plugins/Old.dll";
+    {
+        let db = f.db.lock();
+        let owner = db
+            .insert_mod(None, None, "Disabled", None, "1", "local", None, None)
+            .unwrap();
+        db.insert_file(owner, path, None, None).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE installed_mods SET disabled = 1 WHERE id = ?1",
+                [owner],
+            )
+            .unwrap();
+    }
+    let mut facts = f.facts();
+    facts.previous.insert(
+        path.into(),
+        format!("{:x}", sha2::Sha256::digest(b"original")),
+    );
+    facts.sealed_removals.insert(path.into(), "0".repeat(64));
+    assert!(
+        observe(&f.source(), facts).await.is_err(),
+        "disabled owner excused inconsistent historical hashes"
+    );
+}
+
 const TARGET: &str = "BepInEx/plugins/BaseOnly.dll";
 const TRACKED_HASH: &str = "05d9d82d90ff93c314d41d347b58076e";
 const SOURCE_SHA256: &str = "5975e357ef8331a9d86082f1cf445a05b4200fdd0d621aecfd4ee8cba3a5059f";

@@ -5,6 +5,7 @@ use crate::spt::detect::read_spt_version;
 use crate::spt::releases;
 
 use super::common::CliContext;
+mod update;
 
 #[derive(Subcommand)]
 pub enum SptAction {
@@ -55,19 +56,22 @@ async fn check(ctx: &CliContext) -> Result<()> {
 }
 
 async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
-    let installed = &ctx.spt_info.spt_version;
+    // Download and fully validate before obtaining T or causing any lifecycle,
+    // backup, or filesystem effects.
+    let installed = read_spt_version(&ctx.dirs.spt_server)?;
     let latest = releases::get_latest_release().await?;
 
-    if latest.version == *installed {
-        println!("SPT {} is already the latest version.", installed);
+    if latest.version == installed.spt_version {
+        println!(
+            "SPT {} is already the latest version.",
+            installed.spt_version
+        );
         return Ok(());
     }
-
     println!(
         "Update available: SPT {} → {} (EFT {})",
-        installed, latest.version, latest.eft_version
+        installed.spt_version, latest.version, latest.eft_version
     );
-
     if !skip_confirm && !super::common::confirm("Proceed with update?")? {
         println!("Update cancelled.");
         return Ok(());
@@ -82,8 +86,8 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
         let mut last = last_log.lock().expect("progress mutex poisoned");
         if last.elapsed().as_secs() >= 5 {
             let dl_mb = downloaded as f64 / 1_048_576.0;
-            if let Some(t) = total {
-                let total_mb = t as f64 / 1_048_576.0;
+            if let Some(total) = total {
+                let total_mb = total as f64 / 1_048_576.0;
                 println!(
                     "  {dl_mb:.1} / {total_mb:.1} MB ({:.0}%)",
                     dl_mb / total_mb * 100.0
@@ -96,29 +100,111 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
     })
     .await?;
     downloaded.ensure_compatible(&ctx.dirs.spt_server)?;
+    let original_layout = crate::spt::layout::detect_layout(&ctx.dirs.spt_server)?;
+    apply_downloaded_update(ctx, &installed, original_layout, &latest, &downloaded).await
+}
 
-    // Stop server if running
-    let was_running = if let Some(ref mgr) = ctx.container_mgr {
-        if let Some(ref container) = ctx.config.server_container {
-            let running = mgr
-                .inspect(container)
+async fn apply_downloaded_update(
+    ctx: &CliContext,
+    installed: &crate::spt::detect::SptInfo,
+    original_layout: crate::spt::layout::RuntimeLayout,
+    latest: &releases::SptRelease,
+    downloaded: &releases::DownloadedRelease,
+) -> Result<()> {
+    let staged = update::stage_release(&ctx.dirs, latest, downloaded)?;
+    if crate::headless::b1::enabled(&ctx.config) {
+        crate::headless::b1::release::discover_for_start(&ctx.dirs, &ctx.forge).await;
+    }
+    let transition = crate::server_transition::acquire(&ctx.dirs).await?;
+    transition.validate(&ctx.dirs)?;
+    let current = read_spt_version(&ctx.dirs.spt_server)?;
+    anyhow::ensure!(
+        current.spt_version == installed.spt_version
+            && current.tarkov_version == installed.tarkov_version,
+        "installed SPT/EFT identity changed during release download; refusing stale update"
+    );
+    anyhow::ensure!(
+        crate::spt::layout::detect_layout(&ctx.dirs.spt_server)? == original_layout,
+        "installed SPT runtime layout changed during release download; refusing stale update"
+    );
+    anyhow::ensure!(
+        ctx.db.headless_publication()?.active.is_none(),
+        "source publication is dirty; refusing SPT update"
+    );
+    update::validate_staged_release(&ctx.dirs, &ctx.db, &staged)?;
+
+    // Inspection errors, incomplete ownership evidence, and failed ping are not proof of stopped.
+    let (was_running, server_id) = match (&ctx.container_mgr, &ctx.config.server_container) {
+        (Some(mgr), Some(container)) => {
+            let info = mgr
+                .docker()
+                .inspect_container(
+                    container,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
                 .await
-                .ok()
-                .and_then(|info| info.state)
-                .and_then(|state| state.running)
-                .unwrap_or(false);
-            if running {
-                println!("Stopping server...");
-                mgr.stop(container).await?;
-                println!("Server stopped.");
-            }
-            running
-        } else {
-            false
+                .context("cannot inspect managed server before SPT update")?;
+            let server_id = update::verify_managed_server(&info, &ctx.dirs)?;
+            let state = info.state.context("managed server state is unknown")?;
+            let status = state
+                .status
+                .as_ref()
+                .map(|status| format!("{status:?}").to_ascii_lowercase());
+            (
+                update::classify_managed_state(status.as_deref(), state.running)?,
+                Some(server_id),
+            )
         }
-    } else {
-        false
+        (None, Some(_)) => {
+            anyhow::bail!("Podman socket unavailable; cannot verify managed server state")
+        }
+        (_, None) => {
+            anyhow::bail!("SPT update requires a configured managed server with verified ownership")
+        }
     };
+    if was_running {
+        if let (Some(mgr), Some(container)) = (&ctx.container_mgr, &ctx.config.server_container) {
+            println!("Stopping server...");
+            mgr.stop(container).await?;
+            println!("Server stopped.");
+        }
+    }
+    let prepared = crate::server_transition::prepare_update(
+        transition.clone(),
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
+
+    if let (Some(mgr), Some(container), Some(expected_id)) = (
+        &ctx.container_mgr,
+        &ctx.config.server_container,
+        server_id.as_deref(),
+    ) {
+        let info = mgr
+            .docker()
+            .inspect_container(
+                container,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .context("cannot re-inspect managed server after stop preparation")?;
+        anyhow::ensure!(
+            update::verify_managed_server(&info, &ctx.dirs)? == expected_id,
+            "managed server identity changed during SPT update preparation"
+        );
+        let state = info.state.context("managed server state is unknown")?;
+        let status = state
+            .status
+            .as_ref()
+            .map(|status| format!("{status:?}").to_ascii_lowercase());
+        anyhow::ensure!(
+            !update::classify_managed_state(status.as_deref(), state.running)?,
+            "managed server is not stopped after update preparation"
+        );
+    }
 
     // Auto-backup
     println!("Creating backup...");
@@ -132,13 +218,14 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
         }
     }
 
-    downloaded.extract(&ctx.dirs.spt_server).await?;
+    update::apply_staged_release_under_prepared(&ctx.dirs, &ctx.db, latest, staged, &prepared)
+        .await?;
 
     // Verify new version
     let new_info = read_spt_version(&ctx.dirs.spt_server)?;
     println!(
         "Updated: SPT {} → {} (EFT {})",
-        installed, new_info.spt_version, new_info.tarkov_version
+        installed.spt_version, new_info.spt_version, new_info.tarkov_version
     );
 
     // Restart server if it was running
@@ -146,8 +233,11 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
         if let (Some(ref mgr), Some(ref container)) =
             (&ctx.container_mgr, &ctx.config.server_container)
         {
+            if crate::headless::b1::enabled(&ctx.config) {
+                crate::headless::b1::release::activate_release(&ctx.dirs, &ctx.db, &prepared)?;
+            }
             println!("Restarting server...");
-            mgr.start(container).await?;
+            crate::server_transition::start_prepared(prepared, &ctx.dirs, mgr, container).await?;
             println!("Server started.");
         }
     }

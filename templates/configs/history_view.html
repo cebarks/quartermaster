@@ -6,6 +6,10 @@
 {% block content %}
 <h1>{{ mod_name }} / {{ filename }} @ {{ rev[..7] }}</h1>
 
+{% if !server_stopped %}
+<div class="alert alert-warning">Config editing is disabled until the server safety check passes. For a managed server, stop it and reload. For an unmanaged server, edits require a layered install, an explicitly unmounted runtime, and the configured local loopback endpoint actively refusing connections. Remote endpoints, timeouts, malformed responses, and accepted connections are not proof that editing is safe.</div>
+{% endif %}
+
 <div class="flex gap-1" style="margin-bottom: 1rem;">
     <a href="/quma/mods/{{ mod_id }}/config/{{ filename }}/history" class="btn btn-sm btn-outline">← Back to History</a>
     {% if can_restore %}

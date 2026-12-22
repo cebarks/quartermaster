@@ -455,39 +455,109 @@ impl Database {
         rows.collect()
     }
 
-    /// Commit a recovered hash and queue completion together without replacing a newer hash.
-    pub(crate) fn complete_file_rehash(
+    /// Confirm that a queued baseline still has one live, unambiguous owner.
+    pub(crate) fn pending_rehash_owner_is_valid(&self, file_id: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pending_file_rehashes p
+                JOIN installed_files f ON f.id = p.file_id
+                WHERE f.id = ?1 AND (
+                    (f.mod_id IS NOT NULL AND f.addon_id IS NULL
+                     AND EXISTS (SELECT 1 FROM installed_mods m WHERE m.id = f.mod_id))
+                    OR
+                    (f.mod_id IS NULL AND f.addon_id IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM installed_addons a
+                         JOIN installed_mods m ON m.id = a.parent_mod_id
+                         WHERE a.id = f.addon_id
+                     ))
+                )
+            )",
+            [file_id],
+            |row| row.get::<_, i64>(0).map(|value| value != 0),
+        )
+    }
+
+    /// Conditionally commit one observed baseline against the exact clean source revision.
+    pub(crate) fn complete_file_rehash_if_current(
         &self,
         file: &InstalledFile,
         disabled: bool,
         hash: &str,
         size: Option<i64>,
-    ) -> rusqlite::Result<usize> {
+        expected_lineage: &str,
+        expected_revision: i64,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
         let tx = self.conn.unchecked_transaction()?;
+        if self.certification_dirty_reason()?.is_some() {
+            return Ok(None);
+        }
+        let current = self.headless_publication()?.stamp;
+        if current.lineage != expected_lineage || current.revision != expected_revision {
+            return Ok(None);
+        }
         let updated = tx.execute(
             "UPDATE installed_files SET file_hash = ?1, file_size = ?2
              WHERE id = ?3 AND mod_id IS ?4 AND addon_id IS ?5 AND file_path = ?6
-             AND file_hash IS ?7 AND file_size IS ?8 AND source = ?9
+             AND file_hash IS ?7 AND file_size IS ?8 AND source IS ?9
              AND (SELECT COALESCE(m.disabled, 0) OR COALESCE(a.disabled, 0) OR COALESCE(parent.disabled, 0)
                   FROM installed_files f
                   LEFT JOIN installed_mods m ON m.id = f.mod_id
                   LEFT JOIN installed_addons a ON a.id = f.addon_id
                   LEFT JOIN installed_mods parent ON parent.id = a.parent_mod_id
                   WHERE f.id = ?3) = ?10
+             AND EXISTS (
+                 SELECT 1 FROM installed_files f
+                 WHERE f.id = ?3 AND (
+                    (f.mod_id IS NOT NULL AND f.addon_id IS NULL
+                     AND EXISTS (SELECT 1 FROM installed_mods m WHERE m.id = f.mod_id))
+                    OR
+                    (f.mod_id IS NULL AND f.addon_id IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM installed_addons a
+                                 JOIN installed_mods m ON m.id = a.parent_mod_id
+                                 WHERE a.id = f.addon_id))
+                 )
+             )
              AND (file_hash IS NULL OR file_hash IS
                  (SELECT hash FROM legacy_file_hashes WHERE file_id = ?3))
-             AND EXISTS (SELECT 1 FROM pending_file_rehashes WHERE file_id = ?3)",
+             AND EXISTS (SELECT 1 FROM pending_file_rehashes WHERE file_id = ?3)
+             AND EXISTS (SELECT 1 FROM headless_publication WHERE id = 1 AND lineage = ?11
+                         AND revision = ?12 AND active_id IS NULL AND active_kind IS NULL)",
             params![hash, size, file.id, file.mod_id, file.addon_id, file.file_path,
-                file.file_hash, file.file_size, file.source, disabled],
+                file.file_hash, file.file_size, file.source, disabled, expected_lineage, expected_revision],
         )?;
-        if updated == 1 {
-            tx.execute(
-                "DELETE FROM pending_file_rehashes WHERE file_id = ?1",
-                params![file.id],
-            )?;
+        if updated != 1 {
+            return Ok(None);
         }
+        let deleted = tx.execute(
+            "DELETE FROM pending_file_rehashes WHERE file_id = ?1",
+            [file.id],
+        )?;
+        if deleted != 1 {
+            return Ok(None);
+        }
+        let stamp = self.headless_publication()?.stamp;
         tx.commit()?;
-        Ok(updated)
+        Ok(Some((stamp.lineage, stamp.revision)))
+    }
+
+    /// Conditionally commit a baseline using the production rehash transaction.
+    pub(crate) fn complete_file_rehash(
+        &self,
+        file: &InstalledFile,
+        disabled: bool,
+        hash: &str,
+        size: Option<i64>,
+        expected: &crate::headless::publication::Stamp,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        self.complete_file_rehash_if_current(
+            file,
+            disabled,
+            hash,
+            size,
+            &expected.lineage,
+            expected.revision,
+        )
     }
 
     pub fn mods_with_server_files(&self) -> rusqlite::Result<std::collections::HashSet<i64>> {
@@ -559,6 +629,18 @@ impl Database {
         )
     }
 
+    pub(crate) fn rename_file_path_if_matches(
+        &self,
+        file_id: i64,
+        expected_path: &str,
+        new_path: &str,
+    ) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE installed_files SET file_path = ?1 WHERE id = ?2 AND file_path = ?3",
+            params![new_path, file_id, expected_path],
+        )
+    }
+
     // ── Dependency CRUD ───────────────────────────────────────────────
 
     pub fn insert_dependency(
@@ -614,6 +696,45 @@ impl Database {
 
     // ── Pending Updates (crash recovery) ─────────────────────────────
 
+    #[allow(dead_code)] // Used by pending-only recovery compatibility tests
+    pub(crate) fn insert_linked_pending_update(
+        &self,
+        publication_id: &str,
+        mod_db_id: i64,
+        version_id: i64,
+        version_str: &str,
+        new_file_paths_json: &str,
+        old_file_paths_json: &str,
+    ) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, publication_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'mod', ?6)",
+            params![mod_db_id, version_id, version_str, new_file_paths_json, old_file_paths_json, publication_id],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    #[allow(dead_code)] // Used by linked recovery mismatch fixtures
+    #[allow(clippy::too_many_arguments)] // Keep the existing operation boundary and its explicit authority inputs.
+    pub(crate) fn insert_linked_pending_addon_update(
+        &self,
+        publication_id: &str,
+        addon_db_id: i64,
+        version_id: i64,
+        version_str: &str,
+        new_file_paths_json: &str,
+        old_file_paths_json: &str,
+        forge_addon_id: i64,
+    ) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, forge_addon_id, publication_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'addon', ?6, ?7)",
+            params![addon_db_id, version_id, version_str, new_file_paths_json, old_file_paths_json, forge_addon_id, publication_id],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    #[allow(dead_code)] // Legacy pending-only recovery fixtures and compatibility
     pub fn insert_pending_update(
         &self,
         mod_db_id: i64,
@@ -641,8 +762,8 @@ impl Database {
         forge_addon_id: i64,
     ) -> rusqlite::Result<i64> {
         self.conn.execute(
-            "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, forge_addon_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'addon', ?6)",
+            "INSERT INTO pending_updates (mod_db_id, version_id, version_str, new_file_paths, old_file_paths, item_type, forge_addon_id, target_constraint_known, target_mod_version_constraint)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'addon', ?6, 1, NULL)",
             params![addon_db_id, version_id, version_str, new_file_paths_json, old_file_paths_json, forge_addon_id],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -651,7 +772,8 @@ impl Database {
     pub fn list_pending_updates(&self) -> rusqlite::Result<Vec<PendingUpdate>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, mod_db_id, version_id, version_str, new_file_paths, old_file_paths, started_at,
-                    COALESCE(item_type, 'mod') as item_type, forge_addon_id
+                    COALESCE(item_type, 'mod') as item_type, forge_addon_id, publication_id,
+                    target_constraint_known, target_mod_version_constraint
              FROM pending_updates ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -665,6 +787,9 @@ impl Database {
                 started_at: row.get(6)?,
                 item_type: row.get(7)?,
                 forge_addon_id: row.get(8)?,
+                publication_id: row.get(9)?,
+                target_constraint_known: row.get(10)?,
+                target_mod_version_constraint: row.get(11)?,
             })
         })?;
         rows.collect()
@@ -673,6 +798,34 @@ impl Database {
     pub fn delete_pending_update(&self, id: i64) -> rusqlite::Result<usize> {
         self.conn
             .execute("DELETE FROM pending_updates WHERE id = ?1", params![id])
+    }
+
+    pub(crate) fn delete_pending_update_if_matches(
+        &self,
+        record: &PendingUpdate,
+    ) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM pending_updates
+             WHERE id = ?1 AND mod_db_id = ?2 AND version_id = ?3 AND version_str = ?4
+               AND new_file_paths = ?5 AND old_file_paths = ?6 AND started_at = ?7
+               AND COALESCE(item_type, 'mod') = ?8 AND forge_addon_id IS ?9
+               AND publication_id IS ?10 AND target_constraint_known IS ?11
+               AND target_mod_version_constraint IS ?12",
+            params![
+                record.id,
+                record.mod_db_id,
+                record.version_id,
+                record.version_str,
+                record.new_file_paths,
+                record.old_file_paths,
+                record.started_at,
+                record.item_type,
+                record.forge_addon_id,
+                record.publication_id,
+                record.target_constraint_known,
+                record.target_mod_version_constraint,
+            ],
+        )
     }
 
     // ── Convoy Groups ─────────────────────────────────────────────────
@@ -849,6 +1002,9 @@ pub struct PendingUpdate {
     pub started_at: String,
     pub item_type: String, // "mod" or "addon"
     pub forge_addon_id: Option<i64>,
+    pub publication_id: Option<String>,
+    pub target_constraint_known: Option<i64>,
+    pub target_mod_version_constraint: Option<String>,
 }
 
 fn row_to_installed_mod(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledMod> {

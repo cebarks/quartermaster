@@ -6,6 +6,24 @@ use std::sync::{
     Arc,
 };
 
+async fn install_mod(req: &ops::InstallRequest<'_>) -> anyhow::Result<i64> {
+    let guard = spt_quartermaster::server_transition::acquire(req.dirs).await?;
+    let prepared = spt_quartermaster::server_transition::prepare_update(
+        guard, req.config, req.dirs, None, None,
+    )
+    .await?;
+    ops::install_mod_from_archive_prepared(&prepared, req)
+}
+
+async fn install_addon(req: &ops::InstallAddonRequest<'_>) -> anyhow::Result<i64> {
+    let guard = spt_quartermaster::server_transition::acquire(req.dirs).await?;
+    let prepared = spt_quartermaster::server_transition::prepare_update(
+        guard, req.config, req.dirs, None, None,
+    )
+    .await?;
+    ops::install_addon_from_archive_prepared(&prepared, req)
+}
+
 #[tokio::test]
 async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
     use spt_quartermaster::server_transition;
@@ -35,6 +53,9 @@ async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
         .unwrap();
         db.insert_pending_addon_update(addon, 2, "2", &files, "[]", 200)
             .unwrap();
+        let marker = db.list_pending_updates().unwrap().remove(0);
+        assert_eq!(marker.target_constraint_known, Some(1));
+        assert_eq!(marker.target_mod_version_constraint, None);
         let config = Config {
             server_host: Some("127.0.0.1".into()),
             server_port: Some(1),
@@ -58,6 +79,62 @@ async fn runtime_recovery_completes_disabled_addon_for_both_layouts() {
 }
 
 #[tokio::test]
+async fn runtime_recovery_refuses_unknown_pre_026_addon_constraint_evidence() {
+    use spt_quartermaster::server_transition;
+    let root = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(root.path().into());
+    std::fs::create_dir_all(dirs.spt_server.join("SPT")).unwrap();
+    std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let parent = db
+        .insert_mod(Some(100), Some(1), "Parent", None, "1", "forge", None, None)
+        .unwrap();
+    let addon = db
+        .insert_addon(200, parent, 1, "Addon", None, "1", Some("~1"))
+        .unwrap();
+    let path = "SPT/user/mods/Addon/new.json";
+    let target = dirs.mod_overlay().join(path);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"new").unwrap();
+    let hash = spt_quartermaster::spt::mods::compute_hash_public(b"new");
+    let files = serde_json::to_string(&[spt_quartermaster::spt::mods::ExtractedFile {
+        path: path.into(),
+        hash,
+        size: 3,
+    }])
+    .unwrap();
+    db.insert_pending_addon_update(addon, 2, "2", &files, "[]", 200)
+        .unwrap();
+    // This is the exact NULL state produced when migration 026 upgrades a pre-026 marker.
+    db.conn().execute(
+        "UPDATE pending_updates SET target_constraint_known = NULL, target_mod_version_constraint = NULL",
+        [],
+    ).unwrap();
+    let config = Config {
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let guard = server_transition::acquire(&dirs).await.unwrap();
+    let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
+        .await
+        .unwrap();
+    let error = ops::recover_pending_updates(&prepared, &db, &dirs).unwrap_err();
+    assert!(error.to_string().contains("no target constraint evidence"));
+    assert_eq!(db.list_pending_updates().unwrap().len(), 1);
+    assert_eq!(db.get_addon(addon).unwrap().unwrap().version, "1");
+    assert_eq!(
+        db.get_addon(addon)
+            .unwrap()
+            .unwrap()
+            .mod_version_constraint
+            .as_deref(),
+        Some("~1")
+    );
+    assert!(db.get_files_for_addon(addon).unwrap().is_empty());
+    assert_eq!(std::fs::read(target).unwrap(), b"new");
+}
+
+#[tokio::test]
 async fn runtime_recovery_rejects_foreign_preparation_before_marker_repair() {
     use spt_quartermaster::server_transition;
     let owner = tempfile::tempdir().unwrap();
@@ -77,6 +154,80 @@ async fn runtime_recovery_rejects_foreign_preparation_before_marker_repair() {
         .unwrap();
     assert!(ops::recover_pending_updates(&prepared, &db, &other_dirs).is_err());
     assert_eq!(db.list_pending_updates().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn runtime_prepared_addon_disable_enable_and_remove_use_real_stopped_authority() {
+    use spt_quartermaster::server_transition;
+
+    let root = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_root(root.path().into());
+    std::fs::create_dir_all(dirs.spt_server.join("SPT/user/mods")).unwrap();
+    std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
+    let mut config = Config {
+        server_host: Some("127.0.0.1".into()),
+        server_port: Some(1),
+        ..Config::default()
+    };
+    config.backup.auto_backup = false;
+    let db = Database::open_in_memory().unwrap();
+    let parent_archive = archive(b"parent");
+    let parent = install_mod(&ops::InstallRequest {
+        db: &db,
+        dirs: &dirs,
+        config: &config,
+        forge_mod_id: Some(100),
+        version_id: Some(200),
+        name: "Parent",
+        slug: None,
+        version: "1",
+        archive_path: parent_archive.path(),
+        source: ops::ModSource::Forge,
+        source_url: None,
+        guid: None,
+    })
+    .await
+    .unwrap();
+    let addon_archive = archive_at("SPT/user/mods/Addon/addon.json", b"addon payload");
+    let addon = install_addon(&ops::InstallAddonRequest {
+        db: &db,
+        dirs: &dirs,
+        config: &config,
+        forge_addon_id: Some(300),
+        parent_mod_id: parent,
+        version_id: Some(301),
+        name: "Addon",
+        slug: None,
+        version: "1",
+        mod_version_constraint: None,
+        archive_path: addon_archive.path(),
+        source: ops::ModSource::Forge,
+        source_url: None,
+    })
+    .await
+    .unwrap();
+    let relative = "SPT/user/mods/Addon/addon.json";
+    let enabled = dirs.mod_overlay().join(relative);
+    let disabled = dirs.disabled_dir().join(relative);
+
+    let guard = server_transition::acquire(&dirs).await.unwrap();
+    let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
+        .await
+        .unwrap();
+    ops::disable_addon(&prepared, &db, &dirs, &config, addon).unwrap();
+    assert!(db.get_addon(addon).unwrap().unwrap().disabled);
+    assert!(!enabled.exists());
+    assert_eq!(std::fs::read(&disabled).unwrap(), b"addon payload");
+
+    ops::enable_addon(&prepared, &db, &dirs, &config, addon).unwrap();
+    assert!(!db.get_addon(addon).unwrap().unwrap().disabled);
+    assert_eq!(std::fs::read(&enabled).unwrap(), b"addon payload");
+    assert!(!disabled.exists());
+
+    ops::remove_addon_by_id(&prepared, &db, &dirs, &config, addon).unwrap();
+    assert!(db.get_addon(addon).unwrap().is_none());
+    assert!(!enabled.exists());
+    assert!(!disabled.exists());
 }
 
 #[test]
@@ -174,21 +325,23 @@ fn real_fuse_child() {
     std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
     let db = Database::open_in_memory().unwrap();
     let old = archive(b"old");
-    let id = ops::install_mod_from_archive(&ops::InstallRequest {
-        db: &db,
-        dirs: &dirs,
-        config: &Config::default(),
-        forge_mod_id: Some(100),
-        version_id: Some(200),
-        name: "TestMod",
-        slug: None,
-        version: "1",
-        archive_path: old.path(),
-        source: ops::ModSource::Forge,
-        source_url: None,
-        guid: None,
-    })
-    .unwrap();
+    let id = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(install_mod(&ops::InstallRequest {
+            db: &db,
+            dirs: &dirs,
+            config: &Config::default(),
+            forge_mod_id: Some(100),
+            version_id: Some(200),
+            name: "TestMod",
+            slug: None,
+            version: "1",
+            archive_path: old.path(),
+            source: ops::ModSource::Forge,
+            source_url: None,
+            guid: None,
+        }))
+        .unwrap();
     let overlay = dirs.spt_overlay();
     let _teardown = Unmount(overlay.clone());
     overlay
@@ -438,7 +591,7 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
                 };
                 let db = Database::open_in_memory().unwrap();
                 let old = archive(b"old");
-                let parent = ops::install_mod_from_archive(&ops::InstallRequest {
+                let parent = install_mod(&ops::InstallRequest {
                     db: &db,
                     dirs: &dirs,
                     config: &config,
@@ -452,9 +605,10 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
                     source_url: None,
                     guid: None,
                 })
+                .await
                 .unwrap();
                 let old_addon = archive_at("SPT/user/mods/Addon/package.json", b"old-addon");
-                let addon = ops::install_addon_from_archive(&ops::InstallAddonRequest {
+                let addon = install_addon(&ops::InstallAddonRequest {
                     db: &db,
                     dirs: &dirs,
                     config: &config,
@@ -469,15 +623,16 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
                     source: ops::ModSource::Forge,
                     source_url: None,
                 })
+                .await
                 .unwrap();
-                if disabled {
-                    ops::disable_addon(&db, &dirs, &config, addon).unwrap();
-                    ops::disable_mod(&db, &dirs, &config, parent).unwrap();
-                }
                 let guard = server_transition::acquire(&dirs).await.unwrap();
                 let prepared = server_transition::prepare_update(guard, &config, &dirs, None, None)
                     .await
                     .unwrap();
+                if disabled {
+                    ops::disable_addon(&prepared, &db, &dirs, &config, addon).unwrap();
+                    ops::disable_mod(&prepared, &db, &dirs, &config, parent).unwrap();
+                }
                 let new = archive(b"new");
                 ops::update_mod_from_archive(
                     &prepared,
@@ -546,7 +701,7 @@ async fn runtime_update_layouts_disabled_mod_and_addon_targets() {
     }
 }
 
-fn queued_context() -> (
+async fn queued_context() -> (
     tempfile::TempDir,
     tempfile::NamedTempFile,
     spt_quartermaster::cli::common::CliContext,
@@ -567,7 +722,7 @@ fn queued_context() -> (
         server_port: Some(1),
         ..Config::default()
     };
-    ops::install_mod_from_archive(&ops::InstallRequest {
+    install_mod(&ops::InstallRequest {
         db: &db,
         dirs: &dirs,
         config: &config,
@@ -581,6 +736,7 @@ fn queued_context() -> (
         source_url: None,
         guid: None,
     })
+    .await
     .unwrap();
     let new = archive(b"new");
     db.insert_pending_op(&InsertPendingOp {
@@ -615,7 +771,7 @@ fn queued_context() -> (
 #[tokio::test]
 async fn restart_drain_reuses_transition_without_deadlock() {
     use spt_quartermaster::{cli::apply, server_transition::TransitionGuard};
-    let (_root, _archive, ctx) = queued_context();
+    let (_root, _archive, ctx) = queued_context().await;
     let guard = TransitionGuard::try_acquire(&ctx.dirs).unwrap();
     let applied = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -643,8 +799,122 @@ async fn restart_drain_reuses_transition_without_deadlock() {
 }
 
 #[tokio::test]
+async fn cli_forge_update_rejects_owner_drift_during_archive_download() {
+    use spt_quartermaster::{
+        cli::{common::CliContext, update::apply_update_by_version},
+        forge::client::ForgeClient,
+        spt::detect::SptInfo,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = tempfile::tempdir().unwrap();
+    let dirs = QumaDirs::from_legacy(root.path().into());
+    std::fs::create_dir_all(dirs.spt_server.join("SPT")).unwrap();
+    std::fs::write(dirs.spt_server.join("SPT/SPT.Server.exe"), b"").unwrap();
+    std::fs::write(
+        dirs.spt_server.join("SPT/SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dirs.spt_server.join("SPT/SPT_Data/configs")).unwrap();
+    std::fs::write(
+        dirs.spt_server.join("SPT/SPT_Data/configs/core.json"),
+        r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+    )
+    .unwrap();
+    let config = Config {
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let db = Database::open(&dirs.db_path()).unwrap();
+    let old = archive(b"old");
+    let mod_id = install_mod(&ops::InstallRequest {
+        db: &db,
+        dirs: &dirs,
+        config: &config,
+        forge_mod_id: Some(100),
+        version_id: Some(200),
+        name: "TestMod",
+        slug: None,
+        version: "1",
+        archive_path: old.path(),
+        source: ops::ModSource::Forge,
+        source_url: None,
+        guid: None,
+    })
+    .await
+    .unwrap();
+    let installed = db.get_mod(mod_id).unwrap().unwrap();
+    let archive_bytes = std::fs::read(archive(b"new").path()).unwrap();
+    let server = MockServer::start().await;
+    let download_url = format!("{}/archive.zip", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/mod/100/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data":[{"id":201,"version":"2","link":download_url}]
+        })))
+        .mount(&server)
+        .await;
+    let db_path = dirs.db_path();
+    Mock::given(method("GET"))
+        .and(path("/archive.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            let db = Database::open(&db_path).unwrap();
+            let current = db.get_mod(mod_id).unwrap().unwrap();
+            db.update_mod(mod_id, 999, "changed-during-download")
+                .unwrap();
+            assert_eq!(current.version, "1");
+            ResponseTemplate::new(200).set_body_bytes(archive_bytes.clone())
+        })
+        .mount(&server)
+        .await;
+    let ctx = CliContext {
+        dirs: dirs.clone(),
+        config,
+        db,
+        spt_info: SptInfo {
+            root: dirs.spt_server.clone(),
+            spt_version: "3.10.0".into(),
+            tarkov_version: "test".into(),
+        },
+        forge: ForgeClient::with_base_url(server.uri()).unwrap(),
+        container_mgr: None,
+    };
+
+    let error = apply_update_by_version(&ctx, &installed, 201)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stale update"), "{error:#}");
+    let current = ctx.db.get_mod(mod_id).unwrap().unwrap();
+    assert_eq!(current.version, "changed-during-download");
+    assert_eq!(current.forge_mod_id, Some(100));
+    assert_eq!(current.forge_version_id, Some(999));
+    assert!(ctx.db.list_pending_updates().unwrap().is_empty());
+    assert!(ctx.db.list_all_backups().unwrap().is_empty());
+    let active_intents: i64 = ctx
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM headless_publication_intents WHERE phase = 'active'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_intents, 0);
+    assert_eq!(
+        std::fs::read(
+            dirs.mod_overlay()
+                .join("SPT/user/mods/TestMod/package.json")
+        )
+        .unwrap(),
+        b"old"
+    );
+}
+
+#[tokio::test]
 async fn runtime_update_missing_queue_archive_is_not_consumed() {
-    let (_root, archive, ctx) = queued_context();
+    let (_root, archive, ctx) = queued_context().await;
     std::fs::remove_file(archive.path()).unwrap();
     let result = spt_quartermaster::cli::apply::drain_all(&ctx).await;
     assert!(
@@ -660,7 +930,7 @@ async fn runtime_update_missing_queue_archive_is_not_consumed() {
 
 #[tokio::test]
 async fn runtime_update_failed_queue_preparation_retains_archive_and_metadata() {
-    let (_root, archive, mut ctx) = queued_context();
+    let (_root, archive, mut ctx) = queued_context().await;
     ctx.config.server_container = Some("unavailable".into());
     assert!(spt_quartermaster::cli::apply::drain_all(&ctx)
         .await
@@ -684,7 +954,11 @@ async fn runtime_update_failed_queue_preparation_retains_archive_and_metadata() 
     );
 }
 
-async fn dependency_update_app(fail_parent: bool) -> common::TestApp {
+async fn dependency_update_app(
+    fail_parent: bool,
+    download_can_acquire: bool,
+    mutate_parent_during_fetch: bool,
+) -> common::TestApp {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
@@ -730,23 +1004,37 @@ async fn dependency_update_app(fail_parent: bool) -> common::TestApp {
         .and(path("/dep.zip"))
         .respond_with(move |_: &wiremock::Request| {
             let dirs = observed.lock().as_ref().unwrap().clone();
-            assert!(
-                spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).is_err(),
-                "Start must be excluded throughout dependency download/application"
+            let acquired =
+                spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs);
+            assert_eq!(
+                acquired.is_ok(),
+                download_can_acquire,
+                "dependency download transition availability must match the fixture"
             );
+            drop(acquired);
             ResponseTemplate::new(200).set_body_bytes(bytes.clone())
         })
         .mount(&server)
         .await;
     let parent = archive(b"new");
-    let response = if fail_parent {
-        ResponseTemplate::new(500)
-    } else {
-        ResponseTemplate::new(200).set_body_bytes(std::fs::read(parent.path()).unwrap())
-    };
+    let parent_bytes = std::fs::read(parent.path()).unwrap();
+    let db_witness = Arc::new(parking_lot::Mutex::new(
+        None::<Arc<parking_lot::Mutex<spt_quartermaster::db::Database>>>,
+    ));
+    let observed_db = db_witness.clone();
+    let response = if fail_parent { 500 } else { 200 };
     Mock::given(method("GET"))
         .and(path("/parent.zip"))
-        .respond_with(response)
+        .respond_with(move |_: &wiremock::Request| {
+            if mutate_parent_during_fetch {
+                let db = observed_db.lock().as_ref().unwrap().clone();
+                let db = db.lock();
+                let installed = db.get_mod_by_forge_id(100).unwrap().unwrap();
+                db.update_mod(installed.id, 999, "changed-during-download")
+                    .unwrap();
+            }
+            ResponseTemplate::new(response).set_body_bytes(parent_bytes.clone())
+        })
         .mount(&server)
         .await;
     let app = common::TestAppBuilder::new()
@@ -756,6 +1044,7 @@ async fn dependency_update_app(fail_parent: bool) -> common::TestApp {
         .build()
         .await;
     *witness.lock() = Some(app.dirs().clone());
+    *db_witness.lock() = Some(app.db.clone());
     app.app_state.config.write().server_port = Some(1);
     std::fs::write(
         app.dirs().spt_server.join("SPT/SPT.Server.deps.json"),
@@ -800,7 +1089,7 @@ async fn run_web_update(app: &mut common::TestApp) -> String {
 
 #[actix_web::test]
 async fn runtime_update_bulk_reports_completed_and_failed_items() {
-    let mut app = dependency_update_app(false).await;
+    let mut app = dependency_update_app(false, true, false).await;
     app.db
         .lock()
         .insert_mod(
@@ -866,7 +1155,7 @@ async fn runtime_update_bulk_reports_completed_and_failed_items() {
 
 #[actix_web::test]
 async fn failed_preparation_installs_no_dependencies() {
-    let mut app = dependency_update_app(false).await;
+    let mut app = dependency_update_app(false, true, false).await;
     app.app_state.config.write().server_container = Some("unavailable-test-container".into());
     let message = run_web_update(&mut app).await;
     assert!(message.contains("Podman socket"), "{message}");
@@ -886,7 +1175,7 @@ async fn failed_preparation_installs_no_dependencies() {
 
 #[actix_web::test]
 async fn dependency_install_prepares_before_first_write() {
-    let mut app = dependency_update_app(false).await;
+    let mut app = dependency_update_app(false, false, false).await;
     let guard =
         spt_quartermaster::server_transition::TransitionGuard::try_acquire(app.dirs()).unwrap();
     let message = run_web_update(&mut app).await;
@@ -897,7 +1186,7 @@ async fn dependency_install_prepares_before_first_write() {
 
 #[actix_web::test]
 async fn runtime_update_dependency_success_survives_later_parent_failure() {
-    let mut app = dependency_update_app(true).await;
+    let mut app = dependency_update_app(true, true, false).await;
     let message = run_web_update(&mut app).await;
     assert!(message.contains("retained"), "{message}");
     assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_some());
@@ -922,8 +1211,131 @@ async fn runtime_update_dependency_success_survives_later_parent_failure() {
 }
 
 #[actix_web::test]
+async fn stale_parent_during_download_refuses_dependency_and_parent_effects() {
+    let mut app = dependency_update_app(false, true, true).await;
+    let message = run_web_update(&mut app).await;
+    assert!(message.contains("stale update"), "{message}");
+    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+    assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
+    assert!(app.db.lock().list_all_backups().unwrap().is_empty());
+    assert_eq!(
+        app.db
+            .lock()
+            .get_mod_by_forge_id(100)
+            .unwrap()
+            .unwrap()
+            .version,
+        "changed-during-download"
+    );
+    assert!(!app
+        .dirs()
+        .mod_overlay()
+        .join("SPT/user/mods/TestMod/package.json")
+        .exists());
+    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+}
+
+#[actix_web::test]
+async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let download_url = format!("{}/parent.zip", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/mods/updates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {
+            "spt_version":"3.10.0", "blocked_updates":[], "up_to_date":[], "incompatible_with_spt":[],
+            "updates":[{"current_version":{"id":200,"mod_id":100,"guid":null,"name":"TestMod","slug":null,"version":"1"},"recommended_version":{"id":201,"version":"2","link":download_url},"update_reason":"new_version"}]
+        }})))
+        .mount(&server)
+        .await;
+    let new = archive(b"new");
+    let bytes = std::fs::read(new.path()).unwrap();
+    let db_witness = Arc::new(parking_lot::Mutex::new(
+        None::<Arc<parking_lot::Mutex<spt_quartermaster::db::Database>>>,
+    ));
+    let observed_db = db_witness.clone();
+    Mock::given(method("GET"))
+        .and(path("/parent.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            let db = observed_db.lock().as_ref().unwrap().clone();
+            let db = db.lock();
+            let installed = db.get_mod_by_forge_id(100).unwrap().unwrap();
+            db.update_mod(installed.id, 999, "changed-during-download")
+                .unwrap();
+            ResponseTemplate::new(200).set_body_bytes(bytes.clone())
+        })
+        .mount(&server)
+        .await;
+    let mut app = common::TestAppBuilder::new()
+        .with_user("admin", "pass", "admin")
+        .with_mod(100, "TestMod", "1")
+        .with_mock_server(server)
+        .build()
+        .await;
+    *db_witness.lock() = Some(app.db.clone());
+    app.app_state.config.write().server_port = Some(1);
+    std::fs::write(
+        app.dirs().spt_server.join("SPT/SPT.Server.deps.json"),
+        r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.dirs().spt_server.join("SPT/SPT_Data/configs/core.json"),
+        r#"{"compatibleTarkovVersion":"0.16.9-40743"}"#,
+    )
+    .unwrap();
+    let old_file = app
+        .dirs()
+        .mod_overlay()
+        .join("SPT/user/mods/TestMod/package.json");
+    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    std::fs::write(&old_file, b"old").unwrap();
+    let id = app.db.lock().get_mod_by_forge_id(100).unwrap().unwrap().id;
+    app.db
+        .lock()
+        .insert_file(
+            id,
+            "SPT/user/mods/TestMod/package.json",
+            Some(&spt_quartermaster::spt::mods::compute_hash_public(b"old")),
+            Some(3),
+        )
+        .unwrap();
+
+    app.login_as("admin", "pass").await;
+    let csrf = app.csrf_token_from("/quma/mods").await;
+    let mut events = app.app_state.events.subscribe();
+    let response = app
+        .post_form("/quma/mods/update-all", &format!("csrf_token={csrf}"))
+        .await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::SEE_OTHER);
+    let message = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(task) = app.app_state.tasks.task_views().first() {
+                if !task.is_running {
+                    return task.message.clone();
+                }
+            }
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(message.contains("All 1 updates failed"), "{message}");
+    let db = app.db.lock();
+    let current = db.get_mod_by_forge_id(100).unwrap().unwrap();
+    assert_eq!(current.version, "changed-during-download");
+    assert_eq!(current.forge_version_id, Some(999));
+    assert!(db.list_pending_updates().unwrap().is_empty());
+    assert!(db.list_all_backups().unwrap().is_empty());
+    drop(db);
+    assert_eq!(std::fs::read(old_file).unwrap(), b"old");
+}
+
+#[actix_web::test]
 async fn start_is_excluded_through_dependency_install() {
-    let mut app = dependency_update_app(false).await;
+    let mut app = dependency_update_app(false, true, false).await;
     let message = run_web_update(&mut app).await;
     assert!(message.contains("successfully"), "{message}");
     assert!(
@@ -960,7 +1372,7 @@ async fn runtime_update_inspection_failure_has_no_side_effects() {
     std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
     let db = Database::open_in_memory().unwrap();
     let old = archive(b"old");
-    let id = ops::install_mod_from_archive(&ops::InstallRequest {
+    let id = install_mod(&ops::InstallRequest {
         db: &db,
         dirs: &dirs,
         config: &Config::default(),
@@ -974,6 +1386,7 @@ async fn runtime_update_inspection_failure_has_no_side_effects() {
         source_url: None,
         guid: None,
     })
+    .await
     .unwrap();
     let config = Config {
         server_container: Some("spt-test".into()),

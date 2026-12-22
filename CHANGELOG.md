@@ -6,6 +6,10 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Added
 
+- Add experimental opt-in [immutable headless generations](docs/headless-immutable-generations.md) for isolated nested installations. Stopped clients can share verified mod files while retaining private settings, Wine state and durable profile pins; running clients keep their selected generation. Candidate generations are prefiltered by recorded identity/manifest metadata, then fully verified before launch. Native host, gameplay, rollback and test qualification remain pending.
+- Add durable headless source-publication lineage, revision, boot-fence and write-intent records, with startup recovery and local `quma headless verify-publication <write-id>` sealing of restored evidence. Finish pending addon updates on the previous binary before migration 026.
+- Certify read-only `quma headless prepare <client> --check --full` diagnostics against independently enumerated effective bundle declarations, two complete live manifests, stable managed-server boot/loaded-mod evidence and a coherent ownership snapshot. Report publication completeness separately from Fika launch eligibility; refuse incomplete or unverifiable evidence without writing client, policy or database state. The default native backend remains available for clients not managed by immutable generations.
+- Retain authenticated install-staging identity in publication intents and redact shared web/task diagnostics. Local `quma headless verify-publication <write-id>` refuses unresolved evidence, but seals exactly one fully verified old/new state, advances its revision and clears the active unresolved marker on success; it does not move files or delete the sealed receipt. Headless publication, generation and retirement commands preflight migration 026 and refuse older databases without migrating.
 - SQLite maintenance and recovery guidance: unsafe v0.6.0 rollback warning, explicit backup-connection closure, evidence-preserving capture and isolated analysis boundaries. Add a temp-only Python backup-peer lock-loss model with required Linux CI safety checks; this is not a new application fix or database repair.
 
 ### Changed
@@ -14,11 +18,21 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Refuse managed Start and Restart for an immutable-generation client with a stale NTSync device mapping before stopping the existing process. Native clients retain automatic mapping repair.
 - Restore dashboard online-player presence with current Fika responses, which omit profile IDs. Only show per-player messaging when an explicit player identity is available.
 - Fix headless raid pre-start requests and handle Fika's task-wrapped responses. Reject malformed, duplicate, or contradictory response fields and HTTP failures instead of reporting success; successful feedback confirms the start was requested, not that the raid finished loading.
 - Require headless-management permission for the JSON raid pre-start API while preserving administrative API-token access.
 - Keep headless pre-start errors within cookie-session limits so oversized Fika or proxy errors do not break error redirects with a 500.
+- Wait for all requested Fika settings before stopping an immutable-generation client’s configuration boot. Recognize both `Use Port Mapping` and the older `Use UPnP` spelling. Missing or duplicate requested settings prevent the playable boot.
+- Seed a newly reserved immutable-generation client's private Wine prefix with the legacy-compatible `user.reg` before engine Create. Existing, failed, or replaced prefixes are refused without repair or modification.
+- Complete guarded startup import before initial client convergence and generation workers, preventing `quma serve` from exiting on its own startup transition-lock contention.
+- Verify pinned headless image content IDs independently of engine display tags, preserve requested access/relabel semantics when qualifying engine-added restrictive bind flags, and journal Create-returned IDs before sealing. Keep bootstrap recovery operator-initiated: `resume-bootstrap` may retry Create only for an untouched `create_pre_dispatch` reservation whose roots, profile, attempt and full Create options still match. For an older unsealed outcome, accept `--created-id` only to seal the exact inspected, matching, never-started `created` container after mount and root proofs; a missing ID never authorizes a new Create, and ambiguous outcomes remain blocked.
+- Preserve reviewed dependency edges when queued installs finish, including replay after installation; refuse completion when pinned versions no longer match.
+- Fence config, backup, reindex, install, update, disabled-stash and queue operations against incomplete headless source publications instead of silently admitting changed bytes.
+- Validate the selected SPT release before stopping or backing up the server, and reuse the staged bytes during the prepared update.
 - With headless restart policy `auto`, `quma serve` now starts existing configured clients that are stopped when the daemon starts. Failed automatic starts count toward `max_restart_attempts`; waiting for SPT or a busy lifecycle lock does not.
+- Guard B1 Stop when its helper is lost by requiring either verified helper identity or independent proof the mount is absent, while still checking binding roots. Ordinary Start refuses unresolved binding/bootstrap evidence. Retain durable profile pins through suffix retirement and retry the retired suffix through convergence without restarting the preserved prefix or SPT.
+- Restrict configuration editing to positively stopped managed installations, or unmanaged layered installations with positive unmounted proof and a refused connection to the configured literal loopback endpoint. Refuse remote endpoints and uncertain state.
 
 ## [0.7.1] - 2026-12-08
 

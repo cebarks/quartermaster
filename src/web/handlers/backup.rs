@@ -77,12 +77,22 @@ pub async fn create_mod_backup(
         return Err(WebError::Forbidden.into());
     }
     let mod_db_id = path.into_inner();
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
 
     web::block(move || {
-        let db = db.lock();
+        transition.validate(&dirs)?;
+        let db = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        ensure_clean_capture_source(&db)?;
+        db.get_mod(mod_db_id)?
+            .ok_or_else(|| anyhow::anyhow!("mod {mod_db_id} not found"))?;
         crate::backup::backup_mod(&db, &dirs, &config, mod_db_id, "manual")
     })
     .await
@@ -146,20 +156,55 @@ pub async fn restore_backup(
     }
 
     let is_full = backup_type == "full";
-    let db = state.db.clone();
+    let app_db = state.db.clone();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
+    let prepared = crate::server_transition::prepare_update(
+        transition,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        None,
+    )
+    .await
+    .map_err(WebError::from)?;
 
-    web::block(move || {
-        let db = db.lock();
+    web::block(move || -> std::result::Result<(), WebError> {
+        prepared.validate(&dirs).map_err(WebError::from)?;
+        let db_owned = {
+            let original = app_db.lock();
+            original
+                .open_worker_from(&dirs.db_path())
+                .map_err(WebError::from)?
+        };
         match backup_type.as_str() {
-            "mod" => crate::backup::restore_mod_backup(&db, &dirs, &config, backup_db_id)?,
-            "full" => crate::backup::restore_full_backup(&db, &dirs, &config, backup_db_id)?,
-            _ => anyhow::bail!("unknown backup type: {backup_type}"),
+            "mod" => crate::backup::restore_mod_backup_prepared(
+                &prepared,
+                &db_owned,
+                &dirs,
+                &config,
+                backup_db_id,
+            )
+            .map_err(WebError::from)?,
+            "full" => crate::backup::restore_full_backup_prepared(
+                &prepared,
+                &db_owned,
+                &dirs,
+                &config,
+                backup_db_id,
+            )
+            .map_err(WebError::from)?,
+            _ => {
+                return Err(WebError::BadRequest(format!(
+                    "unknown backup type: {backup_type}"
+                )))
+            }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, WebError>(())
     })
     .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    .map_err(WebError::from)??;
 
     state.regenerate_convoy();
 
@@ -172,6 +217,13 @@ pub async fn restore_backup(
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/mods"))
         .finish())
+}
+
+fn ensure_clean_capture_source(db: &crate::db::Database) -> anyhow::Result<()> {
+    if let Some(reason) = db.certification_dirty_reason()? {
+        anyhow::bail!("cannot capture backup from dirty source: {reason}");
+    }
+    Ok(())
 }
 
 // --- Admin backup management ---
@@ -231,12 +283,20 @@ pub async fn create_full_backup(
         return Err(WebError::Forbidden.into());
     }
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
 
     web::block(move || {
-        let db = db.lock();
+        transition.validate(&dirs)?;
+        let db = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        ensure_clean_capture_source(&db)?;
         crate::backup::backup_full(&db, &dirs, &config)
     })
     .await
