@@ -1562,48 +1562,19 @@ impl HeadlessService {
                 let _ = events.send(ServerEvent::HeadlessChanged);
                 return;
             }
+            // Hold the converging flag for the whole operation: a supervisor
+            // convergence racing a per-client teardown would resurrect exactly
+            // the stale state this rebuild is trying to replace.
+            let _converging = ConvergingServiceGuard(converging.clone());
 
             let transition = match crate::server_transition::acquire(&dirs).await {
                 Ok(transition) => transition,
                 Err(e) => {
-                    converging.store(false, std::sync::atomic::Ordering::Release);
                     ops.fail(&op_id, format!("Server transition is busy or unsafe: {e}"));
                     let _ = events.send(ServerEvent::HeadlessChanged);
                     return;
                 }
             };
-            let guards = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
-                Ok(guards) => guards,
-                Err(e) => {
-                    converging.store(false, std::sync::atomic::Ordering::Release);
-                    ops.fail(&op_id, format!("Headless lifecycle is busy or unsafe: {e}"));
-                    return;
-                }
-            };
-            if let Err(e) =
-                crate::client::converge::remove_all_managed_containers(&mgr, &dirs, &guards).await
-            {
-                converging.store(false, std::sync::atomic::Ordering::Release);
-                ops.fail(&op_id, format!("Failed to remove containers: {e}"));
-                let _ = events.send(ServerEvent::HeadlessChanged);
-                return;
-            }
-
-            for (offset, guard) in guards.iter().enumerate() {
-                if let Err(e) = crate::headless::exclusions::destroy_private_overlay(
-                    &dirs,
-                    offset as u32 + 1,
-                    guard,
-                ) {
-                    converging.store(false, std::sync::atomic::Ordering::Release);
-                    ops.fail(&op_id, format!("Failed to retire rebuilt overlay: {e}"));
-                    let _ = events.send(ServerEvent::HeadlessChanged);
-                    return;
-                }
-            }
-            drop(guards);
-
-            converging.store(false, std::sync::atomic::Ordering::Release);
 
             let ctx = crate::client::converge::ConvergeContext {
                 container_mgr: &mgr,
@@ -1616,16 +1587,74 @@ impl HeadlessService {
                 db: &db,
                 client_states: Some(client_states),
             };
-            match crate::client::converge::converge_locked(&ctx, transition).await {
-                Ok(()) => {
-                    ops.complete(&op_id);
-                    let _ = events.send(ServerEvent::HeadlessChanged);
+
+            // Rebuild one client at a time: tear the client down, reconverge so
+            // its replacement is created, bootstrapped and validated, and only
+            // then touch the next client. A failed replacement stops the loop,
+            // leaving the remaining clients running and untouched instead of
+            // destroying every client before proving any replacement can exist.
+            let mut rebuilt: Vec<u32> = Vec::new();
+            let mut failure: Option<String> = None;
+            for index in 1..=headless_config.client_count() {
+                let guards = match crate::headless::exclusions::lifecycle::acquire_all(&dirs) {
+                    Ok(guards) => guards,
+                    Err(e) => {
+                        failure = Some(format!("Headless lifecycle is busy or unsafe: {e}"));
+                        break;
+                    }
+                };
+                let teardown = async {
+                    crate::client::converge::remove_managed_client_container(
+                        &mgr,
+                        &dirs,
+                        &guards[(index - 1) as usize],
+                        index,
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to remove client {index}: {e}"))?;
+                    crate::headless::exclusions::destroy_private_overlay(
+                        &dirs,
+                        index,
+                        &guards[(index - 1) as usize],
+                    )
+                    .map_err(|e| {
+                        format!("Failed to retire rebuilt overlay for client {index}: {e}")
+                    })
                 }
-                Err(e) => {
-                    ops.fail(&op_id, e.to_string());
-                    let _ = events.send(ServerEvent::HeadlessChanged);
+                .await;
+                drop(guards);
+                if let Err(message) = teardown {
+                    failure = Some(message);
+                    break;
+                }
+                if let Err(e) =
+                    crate::client::converge::converge_with_converging_held(&ctx, transition.clone())
+                        .await
+                {
+                    failure = Some(format!("Client {index} rebuild failed: {e}"));
+                    break;
+                }
+                let name = crate::client::converge::client_container_name(index);
+                if !mgr.is_running(&name).await.unwrap_or(false) {
+                    failure = Some(format!("Client {index} was recreated but is not running"));
+                    break;
+                }
+                rebuilt.push(index);
+            }
+            match failure {
+                None => ops.complete(&op_id),
+                Some(message) => {
+                    let state = if rebuilt.is_empty() {
+                        "no client was rebuilt; remaining clients were left untouched".to_string()
+                    } else {
+                        format!(
+                            "clients {rebuilt:?} were rebuilt; remaining clients were left untouched"
+                        )
+                    };
+                    ops.fail(&op_id, format!("{message} ({state})"));
                 }
             }
+            let _ = events.send(ServerEvent::HeadlessChanged);
         });
 
         Ok(op_id)
@@ -1867,7 +1896,14 @@ mod lifecycle_tests {
                         assert!(f.dirs.headless_upper(2).exists());
                         assert_eq!(std::fs::read(peer_journal).unwrap(), peer_before);
                     } else {
-                        assert!(!f.dirs.headless_overlay(2).exists());
+                        // Sequential rebuild stops at the first client whose
+                        // replacement failed, so a later client's private
+                        // runtime data must survive a failed rebuild intact.
+                        assert!(
+                            f.dirs.headless_overlay(2).exists(),
+                            "a failed rebuild destroyed an untouched client's overlay"
+                        );
+                        assert_eq!(std::fs::read(peer_journal).unwrap(), peer_before);
                     }
                     assert_eq!(std::fs::metadata(peer_lock).unwrap().ino(), peer_inode);
                     assert_eq!(std::fs::metadata(lock).unwrap().ino(), lock_inode);
