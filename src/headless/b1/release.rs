@@ -899,6 +899,85 @@ mod tests {
     use crate::headless::publication::BootFence;
 
     #[test]
+    fn b1_release_manifest_rejects_escaping_aliased_and_malformed_paths() {
+        let good = ReleaseFile {
+            path: "BepInEx/plugins/Fika/Fika.Headless.dll".into(),
+            sha256: digest(b"x"),
+            size: 1,
+        };
+        // Every one of these must be rejected before any staging copy runs.
+        for path in [
+            "../escape",
+            "BepInEx/plugins/Fika/../../shadow.dll",
+            "/etc/passwd",
+            "BepInEx/plugins/Other/Other.dll",
+        ] {
+            let mut file = good.clone();
+            file.path = path.into();
+            assert!(
+                validate_manifest(&[file]).is_err(),
+                "{path} must not be an acceptable release path"
+            );
+        }
+        // Case-aliased duplicates would shadow each other once extracted.
+        let mut alias = good.clone();
+        alias.path = "bepinex/plugins/fika/fika.headless.dll".into();
+        assert!(validate_manifest(&[good.clone(), alias]).is_err());
+        assert!(validate_manifest(&[]).is_err());
+        let mut malformed_digest = good.clone();
+        malformed_digest.sha256 = "deadbeef".into();
+        assert!(validate_manifest(&[malformed_digest]).is_err());
+        assert!(validate_manifest(&[good]).is_ok());
+    }
+
+    #[test]
+    fn b1_destination_path_stays_under_the_fika_directory() {
+        let root = Path::new("/root");
+        assert_eq!(
+            destination_path(root, "BepInEx/plugins/Fika/Fika.Headless.dll").unwrap(),
+            root.join("BepInEx/plugins/Fika/Fika.Headless.dll")
+        );
+        assert!(destination_path(root, "BepInEx/plugins/Fika").is_err());
+        assert!(destination_path(root, "BepInEx/plugins/Fika/../../x").is_err());
+        assert!(destination_path(root, "BepInEx/plugins/Other/x.dll").is_err());
+    }
+
+    #[test]
+    fn b1_release_tag_rejects_shell_and_overlong_values() {
+        assert!(validate_tag("v1.2.3_build+4").is_ok());
+        assert!(validate_tag("").is_err());
+        assert!(validate_tag("bad/tag").is_err());
+        assert!(validate_tag("bad tag;rm").is_err());
+        assert!(validate_tag(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn b1_preflight_refuses_symlinked_destination_without_writing_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"victim").unwrap();
+        let target = tmp.path().join("Fika.Headless.dll");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        let file = ReleaseFile {
+            path: "BepInEx/plugins/Fika/Fika.Headless.dll".into(),
+            sha256: digest(b"new"),
+            size: 3,
+        };
+        let error = preflight_file(&target, &file, None, None, &tmp.path().join("backup"))
+            .err()
+            .expect("a symlinked destination must be refused");
+        assert!(
+            error.to_string().contains("not a private regular file"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"victim",
+            "refusal must not write through the link"
+        );
+    }
+
+    #[test]
     fn b1_fika_authorized_remount_installs_once_and_verifies_replay() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_root(tmp.path().to_owned());
