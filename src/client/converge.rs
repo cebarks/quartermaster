@@ -207,6 +207,38 @@ pub async fn remove_all_managed_containers(
     Ok(removed)
 }
 
+/// Stop and remove one managed client's container. The caller must hold that
+/// client's lifecycle guard and is expected to retire its private overlay
+/// before reconverging. A client whose container is already gone is already in
+/// the desired state, so a missing container is not an error.
+pub(crate) async fn remove_managed_client_container(
+    container_mgr: &ContainerManager,
+    dirs: &crate::dirs::QumaDirs,
+    guard: &crate::headless::exclusions::PolicyOperationGuard,
+    index: u32,
+) -> Result<()> {
+    if crate::headless::b1::read_view(dirs, index)?.is_some() {
+        bail!("B1 instances require exact guarded retirement; refusing native container cleanup");
+    }
+    guard.validate(dirs, index)?;
+    let name = client_container_name(index);
+    if container_mgr.inspect(&name).await.is_err() {
+        return Ok(());
+    }
+    if container_mgr.is_running(&name).await.unwrap_or(false) {
+        container_mgr
+            .stop(&name)
+            .await
+            .with_context(|| format!("failed to stop client {index} for rebuild"))?;
+    }
+    container_mgr
+        .remove_container(&name)
+        .await
+        .with_context(|| format!("failed to remove client {index} for rebuild"))?;
+    info!("Removed client {index} container for sequential rebuild");
+    Ok(())
+}
+
 fn validate_managed_client_names(names: &[String]) -> Result<()> {
     for name in names {
         let index = name
@@ -1068,7 +1100,6 @@ pub async fn converge(ctx: &ConvergeContext<'_>) -> Result<()> {
     Ok(())
 }
 
-#[allow(deprecated)]
 pub(crate) async fn converge_locked(
     ctx: &ConvergeContext<'_>,
     transition: Arc<crate::server_transition::TransitionGuard>,
@@ -1088,6 +1119,33 @@ pub(crate) async fn converge_locked(
     }
 
     let _guard = ConvergingGuard(ctx.converging.clone());
+    converge_inner(ctx, transition).await
+}
+
+/// Converge while the caller already holds the converging flag.
+///
+/// A sequential rebuild holds the flag across the whole operation so the
+/// supervisor cannot recreate a client in the middle of its teardown. The
+/// caller must release the flag when the operation ends.
+pub(crate) async fn converge_with_converging_held(
+    ctx: &ConvergeContext<'_>,
+    transition: Arc<crate::server_transition::TransitionGuard>,
+) -> Result<()> {
+    debug_assert!(ctx.converging.load(Ordering::Acquire));
+    transition.validate(ctx.dirs)?;
+    anyhow::ensure!(
+        !crate::headless::service::b1_retirement_pending(ctx.dirs)?,
+        "B1 retirement is pending; resume the recorded service operation before convergence"
+    );
+    converge_inner(ctx, transition).await
+}
+
+// The legacy overlay path reads the deprecated install_dir field.
+#[allow(deprecated)]
+async fn converge_inner(
+    ctx: &ConvergeContext<'_>,
+    transition: Arc<crate::server_transition::TransitionGuard>,
+) -> Result<()> {
     let policy_guards = crate::headless::exclusions::lifecycle::acquire_all(ctx.dirs)?;
     for (offset, guard) in policy_guards.iter().enumerate() {
         crate::headless::exclusions::resume_overlay_retirement(ctx.dirs, offset as u32 + 1, guard)?;
