@@ -151,11 +151,18 @@ fn validate_inspection_state(
         }
     }
     let state = info.state.as_ref().context("unknown container state")?;
-    let stopped = matches!(
-        state.status.as_ref().map(|s| s.as_ref()),
-        Some("created" | "exited")
-    ) && state.running == Some(false)
-        && state.pid == Some(0);
+    // Podman's Docker-compatible API maps an initialized container (after
+    // `podman init`, or an interrupted start) back to `created`, but records
+    // the non-zero Pid of the process it ran to initialize the container.
+    // Running=false is Podman's positive statement that nothing is running;
+    // requiring Pid 0 there would strand such a container forever, because
+    // neither adoption nor automatic recovery could accept it again.
+    let stopped = state.running == Some(false)
+        && match state.status.as_ref().map(|s| s.as_ref()) {
+            Some("created") => true,
+            Some("exited") => state.pid == Some(0),
+            _ => false,
+        };
     let running = allow_running
         && state
             .status
@@ -482,6 +489,10 @@ fn inspect_created(
             .and_then(|s| s.status.as_ref())
             .map(|s| s.as_ref())
             != Some("created")
+        // The creation proof is one-shot, before any init could have run, so
+        // the strict Pid 0 evidence still applies here even though adoption
+        // accepts Podman's post-init non-zero Pid on created containers.
+        || info.state.as_ref().and_then(|s| s.pid) != Some(0)
     {
         bail!("owned creation identity/state changed");
     }
@@ -2422,6 +2433,24 @@ mod tests {
             super::validate_inspection(&info, &dirs, 1).unwrap();
             assert!(!merge.exists());
         }
+    }
+
+    #[test]
+    fn podman_initialized_container_is_stopped_only_with_positive_evidence() {
+        // Podman's Docker-compatible API reports a container it initialized as
+        // `created` with the non-zero Pid of the init process it ran. Refusing
+        // that shape strands the client forever, so Running=false admits it —
+        // but only while Podman positively says nothing is running.
+        let (_tmp, dirs, mut info) = fixture();
+        info.state.as_mut().unwrap().status =
+            Some(serde_json::from_value(json!("created")).unwrap());
+        info.state.as_mut().unwrap().pid = Some(1357);
+        super::validate_inspection(&info, &dirs, 1).unwrap();
+        info.state.as_mut().unwrap().running = Some(true);
+        assert!(
+            super::validate_inspection(&info, &dirs, 1).is_err(),
+            "a created payload claiming to run must be rejected"
+        );
     }
 
     #[test]
