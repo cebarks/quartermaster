@@ -434,6 +434,21 @@ impl BackupConfig {
     }
 }
 
+/// One server-authoritative config path. `path` is a client-relative
+/// `BepInEx/config/<file>.cfg`; `policy` is `"enforced"` (silent overwrite on
+/// clients) or `"optional"` (consent + opt-out semantics).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigSyncEntry {
+    pub path: String,
+
+    #[serde(default = "default_config_sync_policy")]
+    pub policy: String,
+}
+
+fn default_config_sync_policy() -> String {
+    "enforced".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConvoyConfig {
     #[serde(default = "default_true")]
@@ -444,18 +459,62 @@ pub struct ConvoyConfig {
 
     #[serde(default = "default_convoy_store_bytes")]
     pub max_store_bytes: u64,
+
+    /// Server-authoritative mod configs advertised to clients (see
+    /// `convoy::manifest::CatalogConfig`). Empty by default: no config file is
+    /// ever synced unless the admin declares it here.
+    #[serde(default)]
+    pub configs: Vec<ConfigSyncEntry>,
 }
 
 fn default_convoy_store_bytes() -> u64 {
     68_719_476_736
 }
 
+impl ConvoyConfig {
+    /// Reject malformed config-sync declarations at load time so a typo cannot
+    /// silently advertise an unsafe path or an unknown tier to clients.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &self.configs {
+            let parts: Vec<&str> = entry.path.split('/').collect();
+            let filename_ok = parts.last().is_some_and(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("cfg"))
+                    && !name.contains(['\\', ':', '*', '?', '"', '<', '>', '|', ' '])
+            });
+            let valid = parts.len() == 3
+                && parts[0].eq_ignore_ascii_case("BepInEx")
+                && parts[1].eq_ignore_ascii_case("config")
+                && filename_ok;
+            anyhow::ensure!(
+                valid,
+                "invalid convoy config-sync path {:?}: expected BepInEx/config/<name>.cfg",
+                entry.path
+            );
+            anyhow::ensure!(
+                matches!(entry.policy.as_str(), "enforced" | "optional"),
+                "invalid convoy config-sync policy {:?} for {:?}: expected \"enforced\" or \"optional\"",
+                entry.policy,
+                entry.path
+            );
+            anyhow::ensure!(
+                seen.insert(entry.path.to_lowercase()),
+                "duplicate convoy config-sync path {:?}",
+                entry.path
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for ConvoyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            exclusions: Vec::new(),
+            exclusions: Vec::default(),
             max_store_bytes: default_convoy_store_bytes(),
+            configs: Vec::default(),
         }
     }
 }
@@ -1199,6 +1258,11 @@ impl Config {
         }
         if save_needed {
             config.save(path)?;
+        }
+        if let Some(convoy) = &config.convoy {
+            convoy
+                .validate()
+                .context("invalid [convoy] config-sync section")?;
         }
         Ok(config)
     }

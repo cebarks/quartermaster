@@ -163,6 +163,7 @@ impl CatalogInput {
             groups,
             mods,
             file_keys(&self.tracked_files),
+            self.config_fingerprint,
         ))?))
     }
 
@@ -244,7 +245,14 @@ impl Receipt {
             .into_iter()
             .flat_map(|g| g.mods)
             .flat_map(|m| m.files.into_iter().chain(m.bundles))
-            .map(|asset| asset.xxh3_128))
+            .map(|asset| asset.xxh3_128)
+            .chain(
+                receipt
+                    .manifest
+                    .configs
+                    .into_iter()
+                    .map(|config| config.xxh3_128),
+            ))
     }
 
     pub(super) fn encode(
@@ -292,13 +300,29 @@ impl Receipt {
         }
         let mut objects = BTreeMap::new();
         let mut total = 0u64;
+        // Configs ride the same object machinery as mod assets; project them to
+        // AssetEntry so the exact restore verifies (and pins) their objects.
+        let config_assets: Vec<manifest::AssetEntry> = if exact {
+            manifest
+                .configs
+                .iter()
+                .map(|config| manifest::AssetEntry {
+                    path: config.path.clone(),
+                    length: config.length,
+                    xxh3_128: config.xxh3_128.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let assets: Box<dyn Iterator<Item = &manifest::AssetEntry>> = if exact {
             Box::new(
                 manifest
                     .groups
                     .iter()
                     .flat_map(|group| &group.mods)
-                    .flat_map(|m| m.files.iter().chain(&m.bundles)),
+                    .flat_map(|m| m.files.iter().chain(&m.bundles))
+                    .chain(&config_assets),
             )
         } else {
             Box::new(

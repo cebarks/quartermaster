@@ -31,6 +31,34 @@ pub struct CatalogInput {
     files: BTreeMap<i64, Vec<InstalledFile>>,
     tracked_files: Vec<InstalledFile>,
     exclusions: Vec<String>,
+    configs: Vec<crate::config::ConfigSyncEntry>,
+    config_fingerprint: u64,
+}
+
+/// Content fingerprint of the declared server-authoritative configs
+/// (path, policy, and source bytes or absence). Folded into the publisher memo
+/// and the receipt key so a config edit invalidates the generation even when
+/// no database row moved.
+pub(super) fn config_fingerprint(dirs: &QumaDirs, policy: &ConvoyConfig) -> Result<u64> {
+    if policy.configs.is_empty() {
+        return Ok(0);
+    }
+    use std::io::Read;
+    let layers = LayeredFiles::open(dirs)?;
+    let mut entries = Vec::new();
+    for entry in &policy.configs {
+        let bytes = match layers.read_exact_source(Path::new(&entry.path), true)? {
+            Some((_, mut file)) => {
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        entries.push((&entry.path, &entry.policy, bytes));
+    }
+    entries.sort_by_key(|(path, policy, _)| (*path, *policy));
+    Ok(xxhash_rust::xxh3::xxh3_64(&serde_json::to_vec(&entries)?))
 }
 
 impl CatalogInput {
@@ -75,6 +103,8 @@ impl CatalogInput {
                 files,
                 tracked_files,
                 exclusions: config.exclusions.clone(),
+                configs: config.configs.clone(),
+                config_fingerprint: 0,
             })
         })?)
     }
@@ -278,6 +308,23 @@ fn build_candidate(
     )?);
     exclusions.sort_unstable();
     exclusions.dedup();
+    let mut configs = Vec::new();
+    for entry in &input.configs {
+        let path = entry.path.clone();
+        let staged = witnesses
+            .observe(&layers, Path::new(&path), true, |source| {
+                pending.stage(path.clone(), source, (None, None))
+            })
+            .with_context(|| format!("cannot verify server config {path}"))?
+            .with_context(|| format!("missing server config source {path}"))?;
+        configs.push(manifest::CatalogConfig {
+            path: staged.path,
+            length: staged.length,
+            xxh3_128: staged.xxh3_128,
+            policy: entry.policy.clone(),
+        });
+    }
+    configs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut manifest = CatalogManifest {
         protocol: 3,
         generation: String::new(),
@@ -285,6 +332,7 @@ fn build_candidate(
         quartermaster_version: env!("QUMA_VERSION").to_owned(),
         groups,
         exclusions,
+        configs,
     };
     manifest.seal(runtime)?;
     let json = serde_json::to_vec(&manifest)?.into();

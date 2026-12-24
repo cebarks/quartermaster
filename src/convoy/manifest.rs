@@ -12,6 +12,21 @@ pub struct CatalogManifest {
     pub quartermaster_version: String,
     pub groups: Vec<CatalogGroup>,
     pub exclusions: Vec<String>,
+    /// Server-authoritative mod configs (additive in protocol 3; absent in
+    /// previously persisted receipts decode as empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<CatalogConfig>,
+}
+
+/// A single server-authoritative config file advertised to clients.
+/// `policy` is `"enforced"` (client edits are silently overwritten) or
+/// `"optional"` (client consent and opt-out apply).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogConfig {
+    pub path: String,
+    pub length: u64,
+    pub xxh3_128: String,
+    pub policy: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +150,50 @@ impl CatalogManifest {
                 }
             }
         }
+        let mut config_paths = BTreeSet::new();
+        for entry in &self.configs {
+            let parts: Vec<&str> = entry.path.split('/').collect();
+            ensure!(
+                parts.len() == 3
+                    && parts[0].eq_ignore_ascii_case("BepInEx")
+                    && parts[1].eq_ignore_ascii_case("config")
+                    && parts[2].rsplit_once('.').is_some_and(
+                        |(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("cfg")
+                    )
+                    && portable_path(&entry.path),
+                "unsafe Convoy config path {:?}",
+                entry.path
+            );
+            ensure!(
+                matches!(entry.policy.as_str(), "enforced" | "optional"),
+                "invalid Convoy config policy {:?} for {}",
+                entry.policy,
+                entry.path
+            );
+            ensure!(
+                config_paths.insert(entry.path.to_lowercase()),
+                "duplicate Convoy config path: {}",
+                entry.path
+            );
+            ensure!(
+                entry.length <= i64::MAX as u64 && lower_hex(&entry.xxh3_128, 32),
+                "invalid Convoy object identity"
+            );
+            if let Some(length) = digests.insert(&entry.xxh3_128, entry.length) {
+                ensure!(length == entry.length, "conflicting Convoy object lengths");
+            }
+            for part in entry
+                .path
+                .match_indices('/')
+                .map(|(i, _)| &entry.path[..i])
+                .chain(std::iter::once(entry.path.as_str()))
+            {
+                let value = (part, None);
+                if let Some(old) = paths.insert(part.to_lowercase(), value) {
+                    ensure!(old == value, "Convoy path alias or collision: {part}");
+                }
+            }
+        }
         self.generation = format!("{:032x}", xxh3_128(&serde_json::to_vec(self)?));
         Ok(())
     }
@@ -167,6 +226,100 @@ mod tests {
         assert!(
             manifest.seal("SPT_Runtime").is_err(),
             "conflicting lengths must be rejected before selection"
+        );
+    }
+
+    fn manifest_with_configs(configs: serde_json::Value) -> CatalogManifest {
+        serde_json::from_value(serde_json::json!({
+            "protocol": 3, "generation": "", "spt_version": "test", "quartermaster_version": "test",
+            "groups": [{"slug": "default", "name": "Default", "tier": "required", "mods": [{
+                "id": 1, "forge_id": null, "guid": null, "name": "A", "version": "1", "bundles": [],
+                "files": [{"path": "BepInEx/plugins/a.dll", "length": 3,
+                    "xxh3_128": "06b05ab6733a618578af5f94892f3950"}]}]}],
+            "exclusions": [], "configs": configs
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn valid_configs_seal_and_content_changes_rotate_generation() {
+        let mut manifest = manifest_with_configs(serde_json::json!([
+            {"path": "BepInEx/config/Mod.cfg", "length": 3,
+                "xxh3_128": "06b05ab6733a618578af5f94892f3950", "policy": "enforced"}
+        ]));
+        assert!(manifest.seal("SPT_Runtime").is_ok());
+        let generation = manifest.generation.clone();
+        // A real content edit moves both bytes and digest; changing length alone
+        // would trip the digest/length consistency validator, not the generation.
+        manifest.configs[0].length = 4;
+        manifest.configs[0].xxh3_128 = "16b05ab6733a618578af5f94892f3950".to_owned();
+        assert!(manifest.seal("SPT_Runtime").is_ok());
+        assert_ne!(
+            generation, manifest.generation,
+            "config edits must rotate the generation"
+        );
+    }
+
+    #[test]
+    fn configs_reject_unsafe_paths_policies_and_collisions() {
+        for bad in [
+            // traversal and namespace escapes
+            serde_json::json!([{"path": "BepInEx/config/../evil.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "enforced"}]),
+            serde_json::json!([{"path": "BepInEx/plugins/Mod.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "enforced"}]),
+            serde_json::json!([{"path": "BepInEx/config/Convoy/state.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "enforced"}]),
+            // non-cfg payload masquerading as a config
+            serde_json::json!([{"path": "BepInEx/config/payload.dll", "length": 1, "xxh3_128": "0".repeat(32), "policy": "enforced"}]),
+            // unknown tier
+            serde_json::json!([{"path": "BepInEx/config/Mod.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "suggested"}]),
+            // duplicate path
+            serde_json::json!([
+                {"path": "BepInEx/config/Mod.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "enforced"},
+                {"path": "bepinex/config/mod.cfg", "length": 1, "xxh3_128": "0".repeat(32), "policy": "optional"}]),
+        ] {
+            let label = bad.to_string();
+            let mut manifest = manifest_with_configs(bad);
+            assert!(
+                manifest.seal("SPT_Runtime").is_err(),
+                "must reject: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_path_colliding_with_mod_file_is_rejected() {
+        // A mod may legitimately ship BepInEx/config/Mod.cfg; a config entry
+        // for the same path must collide in the shared path map, not shadow it.
+        let mut manifest: CatalogManifest = serde_json::from_value(serde_json::json!({
+            "protocol": 3, "generation": "", "spt_version": "test", "quartermaster_version": "test",
+            "groups": [{"slug": "default", "name": "Default", "tier": "required", "mods": [{
+                "id": 1, "forge_id": null, "guid": null, "name": "A", "version": "1", "bundles": [],
+                "files": [{"path": "BepInEx/config/Mod.cfg", "length": 3,
+                    "xxh3_128": "06b05ab6733a618578af5f94892f3950"}]}]}],
+            "exclusions": [],
+            "configs": [{"path": "BepInEx/config/Mod.cfg", "length": 3,
+                "xxh3_128": "06b05ab6733a618578af5f94892f3950", "policy": "enforced"}]
+        }))
+        .unwrap();
+        let error = manifest
+            .seal("SPT_Runtime")
+            .err()
+            .expect("file node vs config node must collide");
+        assert!(
+            error.to_string().contains("alias or collision"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn manifest_without_configs_key_decodes_as_empty() {
+        let manifest: CatalogManifest = serde_json::from_value(serde_json::json!({
+            "protocol": 3, "generation": "", "spt_version": "test", "quartermaster_version": "test",
+            "groups": [], "exclusions": []
+        }))
+        .unwrap();
+        assert!(
+            manifest.configs.is_empty(),
+            "persisted receipts predate the configs key"
         );
     }
 }
