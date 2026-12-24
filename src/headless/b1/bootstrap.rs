@@ -523,7 +523,69 @@ async fn start_playable(
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, Attempt};
+    use super::{advance, patch_config, Attempt, Context, View};
+
+    #[test]
+    fn patch_config_refuses_mounted_or_starting_clients() {
+        // A physical config edit must never be attempted through a live merged
+        // view: the write would land on the mount instead of the durable
+        // upper. The refusal precondition is the only guard, so pin it.
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::QumaDirs::from_root(temp.path().to_owned());
+        std::fs::create_dir_all(&dirs.root).unwrap();
+        let db = parking_lot::Mutex::new(crate::db::Database::open(&dirs.db_path()).unwrap());
+        let manager = crate::container::ContainerManager::new(1).unwrap();
+        let spt = crate::spt::server::SptClient::new("127.0.0.1", 1).unwrap();
+        let config = crate::config::Config::default();
+        let ctx = Context {
+            dirs: &dirs,
+            manager: &manager,
+            db: &db,
+            spt: &spt,
+            config: &config,
+        };
+        let mut attempt = Attempt {
+            id: "attempt".into(),
+            phase: "created".into(),
+        };
+
+        let mut starting = View::new(1);
+        starting.start_id = Some("attempt".into());
+        let error = patch_config(ctx, &mut starting, &mut attempt, Some(b"x"))
+            .err()
+            .expect("a starting client must not be patched");
+        assert!(error.to_string().contains("cannot patch"), "{error}");
+        assert_eq!(
+            attempt.phase, "created",
+            "refusal must not advance the attempt"
+        );
+        assert!(
+            starting
+                .private
+                .get("patch_intent")
+                .is_none_or(serde_json::Value::is_null),
+            "refusal must not record a patch intent"
+        );
+
+        let mut mounted = View::new(1);
+        mounted.mount = Some(crate::headless::b1::mount::Mount::synthetic(
+            "gen".into(),
+            "nonce".into(),
+            dirs.root.join("target"),
+            dirs.root.join("upper"),
+            dirs.root.join("work"),
+            vec![dirs.root.join("lower")],
+            1,
+        ));
+        let error = patch_config(ctx, &mut mounted, &mut attempt, Some(b"x"))
+            .err()
+            .expect("a mounted client must not be patched");
+        assert!(error.to_string().contains("cannot patch"), "{error}");
+        assert_eq!(
+            attempt.phase, "created",
+            "refusal must not advance the attempt"
+        );
+    }
 
     #[test]
     fn b1_boot_phases_reject_replay_and_out_of_order_advance() {
