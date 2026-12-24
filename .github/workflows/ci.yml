@@ -118,13 +118,17 @@ jobs:
       - name: SQLite maintenance guardrails
         timeout-minutes: 2
         run: python3 -m unittest discover -s scripts -p 'test_sqlite_backup_lifetime.py' -v
-      # TODO(debt): Restore these three hosted namespace cases after #407 qualifies
-      # an isolated runner. Keep them active locally; do not weaken their assertions.
-      - run: |
-          cargo test -- --exact \
-            --skip headless::exclusions::native_tests::native_created_preparation_refusal_rolls_back_original_before_cleanup \
-            --skip headless::exclusions::native_tests::native_never_started_creation_prepares_without_boot_or_relaxed_existing_inspection \
-            --skip headless::exclusions::native_tests::native_owned::namespace_kernel_proof_controls
+      # #407: GitHub-hosted runners restrict unprivileged user namespaces via
+      # AppArmor (both kernel.apparmor_restrict_unprivileged_userns settings
+      # are 1 on the hosted image), which is what made the three native
+      # namespace cases fail at `unshare` — see the diagnostic evidence on the
+      # issue. Lift the restriction on this single-job ephemeral runner so the
+      # genuine cases run unfiltered with their original assertions.
+      - name: Allow unprivileged user namespaces for native namespace cases
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+      - run: cargo test
 
   audit:
     name: Security Audit
