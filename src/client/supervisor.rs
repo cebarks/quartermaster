@@ -1075,7 +1075,11 @@ fn classify_container_state(state: Option<&bollard::models::ContainerState>) -> 
         return ContainerStatus::Unknown;
     }
     match (s.status.as_ref().map(|v| v.as_ref()), s.running, s.pid) {
-        (Some("created" | "exited"), Some(false), Some(0)) => ContainerStatus::Stopped,
+        // Podman reports a container it has initialized (manual `podman init`
+        // or an interrupted start) as `created` with the non-zero Pid of the
+        // init process; Running=false is the positive stopped evidence.
+        (Some("created"), Some(false), _) => ContainerStatus::Stopped,
+        (Some("exited"), Some(false), Some(0)) => ContainerStatus::Stopped,
         (Some("running"), Some(true), Some(pid)) if pid > 0 => ContainerStatus::Running,
         _ => ContainerStatus::Unknown,
     }
@@ -1115,6 +1119,32 @@ mod startup_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn podman_initialized_container_classifies_as_stopped() {
+        // Podman maps an initialized container to `created` with the non-zero
+        // Pid of its init process; the supervisor must see it as Stopped so
+        // automatic recovery can prepare and start it instead of deferring
+        // forever.
+        let state = |json: serde_json::Value| {
+            serde_json::from_value::<bollard::models::ContainerState>(json).unwrap()
+        };
+        assert_eq!(
+            super::classify_container_state(Some(&state(serde_json::json!({
+                "Status": "created", "Running": false, "Paused": false,
+                "Restarting": false, "Pid": 1357
+            })))),
+            crate::client::ContainerStatus::Stopped
+        );
+        assert_eq!(
+            super::classify_container_state(Some(&state(serde_json::json!({
+                "Status": "created", "Running": true, "Paused": false,
+                "Restarting": false, "Pid": 1357
+            })))),
+            crate::client::ContainerStatus::Unknown,
+            "positive stopped evidence is still required"
+        );
+    }
+
     #[test]
     fn ready_memory_restart_uses_explicit_installation_not_external_config_root() {
         for case in ["memory", "memory-invalid", "memory-raid", "memory-manual"] {
