@@ -1989,6 +1989,61 @@ pub(crate) fn client_create_options(
     })
 }
 
+/// Bounded startup-log evidence attached to a first-boot failure: the
+/// container is removed before the operator ever sees the error, so these
+/// bytes are the only surviving trace of why the boot failed.
+const STARTUP_LOG_MAX_BYTES: usize = 8192;
+const STARTUP_LOG_MAX_LINES: usize = 100;
+const STARTUP_LOG_CAPTURE_TIMEOUT_SECS: u64 = 5;
+
+/// Bound and mask startup output so a crash reason survives without leaking
+/// credentials or flooding the operation log.
+fn redact_startup_logs(text: &str) -> String {
+    text.lines()
+        .take(STARTUP_LOG_MAX_LINES)
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "password",
+                "secret",
+                "token",
+                "api_key",
+                "apikey",
+                "authorization",
+                "environment",
+                "server_url=",
+            ]
+            .iter()
+            .any(|key| lower.contains(key))
+            {
+                "[redacted sensitive startup log line]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn startup_diagnostics(container_mgr: &ContainerManager, name: &str) -> Result<String> {
+    use futures_util::StreamExt;
+    let mut stream = container_mgr.log_stream(name, STARTUP_LOG_MAX_LINES, false);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let message = match chunk? {
+            bollard::container::LogOutput::StdOut { message }
+            | bollard::container::LogOutput::StdErr { message } => message,
+            _ => continue,
+        };
+        let remaining = STARTUP_LOG_MAX_BYTES - bytes.len();
+        bytes.extend_from_slice(&message[..message.len().min(remaining)]);
+        if bytes.len() == STARTUP_LOG_MAX_BYTES {
+            break;
+        }
+    }
+    Ok(redact_startup_logs(&String::from_utf8_lossy(&bytes)))
+}
+
 async fn create_client_container(
     ctx: &ConvergeContext<'_>,
     index: u32,
@@ -2102,10 +2157,37 @@ async fn create_client_container(
                 container_mgr.stop(&name).await?;
             }
             Err(e) => {
+                // The container is removed before the operator ever sees this
+                // error, so bounded startup logs are the only surviving
+                // evidence of why first boot failed.
+                let e = match tokio::time::timeout(
+                    std::time::Duration::from_secs(STARTUP_LOG_CAPTURE_TIMEOUT_SECS),
+                    startup_diagnostics(container_mgr, &name),
+                )
+                .await
+                {
+                    Ok(Ok(logs)) if !logs.is_empty() => {
+                        e.context(format!("bounded first-boot startup logs:\n{logs}"))
+                    }
+                    Ok(Ok(_)) => e,
+                    Ok(Err(capture)) => {
+                        warn!(client = index, err = %capture, "failed to capture first-boot startup logs");
+                        e
+                    }
+                    Err(_) => {
+                        warn!(client = index, "first-boot startup log capture timed out");
+                        e
+                    }
+                };
                 // Stop and remove the container so re-convergence will
                 // recreate it rather than finding a stale unpatched container.
+                // A failed cleanup must not look like a clean retry.
                 let _ = container_mgr.stop(&name).await;
-                let _ = container_mgr.remove_container(&name).await;
+                if let Err(cleanup) = container_mgr.remove_container(&name).await {
+                    return Err(e.context(format!(
+                        "first-boot cleanup failed; stale container retained; resolve before retrying: {cleanup:#}"
+                    )));
+                }
                 return Err(e);
             }
         }
@@ -2154,6 +2236,25 @@ async fn create_client_container(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    #[test]
+    fn redact_startup_logs_bounds_and_masks_sensitive_lines() {
+        let text = format!(
+            "boot ok\nPassword = hunter2\nx-token: abc\nServer_url=https://x\n{}",
+            "filler line\n".repeat(150)
+        );
+        let redacted = super::redact_startup_logs(&text);
+        assert!(redacted.contains("boot ok"));
+        assert!(!redacted.contains("hunter2"), "password line leaked");
+        assert!(!redacted.contains("abc"), "token line leaked");
+        assert!(!redacted.contains("https://x"), "server_url line leaked");
+        assert!(redacted.contains("[redacted sensitive startup log line]"));
+        assert_eq!(
+            redacted.lines().count(),
+            super::STARTUP_LOG_MAX_LINES,
+            "capture must be bounded to the line cap"
+        );
+    }
+
     #[tokio::test]
     async fn b1_scale_up_verifies_local_release_before_spt_start() {
         use std::sync::{
