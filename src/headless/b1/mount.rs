@@ -14,6 +14,8 @@ use super::*;
 use crate::overlay::require_no_mounts;
 
 #[cfg(test)]
+mod real_fuse_tests;
+#[cfg(test)]
 mod synthetic;
 #[cfg(test)]
 mod tests;
