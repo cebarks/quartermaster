@@ -51,7 +51,7 @@ pub(crate) struct Mount {
 
 #[cfg(test)]
 impl Mount {
-    fn synthetic(
+    pub(crate) fn synthetic(
         generation: String,
         nonce: String,
         target: PathBuf,
