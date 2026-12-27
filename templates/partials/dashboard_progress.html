@@ -1,0 +1,13 @@
+<section class="card" aria-labelledby="my-progress-heading">
+    <h2 id="my-progress-heading">My progress</h2>
+    <p><a href="/quma/profiles/{{ user.username }}">My profile</a>
+    {% if linked_profile %} · SPT profile linked{% else %} · No SPT profile linked to this account.{% endif %}</p>
+    <h3>My latest raid</h3>
+    {% if let Some(raid) = latest_raid %}
+    <p><a href="/quma/raids/{{ raid.id }}">{{ raid.map }} · {{ raid.started_at }}</a>
+        {% if let Some(status) = raid.exit_status %} · {{ status }}{% else %} · In progress{% endif %}</p>
+    {% else %}
+    <p class="text-muted">No raids recorded yet.</p>
+    {% endif %}
+    <a href="/quma/profiles/{{ user.username }}/raids">My raid history</a>
+</section>

@@ -1,7 +1,7 @@
 mod common;
 #[path = "common/queue_inspection.rs"]
 mod queue_inspection;
-use actix_web::http::StatusCode;
+use actix_web::{dev::ServiceResponse, http::StatusCode, test::TestRequest};
 use common::TestAppBuilder;
 use spt_quartermaster::{
     db::{
@@ -44,6 +44,28 @@ fn stage(app: &common::TestApp) -> (i64, String) {
     (id, review(&db, ReviewScope::Protected).unwrap().digest)
 }
 
+async fn native_apply(app: &mut common::TestApp, form: &str) -> ServiceResponse {
+    app.send_authenticated(
+        TestRequest::post()
+            .uri("/quma/queue/apply")
+            .insert_header(("accept", "text/html,application/xhtml+xml,*/*;q=0.8"))
+            .insert_header(("content-type", "application/x-www-form-urlencoded"))
+            .set_payload(form.to_owned()),
+    )
+    .await
+}
+
+async fn assert_fresh_review_path(response: ServiceResponse) {
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    assert!(
+        html.contains("href=\"/quma/mods?tab=staged\"") && html.contains("Review staged changes"),
+        "the native refusal should link to a fresh review"
+    );
+    assert!(html.contains("<h1>Apply was not accepted</h1>"));
+    assert!(!html.contains("action=\"/quma/queue/apply\"") && !html.contains("name=\"digest\""));
+}
+
 #[test]
 fn reviewed_queue_web_rejects_unverified_stop() {
     queue_inspection::inspected("reviewed_queue_web_rejects_unverified_stop", || {
@@ -58,13 +80,15 @@ fn reviewed_queue_web_rejects_unverified_stop() {
                 let (_, digest) = stage(&app);
                 app.login_as("manager", "pass").await;
                 let csrf = app.csrf_token_from("/quma/api/queue/content").await;
-                let response = app
-                    .post_form(
-                        "/quma/queue/apply",
-                        &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
-                    )
-                    .await;
-                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let archive = app.dirs().root.join("update.zip");
+                let bytes = std::fs::read(&archive).unwrap();
+                let response = native_apply(
+                    &mut app,
+                    &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
+                )
+                .await;
+                assert_fresh_review_path(response).await;
+                assert_eq!(std::fs::read(archive).unwrap(), bytes);
                 assert_eq!(
                     app.db
                         .lock()
@@ -247,6 +271,64 @@ async fn reviewed_queue_unstage_claim_is_conflict() {
 }
 
 #[test]
+fn reviewed_apply_keeps_logout_valid_across_overlapping_review_gets() {
+    queue_inspection::inspected(
+        "reviewed_apply_keeps_logout_valid_across_overlapping_review_gets",
+        || {
+            actix_web::rt::System::new().block_on(async {
+                let mut app = TestAppBuilder::new()
+                    .with_user("manager", "pass", "admin")
+                    .with_mod(42, "private reviewed fixture", "1.0")
+                    .with_managed_container("stopped")
+                    .build()
+                    .await;
+                let (_, digest) = stage(&app);
+                app.login_as("manager", "pass").await;
+                let csrf = app.csrf_token_from("/quma/api/queue/content").await;
+                let applied = native_apply(
+                    &mut app,
+                    &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
+                )
+                .await;
+                assert_eq!(applied.status(), StatusCode::SEE_OTHER);
+                let session_after_post = applied
+                    .response()
+                    .cookies()
+                    .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                assert!(!session_after_post.is_empty());
+                let page = app.get("/quma/mods?tab=staged").await;
+                let html =
+                    String::from_utf8(actix_web::test::read_body(page).await.to_vec()).unwrap();
+                let sidebar = html.split("id=\"sidebar-logout-csrf\"").nth(1).unwrap();
+                let logout_token = common::extract_csrf_token(sidebar).unwrap();
+
+                // Model the SSE-triggered refresh finishing after the redirected document.
+                // Both GETs started with the same session state returned by Apply.
+                let refresh = app
+                    .send_raw(
+                        TestRequest::get()
+                            .uri("/quma/api/queue/content")
+                            .insert_header(("cookie", session_after_post))
+                            .to_request(),
+                    )
+                    .await;
+                assert_eq!(refresh.status(), StatusCode::OK);
+                let logout = app
+                    .post_form("/quma/logout", &format!("csrf_token={logout_token}"))
+                    .await;
+                assert_eq!(
+                    logout.status(),
+                    StatusCode::SEE_OTHER,
+                    "a parallel review refresh must not replace the redirect's token"
+                );
+            });
+        },
+    );
+}
+
+#[test]
 fn reviewed_queue_web_confirmation() {
     queue_inspection::inspected("reviewed_queue_web_confirmation", || {
         actix_web::rt::System::new().block_on(async {
@@ -270,10 +352,11 @@ fn reviewed_queue_web_confirmation() {
                 let response = app.get("/quma/api/queue/content").await;
                 let html =
                     String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
-                assert!(
-                    html.contains("name=\"digest\""),
-                    "no real confirmation form: {html}"
-                );
+                assert_eq!(html.matches("action=\"/quma/queue/apply\"").count(), 1);
+                assert!(html.contains("id=\"apply-protected\" data-review-confirm"));
+                assert!(html.contains("name=\"scope\" value=\"protected\""));
+                assert!(html.contains(&format!("name=\"digest\" value=\"{digest}\"")));
+                assert!(html.contains("Apply only this reviewed scope?"));
                 for data in [
                     format!("scope=protected&digest={digest}"),
                     format!("csrf_token=bad&scope=protected&digest={digest}"),
@@ -287,20 +370,27 @@ fn reviewed_queue_web_confirmation() {
                     format!("csrf_token={csrf}"),
                     format!("csrf_token={csrf}&scope=bad&digest={digest}"),
                     format!("csrf_token={csrf}&scope=protected&digest=stale"),
+                    format!(
+                        "csrf_token={csrf}&scope=protected&digest={}",
+                        "0".repeat(64)
+                    ),
                 ] {
-                    assert_eq!(
-                        app.post_form("/quma/queue/apply", &data).await.status(),
-                        StatusCode::CONFLICT
-                    );
+                    let response = native_apply(&mut app, &data).await;
+                    assert_fresh_review_path(response).await;
                 }
+                let api = app
+                    .post_form("/quma/queue/apply", &format!("csrf_token={csrf}"))
+                    .await;
+                assert_eq!(api.status(), StatusCode::CONFLICT);
+                assert_eq!(
+                    actix_web::test::read_body(api).await,
+                    "Missing or invalid review scope. Refresh and confirm again."
+                );
                 let form = format!("csrf_token={csrf}&scope=protected&digest={digest}");
                 let guard = spt_quartermaster::server_transition::acquire(app.dirs())
                     .await
                     .unwrap();
-                assert_eq!(
-                    app.post_form("/quma/queue/apply", &form).await.status(),
-                    StatusCode::CONFLICT
-                );
+                assert_fresh_review_path(native_apply(&mut app, &form).await).await;
                 drop(guard);
                 assert_eq!(
                     app.db
@@ -331,12 +421,23 @@ fn reviewed_queue_web_confirmation() {
                         StatusCode::SEE_OTHER
                     }
                 );
-                if htmx {
-                    assert_eq!(
-                        response.headers().get("HX-Redirect").unwrap(),
-                        "/quma/mods#queue"
-                    );
-                }
+                let destination = response
+                    .headers()
+                    .get(if htmx { "HX-Redirect" } else { "Location" })
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert_eq!(
+                    destination, "/quma/mods?tab=staged",
+                    "a legacy fragment would consume the flash before Staged Changes renders"
+                );
+                let reviewed = app.get(destination).await;
+                let html =
+                    String::from_utf8(actix_web::test::read_body(reviewed).await.to_vec()).unwrap();
+                assert!(
+                    html.contains("id=\"staged-review\"")
+                        && html.contains("1 applied, 0 failed, 0 blocked, 0 uncertain")
+                );
                 assert_eq!(
                     app.db
                         .lock()

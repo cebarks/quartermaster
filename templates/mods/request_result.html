@@ -2,6 +2,8 @@
 {% block title %}Request results — Quartermaster{% endblock %}
 {% block flash %}{% endblock %}
 {% block content %}
+<script src="/quma/assets/forge-selection.js" defer></script>
+<script src="/quma/assets/request-navigation.js" defer></script>
 <h1>Request results</h1>
 <p><a href="/quma/mods#requests">Back to Mods → Requests</a></p>
 <div id="mods-tab-content">{{ requests_html|safe }}</div>

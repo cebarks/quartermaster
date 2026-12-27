@@ -498,6 +498,98 @@ fn restore_exclusion_pending_update_is_not_recovery() {
     });
 }
 
+#[actix_web::test]
+async fn restore_hold_blocks_legacy_migration_even_with_confirmation() {
+    use std::process::{Command, Stdio};
+
+    let (app, _) = fixture(false).await;
+    let marker = app.dirs().root.join(".quma-restore-recovery.json");
+    std::fs::write(&marker, b"fixture inventory").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quma"))
+        .arg("--quma-dir")
+        .arg(&app.dirs().root)
+        .args(["migrate"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"y\n");
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "migrate accepted while an interrupted Restore still owns the installation"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Restore recovery required"));
+    assert!(!app.dirs().root.join("spt-server").exists());
+    assert_eq!(std::fs::read(marker).unwrap(), b"fixture inventory");
+    assert_eq!(payload(&app), b"changed");
+}
+
+#[test]
+fn interrupted_restore_lifecycle_blocks_confirmed_apply_and_restore_but_allows_stop() {
+    inspection::inspected(
+        "interrupted_restore_lifecycle_blocks_confirmed_apply_and_restore_but_allows_stop",
+        || {
+            actix_web::rt::System::new().block_on(async {
+                let (mut app, backup) = fixture(false).await;
+                app.login_as("admin", "password123").await;
+                let digest = stage(&app, false);
+                let before = evidence(&app);
+                let marker = app.dirs().root.join(".quma-restore-recovery.json");
+                let incomplete = b"{unreadable recovery inventory";
+                std::fs::write(&marker, incomplete).unwrap();
+
+                let csrf = app.csrf_token_from("/quma/api/queue/content").await;
+                let response = app
+                    .post_form(
+                        "/quma/queue/apply",
+                        &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = actix_web::test::read_body(response).await;
+                assert!(String::from_utf8_lossy(&body).contains("Restore recovery"));
+                let guard = TransitionGuard::try_acquire(app.dirs()).unwrap_err();
+                assert!(format!("{guard:#}").contains(".quma-restore-recovery.json"));
+                let csrf = app.csrf_token_from("/quma/admin/backups").await;
+                let response = app
+                    .post_form(
+                        &format!("/quma/backups/{backup}/restore"),
+                        &format!("csrf_token={csrf}"),
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body = actix_web::test::read_body(response).await;
+                assert!(String::from_utf8_lossy(&body).contains("Restore recovery required"));
+
+                let csrf = app.csrf_token_from("/quma/").await;
+                let response = app
+                    .post_form("/quma/server/stop", &format!("csrf_token={csrf}"))
+                    .await;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let dashboard = app.get("/quma/").await;
+                assert!(dashboard.status().is_success());
+                let body = actix_web::test::read_body(dashboard).await;
+                assert!(String::from_utf8_lossy(&body).contains("Server stopped"));
+                assert_eq!(std::fs::read(&marker).unwrap(), incomplete);
+                assert_eq!(evidence(&app), before);
+                if let Some(path) = std::env::var_os("QUMA_OPERATOR_REQUEST_LOG") {
+                    let requests = std::fs::read_to_string(path).unwrap();
+                    assert_eq!(
+                        requests
+                            .lines()
+                            .filter(|line| line.contains("/stop"))
+                            .count(),
+                        1
+                    );
+                    assert!(!requests.contains("/start"));
+                }
+            });
+        },
+    );
+}
+
 #[test]
 fn restore_exclusion_restore_first_rejects_old_apply() {
     inspection::inspected("restore_exclusion_restore_first_rejects_old_apply", || {

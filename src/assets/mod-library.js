@@ -31,6 +31,7 @@
     let latestUser = 0;
     let accepted = 0;
     let pendingUser = null;
+    let readingOffers = false;
 
     function key(values) {
         return JSON.stringify(Object.keys(fields).map(name => String(values[name] ?? defaults[name])));
@@ -77,6 +78,46 @@
             url.searchParams.set('group', link.dataset.libraryGroup);
             url.hash = '';
             link.href = url.pathname + url.search;
+        });
+    }
+
+    function projectOffer(row, status) {
+        const button = row.querySelector('[data-update-submit]');
+        const target = button?.form.querySelector('[name="target"]');
+        const hint = row.querySelector('[data-update-hint]');
+        const available = status?.status === 'available' && typeof status.target === 'string'
+            && status.target.length > 0 && typeof status.version === 'string';
+        if (target) {
+            target.value = available ? status.target : '';
+            target.disabled = button.disabled = !available;
+        }
+        hint.textContent = available ? `Update available: ${status.version}`
+            : status?.status === 'none' ? 'No update offered' : 'Update status unavailable';
+        hint.hidden = !button && !available;
+    }
+
+    async function refreshOffers() {
+        if (readingOffers) return;
+        const table = document.getElementById('mod-list-table');
+        const rows = table?.querySelectorAll('tr[data-update-row]');
+        if (!rows?.length) return;
+        const generation = accepted;
+        readingOffers = true;
+        let statuses;
+        try {
+            const response = await fetch('/quma/api/mods/update-status', { cache: 'no-store' });
+            if (response.ok) statuses = await response.json();
+        } catch {
+            // No offer is safe to submit when the status could not be read.
+        } finally {
+            readingOffers = false;
+        }
+        // A redraw may have settled during this fetch. Drop this entire
+        // response and service only the most recent accepted snapshot.
+        if (generation !== accepted) { void refreshOffers(); return; }
+        if (document.getElementById(table.id) !== table) return;
+        rows.forEach(row => {
+            if (table.contains(row)) projectOffer(row, statuses?.[row.dataset.updateRow]);
         });
     }
 
@@ -152,6 +193,7 @@
                 currentSearch = location.search;
             }
             syncLinks();
+            void refreshOffers();
         }
         const saved = focusByRequest.get(event.detail.xhr);
         focusByRequest.delete(event.detail.xhr);
@@ -170,9 +212,13 @@
             } else { replacement?.blur(); }
             return;
         }
+        if (replacement?.matches('[data-update-submit]') && replacement.disabled) {
+            replacement = replacement.closest('tr')?.querySelector('[data-installed-link]');
+        }
         replacement ||= document.getElementById('staged-heading');
         if (!replacement) return;
         replacement.focus({ preventScroll: true });
         if (saved.selection && replacement.id === saved.id) replacement.setSelectionRange(...saved.selection);
     });
+    void refreshOffers();
 })();

@@ -1,9 +1,10 @@
 <thead>
     <tr>
-        <th>Mod</th>
-        <th>Votes</th>
-        <th>Requested</th>
-        <th>Fika</th>
+        <th scope="col">Mod</th>
+        <th scope="col">Status</th>
+        <th scope="col">Votes</th>
+        <th scope="col">Requested</th>
+        <th scope="col">Fika</th>
     </tr>
 </thead>
 {% for r in &requests %}
@@ -12,5 +13,10 @@
 </tbody>
 {% endfor %}
 {% if requests.is_empty() %}
-<tbody><tr><td colspan="4" class="text-muted" style="text-align:center;padding:2rem">{% if status == "queued" %}No requests awaiting installation.{% else %}No {{ status }} requests.{% endif %}</td></tr></tbody>
+<tbody><tr><td colspan="5" class="text-muted request-empty">
+    {% if status == "queued" %}No requests awaiting installation.
+    {% else if status == "approved" %}No requests need staging.
+    {% else if status == "completed" %}No request history yet.
+    {% else %}No pending requests.{% endif %}
+</td></tr></tbody>
 {% endif %}

@@ -80,6 +80,27 @@ async fn workbench_overview_host_actions() {
             None,
         )
         .unwrap();
+        let approved = db
+            .create_mod_request(
+                limited.id,
+                988,
+                "Legacy approved",
+                None,
+                None,
+                "unknown",
+                None,
+            )
+            .unwrap();
+        use spt_quartermaster::db::requests::RequestStatus;
+        assert!(db
+            .transition_request_status(
+                approved,
+                &[RequestStatus::Pending],
+                RequestStatus::Approved,
+                None,
+                None,
+            )
+            .unwrap());
     }
     app.app_state.config.write().headless = Some(Default::default());
     seed_overview_queue(&app);
@@ -88,10 +109,26 @@ async fn workbench_overview_host_actions() {
     assert!(overview.contains("<h1>Overview</h1>"));
     assert!(overview.contains("tab=staged") && overview.contains("/quma/logs"));
     assert!(overview.contains("/quma/metrics") && overview.contains("/quma/headless"));
+    let runtime = overview.find("id=\"server-status\"").unwrap();
+    let progress = overview.find("id=\"my-progress-heading\"").unwrap();
+    let summary = overview.find("id=\"overview-mod-summary\"");
+    assert!(
+        summary.is_some_and(|summary| runtime < summary && summary < progress),
+        "host runtime and review work should precede personal progress"
+    );
+    assert_eq!(
+        overview
+            .matches("hx-get=\"/quma/api/dashboard/mods\"")
+            .count(),
+        1
+    );
     assert!(!overview.contains("action=\"/quma/queue/apply\""));
     let mods = html(&mut app, "/quma/api/dashboard/mods").await;
-    assert!(mods.contains("1 awaiting decision") && mods.contains("tab=requests"));
-    assert!(mods.contains("tab=staged") && mods.contains("2 staged changes"));
+    assert!(
+        mods.contains("Requests to review: <strong>1</strong>") && mods.contains("tab=requests")
+    );
+    assert!(mods.contains("id=\"overview-review-work\"") && !mods.contains("Legacy approved"));
+    assert!(mods.contains("tab=staged") && mods.contains("Staged changes: <strong>2</strong>"));
     assert!(!mods.contains("Hidden batch fixture") && !mods.contains("overview-fixture.zip"));
     let server = html(&mut app, "/quma/api/dashboard/server").await;
     assert!(server.contains("Unavailable") && !server.contains("> Down"));
@@ -104,7 +141,7 @@ async fn workbench_overview_host_actions() {
     assert!(!overview.contains("/quma/logs") && !overview.contains("/quma/metrics"));
     assert!(!overview.contains("hx-get=\"/quma/api/dashboard/headless-status\""));
     let mods = html(&mut app, "/quma/api/dashboard/mods").await;
-    assert!(!mods.contains("awaiting decision"));
+    assert!(!mods.contains("overview-request-decisions"));
     assert!(!mods.contains("action=\"/quma/queue/apply\""));
     assert_eq!(
         app.get("/quma/api/dashboard/headless-status")
@@ -114,7 +151,10 @@ async fn workbench_overview_host_actions() {
     );
     app.login_as("resolver", "pass").await;
     let mods = html(&mut app, "/quma/api/dashboard/mods").await;
-    assert!(mods.contains("1 awaiting decision") && !mods.contains("staged changes"));
+    assert!(
+        mods.contains("Requests to review: <strong>1</strong>")
+            && !mods.contains("overview-staged-changes")
+    );
     let overview = html(&mut app, "/quma/").await;
     assert!(overview.contains("Review requests") && !overview.contains("tab=staged"));
 }
@@ -183,6 +223,18 @@ async fn workbench_overview_player_actions() {
         );
         assert!(overview.contains(&format!("/quma/profiles/{name}")));
         assert!(overview.contains("/quma/setup") && !overview.contains("tab=staged"));
+        let runtime = overview.find("id=\"server-status\"").unwrap();
+        let progress = overview.find("id=\"my-progress-heading\"").unwrap();
+        assert!(
+            runtime < progress
+                && overview
+                    .find("id=\"overview-player-setup\"")
+                    .is_some_and(|setup| setup < progress)
+                && overview
+                    .find("id=\"overview-mod-summary\"")
+                    .is_some_and(|summary| progress < summary),
+            "player connection, setup and own activity must read in that order"
+        );
         assert!(
             !overview.contains(other) && !overview.contains(&format!("/quma/raids/{other_raid}\""))
         );
@@ -196,7 +248,8 @@ async fn workbench_overview_player_actions() {
         assert!(
             !mods.contains(other)
                 && !mods.contains("tab=staged")
-                && !mods.contains("awaiting decision")
+                && !mods.contains("overview-review-work")
+                && !mods.contains("overview-request-decisions")
         );
         let server = html(&mut app, "/quma/api/dashboard/server").await;
         assert!(server.contains("Unavailable") && !server.contains("error sending request"));

@@ -1003,13 +1003,23 @@ where
     F: FnOnce(Arc<crate::server_transition::TransitionGuard>) -> Fut,
     Fut: std::future::Future<Output = Result<crate::server_transition::PreparedUpdate>>,
 {
+    use crate::server_transition::{self, restore_recovery_pending};
+    if restore_recovery_pending(dirs) {
+        tracing::warn!(record = %dirs.root.join(server_transition::RESTORE_RECOVERY_FILE).display(), "Restore recovery required; startup file repair disabled");
+        return Ok(None);
+    }
     let probe = db.clone();
     if !tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await?? {
         return Ok(None);
     }
-    let guard = crate::server_transition::acquire(dirs)
-        .await
-        .context("startup repair blocked; retry after the current server operation finishes")?;
+    let guard = match server_transition::acquire(dirs).await {
+        Err(error) if restore_recovery_pending(dirs) => {
+            tracing::warn!(err = %error, "Restore recovery required; startup file repair disabled");
+            return Ok(None);
+        }
+        result => result
+            .context("startup repair blocked; retry after the current server operation finishes")?,
+    };
     let prepared = prepare(guard).await.context(
         "startup repair blocked; safely stop the server, resolve inspection/unmount errors (explicitly unmount unmanaged runtimes), then retry startup; pending markers and staging are preserved",
     )?;

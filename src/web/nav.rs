@@ -83,7 +83,7 @@ impl NavContext {
         if user.has_permission(Permission::QueueManage) {
             sections[0]
                 .links
-                .push(link("Staged changes", "/quma/mods#queue", "queue"));
+                .push(link("Staged changes", "/quma/mods?tab=staged", "queue"));
         }
 
         let mut server = Vec::new();

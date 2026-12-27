@@ -43,13 +43,20 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
     let mgr = state.container_mgr.as_ref().ok_or_else(|| {
         anyhow::anyhow!("Podman socket not available. Ensure podman.socket is enabled.")
     })?;
-    let guard = server_transition::acquire(&state.dirs).await?;
+    let guard = if matches!(action, Action::Stop) {
+        server_transition::acquire_for_stop(&state.dirs).await?
+    } else {
+        server_transition::acquire(&state.dirs).await?
+    };
     state.set_server_transition(Some(action.status()));
     let _status = TransitionStatus(state.clone());
     let _ = state.events.send(ServerEvent::ServerTransition);
 
     if matches!(action, Action::Stop | Action::Restart) {
         mgr.stop(container).await?;
+    }
+    if matches!(action, Action::Stop) && server_transition::restore_recovery_pending(&state.dirs) {
+        return Ok(());
     }
     // Inspection is authoritative even following Stop; failure cannot continue to drain/start.
     let _prepared = server_transition::prepare_update(

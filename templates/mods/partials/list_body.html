@@ -41,9 +41,10 @@
 </thead>
 <tbody>
 {% for m in &mods %}
-<tr>
+{% let show_offer = user.can("mods.update") && m.has_update_source() %}
+<tr{% if show_offer %} data-update-row="{{ m.update_row_key() }}"{% endif %}>
     <td>
-        <a href="/quma/mods/{{ m.mod_info.id }}">{{ m.mod_info.name }}{% if m.mod_info.disabled %} <span class="text-muted">(disabled)</span>{% endif %}</a>
+        <a href="/quma/mods/{{ m.mod_info.id }}" id="installed-mod-{{ m.mod_info.id }}" data-installed-link>{{ m.mod_info.name }}{% if m.mod_info.disabled %} <span class="text-muted">(disabled)</span>{% endif %}</a>
         {% if m.mod_info.source != "forge" %}
         <span class="badge" style="margin-left: 0.5rem;" title="Installed from {{ m.mod_info.source }}">{{ m.mod_info.source }}</span>
         {% endif %}
@@ -59,6 +60,9 @@
         {% endif %}
     </td>
     <td><span class="text-muted text-sm">Installed</span> <span id="mod-version-{{ m.mod_info.id }}">{{ m.mod_info.version }}</span>
+        {% if show_offer %}
+        <span class="text-muted text-sm" data-update-hint hidden></span>
+        {% endif %}
         {% for label in &m.staged %}<br><a class="badge badge-warning" href="/quma/mods?tab=staged">{{ label }}</a>{% endfor %}
     </td>
     <td class="text-muted">{{ m.file_count }}</td>
@@ -70,8 +74,10 @@
         <span id="mod-update-{{ m.mod_info.id }}">
             <form method="post" action="/quma/mods/{{ m.mod_info.id }}/update" style="display:inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" id="stage-update-{{ m.mod_info.id }}" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage update</button>
+                <input type="hidden" name="target" disabled>
+                <button type="submit" id="stage-update-{{ m.mod_info.id }}" class="btn btn-sm btn-outline" data-update-submit disabled>{% call icons::refresh() %}{% endcall %} Stage update</button>
             </form>
+            <noscript><a href="/quma/mods/{{ m.mod_info.id }}">Update options</a></noscript>
         </span>
         {% endif %}
         {% if user.can("mods.remove") %}

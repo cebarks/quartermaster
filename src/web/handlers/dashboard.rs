@@ -138,7 +138,7 @@ pub async fn mods_partial(state: Data<AppState>, req: HttpRequest) -> actix_web:
         };
         let decisions_count = if user.has_permission(Permission::RequestsResolve) {
             Some(db.conn().query_row(
-                "SELECT COUNT(*) FROM mod_requests WHERE status IN ('pending', 'approved')",
+                "SELECT COUNT(*) FROM mod_requests WHERE status = 'pending'",
                 [],
                 |r| r.get(0),
             )?)

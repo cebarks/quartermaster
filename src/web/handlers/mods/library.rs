@@ -26,6 +26,7 @@ pub(super) fn query_suffix(query: &ModListQuery) -> String {
 pub(super) fn sort_suffix(query: &ModListQuery) -> String {
     query_suffix(&ModListQuery {
         tab: None,
+        request_status: None,
         q: query.q.clone(),
         status: query.status.clone(),
         group: query.group.clone(),

@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% import "partials/nav.html" as nav %}
 {% block title %}Review removal — Quartermaster{% endblock %}
+{% block head %}<link rel="stylesheet" href="/quma/assets/workbench-controls.css">{% endblock %}
 {% block nav %}{% call nav::nav("mods", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
 <h1>Review full removal</h1>

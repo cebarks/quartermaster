@@ -133,7 +133,7 @@ pub async fn restore_backup(
     let dirs = Arc::clone(&state.dirs);
     let guard = crate::server_transition::acquire(&dirs)
         .await
-        .map_err(WebError::from)?;
+        .map_err(|error| restore_error(&dirs, error))?;
     let running = crate::server_transition::check_running(
         &guard,
         &config,
@@ -170,8 +170,8 @@ pub async fn restore_backup(
         Ok::<_, anyhow::Error>(())
     })
     .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    .map_err(|error| restore_error(&state.dirs, error.into()))?
+    .map_err(|error| restore_error(&state.dirs, error))?;
 
     state.regenerate_convoy();
 
@@ -184,6 +184,15 @@ pub async fn restore_backup(
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/mods"))
         .finish())
+}
+
+fn restore_error(dirs: &crate::dirs::QumaDirs, error: anyhow::Error) -> WebError {
+    if crate::server_transition::restore_recovery_pending(dirs) {
+        tracing::warn!(err = %error, "Restore recovery required");
+        WebError::RestoreRecoveryRequired
+    } else {
+        WebError::from(error)
+    }
 }
 
 // --- Admin backup management ---

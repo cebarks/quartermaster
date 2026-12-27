@@ -43,6 +43,9 @@ pub async fn run(dry_run: bool, cli: &crate::cli::Cli) -> Result<()> {
         return Ok(());
     }
 
+    let _transition = crate::server_transition::TransitionGuard::try_acquire(
+        &QumaDirs::from_legacy(root.clone()),
+    )?;
     // Write marker
     let marker = root.join(".migration-in-progress");
     std::fs::write(&marker, "").context("failed to write migration marker")?;

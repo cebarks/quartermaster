@@ -1,0 +1,6 @@
+{% if let Some(notice) = search.notice.as_deref() %}
+<p class="text-muted text-sm" role="status">{{ notice }}</p>
+{% if search.retryable %}
+<button type="button" class="btn btn-sm btn-outline" data-retry-search>Retry search</button>
+{% endif %}
+{% endif %}

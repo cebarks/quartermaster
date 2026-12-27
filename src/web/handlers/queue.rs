@@ -15,6 +15,8 @@ use crate::web::error::WebError;
 use crate::web::flash::{set_flash, FlashType};
 use crate::web::state::AppState;
 
+const STAGED_REVIEW_URL: &str = "/quma/mods?tab=staged";
+
 #[derive(Template)]
 #[template(path = "partials/queue_content.html")]
 struct QueueContentPartialTemplate {
@@ -66,13 +68,10 @@ pub(super) async fn render_queue_content(
     .map_err(WebError::from)?
     .map_err(WebError::from)?;
 
-    let disabled_reason = if batches
-        .iter()
-        .any(|batch| batch.items.iter().any(|item| item.blocked_reason.is_none()))
-    {
+    let disabled_reason = if batches.iter().any(ReviewBatch::has_executable_items) {
         reviewed_disabled_reason(state).await
     } else {
-        Some("No executable work; review the blocked reasons or unstage obsolete entries.".into())
+        None
     };
     let tmpl = QueueContentPartialTemplate {
         user,
@@ -124,8 +123,9 @@ async fn cancel_op_inner(
     };
 
     set_flash(session, &final_flash, FlashType::Success);
+    crate::web::csrf::get_or_create_token(session);
     Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods#queue"))
+        .insert_header(("Location", STAGED_REVIEW_URL))
         .finish())
 }
 
@@ -201,14 +201,17 @@ async fn reviewed_disabled_reason(state: &AppState) -> Option<String> {
         .as_deref()
         .filter(|name| !name.is_empty())
     else {
-        return Some("A configured managed server is required; stop it before confirming.".into());
+        return Some("No managed server is configured.".into());
     };
     let Some(manager) = state.container_mgr.as_deref() else {
-        return Some("Podman unavailable; managed server state is unknown.".into());
+        return Some("Podman is unavailable, so the server cannot be confirmed stopped.".into());
     };
     let _guard = match crate::server_transition::acquire(&state.dirs).await {
         Ok(guard) => guard,
-        Err(error) => return Some(format!("Server operation busy or unavailable: {error:#}")),
+        Err(error) => {
+            tracing::debug!(error = %error, "Could not acquire server transition for staged review");
+            return Some("Could not check the server safely. Wait for other server operations to finish and refresh.".into());
+        }
     };
     match manager.inspect(container).await {
         Ok(info)
@@ -222,11 +225,45 @@ async fn reviewed_disabled_reason(state: &AppState) -> Option<String> {
         {
             None
         }
-        Ok(_) => Some("Managed server running or state unknown; stop it before confirming.".into()),
-        Err(error) => Some(format!(
-            "Managed inspection failed; stop cannot be proven: {error:#}"
-        )),
+        Ok(info) if info.state.as_ref().is_some_and(|s| s.running == Some(true)) => {
+            Some("The managed server is running. Stop it and refresh this review.".into())
+        }
+        Ok(_) => {
+            Some("The managed server is not confirmed stopped. Check its state and refresh.".into())
+        }
+        Err(error) => {
+            tracing::debug!(error = %error, "Could not inspect managed server for staged review");
+            Some("Could not inspect the managed server. Check Podman and refresh.".into())
+        }
     }
+}
+
+#[derive(Template)]
+#[template(path = "mods/apply_conflict.html")]
+struct ApplyConflictTemplate<'a> {
+    message: &'a str,
+}
+
+fn apply_conflict(req: &HttpRequest, message: &str) -> actix_web::Result<HttpResponse> {
+    let browser = !req.headers().contains_key("HX-Request")
+        && req
+            .headers()
+            .get("Accept")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value.contains("text/html") && !value.contains("application/json")
+            });
+    let mut response = HttpResponse::Conflict();
+    if !browser {
+        return Ok(response.body(message.to_owned()));
+    }
+    let html = ApplyConflictTemplate { message }
+        .render()
+        .map_err(WebError::from)?;
+    Ok(response
+        .insert_header(("Cache-Control", "no-store"))
+        .content_type("text/html; charset=utf-8")
+        .body(html))
 }
 
 pub async fn apply_queue(
@@ -244,8 +281,10 @@ pub async fn apply_queue(
         Some("protected") => ReviewScope::Protected,
         Some("automatic") => ReviewScope::Automatic,
         _ => {
-            return Ok(HttpResponse::Conflict()
-                .body("Missing or invalid review scope. Refresh and confirm again."))
+            return apply_conflict(
+                &req,
+                "Missing or invalid review scope. Refresh and confirm again.",
+            );
         }
     };
     let Some(digest) = form
@@ -253,15 +292,18 @@ pub async fn apply_queue(
         .as_deref()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        return Ok(HttpResponse::Conflict()
-            .body("Missing or invalid review digest. Refresh and confirm again."));
+        return apply_conflict(
+            &req,
+            "Missing or invalid review digest. Refresh and confirm again.",
+        );
     };
     let guard = match crate::server_transition::acquire(&state.dirs).await {
         Ok(guard) => guard,
         Err(error) => {
-            return Ok(HttpResponse::Conflict().body(format!(
-                "Apply unavailable: {error:#}. Refresh before confirming."
-            )))
+            return apply_conflict(
+                &req,
+                &format!("Apply unavailable: {error:#}. Refresh before confirming."),
+            );
         }
     };
     let config = state.config.read().clone();
@@ -286,9 +328,10 @@ pub async fn apply_queue(
     {
         Ok(report) => report,
         Err(error) => {
-            return Ok(HttpResponse::Conflict().body(format!(
-                "Apply rejected: {error:#}. Refresh and make a fresh decision."
-            )))
+            return apply_conflict(
+                &req,
+                &format!("Apply rejected: {error:#}. Refresh and make a fresh decision."),
+            );
         }
     };
     let message = format!("{} applied, {} failed, {} blocked, {} uncertain. Durable item outcomes are shown in the queue.",
@@ -303,13 +346,16 @@ pub async fn apply_queue(
             FlashType::Success
         },
     );
+    // The redirected page can overlap an SSE-triggered review GET. Both must
+    // start with the same current token, rather than mint competing tokens.
+    crate::web::csrf::get_or_create_token(&session);
     if req.headers().contains_key("HX-Request") {
         return Ok(HttpResponse::Ok()
-            .insert_header(("HX-Redirect", "/quma/mods#queue"))
+            .insert_header(("HX-Redirect", STAGED_REVIEW_URL))
             .body(message));
     }
     Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods#queue"))
+        .insert_header(("Location", STAGED_REVIEW_URL))
         .finish())
 }
 

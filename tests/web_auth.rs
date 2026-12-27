@@ -134,6 +134,38 @@ async fn logout_clears_session() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 }
 
+#[actix_web::test]
+async fn invalid_logout_never_signs_out_and_signed_in_user_can_explicitly_retry() {
+    let mut app = TestAppBuilder::new()
+        .with_user("testuser", "password123", "player")
+        .build()
+        .await;
+
+    let denied = app.post_form("/quma/logout", "csrf_token=unrelated").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let body = String::from_utf8(test::read_body(denied).await.to_vec()).unwrap();
+    assert!(!body.contains("csrf_token"));
+
+    app.login_as("testuser", "password123").await;
+    let denied = app.post_form("/quma/logout", "csrf_token=unrelated").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let body = String::from_utf8(test::read_body(denied).await.to_vec()).unwrap();
+    assert_eq!(
+        app.get("/quma/mods").await.status(),
+        StatusCode::OK,
+        "must not purge a session with an invalid token"
+    );
+    assert!(body.contains("You are still signed in") && body.contains("action=\"/quma/logout\""));
+    let retry = common::extract_csrf_token(&body).unwrap();
+    assert_eq!(
+        app.post_form("/quma/logout", &format!("csrf_token={retry}"))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(app.get("/quma/mods").await.status(), StatusCode::SEE_OTHER);
+}
+
 // ── Password Reset ────────────────────────────────────────────────────
 
 #[actix_web::test]

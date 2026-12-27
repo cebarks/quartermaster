@@ -42,11 +42,15 @@ async fn start(ctx: &CliContext, timeout_secs: u64) -> Result<()> {
 
 async fn stop(ctx: &CliContext) -> Result<()> {
     let (mgr, container) = require_container(ctx)?;
-    let guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    let guard = crate::server_transition::acquire_for_stop(&ctx.dirs).await?;
 
     println!("Stopping SPT server container...");
     mgr.stop(container).await?;
     println!("Server stopped.");
+    if crate::server_transition::restore_recovery_pending(&ctx.dirs) {
+        println!("Restore recovery still required; skipped preparation and queue drain.");
+        return Ok(());
+    }
 
     let _prepared = crate::server_transition::prepare_update(
         guard.clone(),

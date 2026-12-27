@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Confirm log out — Quartermaster{% endblock %}
+{% block flash %}{% endblock %}
+{% block content %}
+<div class="card">
+    <h1>Confirm log out</h1>
+    <p>You are still signed in. That form was no longer current.</p>
+    <form method="post" action="/quma/logout" class="flex-gap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-primary">Log out</button>
+        <a class="btn btn-outline" href="/quma/">Return to Overview</a>
+    </form>
+</div>
+{% endblock %}

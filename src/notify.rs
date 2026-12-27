@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 
 use crate::db::Database;
 use crate::forge::client::ForgeClient;
-use crate::web::update_cache::UpdateCache;
+use crate::web::update_cache::{UpdateCache, UpdateQuery};
 
 struct Available {
     mod_db_id: i64,
@@ -71,12 +71,9 @@ async fn poll_once(
     let mut available: Vec<Available> = Vec::new();
 
     // Forge-sourced mods: one batched call, which also refreshes the page cache.
-    let forge_list: Vec<(i64, String)> = installed
-        .iter()
-        .filter_map(|m| m.forge_mod_id.map(|id| (id, m.version.clone())))
-        .collect();
-    if !forge_list.is_empty() {
-        match forge.check_updates(&forge_list, spt_version).await {
+    let query = UpdateQuery::new(&installed, spt_version);
+    if !query.is_empty() {
+        match query.fetch(forge).await {
             Ok(data) => {
                 for m in &installed {
                     let Some(u) = data.updates.iter().find(|u| {
@@ -93,7 +90,7 @@ async fn poll_once(
                         source: "Forge",
                     });
                 }
-                update_cache.set(data);
+                update_cache.set(query, data);
             }
             Err(e) => tracing::warn!(err = %e, "Forge update check failed during poll"),
         }

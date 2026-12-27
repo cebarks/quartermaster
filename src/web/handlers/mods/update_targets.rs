@@ -1,5 +1,6 @@
 use super::{AppState, Data, InstalledMod};
 use crate::forge::models::{FikaCompat, ForgeVersion, UpdateEntry};
+use crate::web::update_cache::UpdateQuery;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -34,30 +35,23 @@ pub(super) async fn resolve(state: &Data<AppState>, installed: &[InstalledMod]) 
 }
 async fn collect(state: &Data<AppState>, installed: &[InstalledMod], cached: bool) -> Candidates {
     let locals: Vec<_> = installed.iter().filter(|m| eligible(state, m)).collect();
-    let check_list: Vec<_> = locals
-        .iter()
-        .filter_map(|m| m.forge_mod_id.map(|id| (id, m.version.clone())))
-        .collect();
-    let updates = if check_list.is_empty() {
+    let query = UpdateQuery::new(locals.iter().copied(), &state.spt_info.spt_version);
+    let updates = if query.is_empty() {
         Ok(Vec::new())
     } else {
         let data = if cached {
-            state.update_cache.get()
+            state.update_cache.get(&query)
         } else {
             None
         };
         match data {
             Some(data) => Ok(data.updates),
-            None => state
-                .forge
-                .check_updates(&check_list, &state.spt_info.spt_version)
-                .await
-                .map(|data| {
-                    if cached {
-                        state.update_cache.set(data.clone());
-                    }
-                    data.updates
-                }),
+            None => query.fetch(&state.forge).await.map(|data| {
+                if cached {
+                    state.update_cache.set(query, data.clone());
+                }
+                data.updates
+            }),
         }
     };
     let mut candidates = BTreeMap::new();

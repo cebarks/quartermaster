@@ -2,51 +2,50 @@
 {% import "partials/nav.html" as nav %}
 {% import "partials/icons.html" as icons %}
 {% block title %}Overview — Quartermaster{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="/quma/assets/workbench.css">
+<link rel="stylesheet" href="/quma/assets/workbench-controls.css">
+{% endblock %}
 {% block nav %}{% call nav::nav("dashboard", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<div class="page-heading">
-    <h1>Overview</h1>
-    <a href="/quma/setup" class="btn btn-primary">Player setup</a>
-</div>
-<p class="text-muted">Connection status, your progress, and the work you can act on.</p>
-<div class="overview-actions" aria-label="Overview actions">
-    {% if user.can("queue.manage") %}<a href="/quma/mods?tab=staged" class="btn btn-outline">Review staged changes</a>{% endif %}
-    {% if user.can("requests.resolve") %}<a href="/quma/mods?tab=requests" class="btn btn-outline">Review requests</a>{% endif %}
-    {% if user.can("server.logs") %}<a href="/quma/logs" class="btn btn-outline">Server logs</a>{% endif %}
-    {% if user.can("server.metrics") %}<a href="/quma/metrics" class="btn btn-outline">Server metrics</a>{% endif %}
-</div>
-<section class="card" aria-labelledby="my-progress-heading">
-    <h2 id="my-progress-heading">My progress</h2>
-    <p><a href="/quma/profiles/{{ user.username }}">My profile</a>
-    {% if linked_profile %} · SPT profile linked{% else %} · No SPT profile linked to this account.{% endif %}</p>
-    <h3>My latest raid</h3>
-    {% if let Some(raid) = latest_raid %}
-    <p><a href="/quma/raids/{{ raid.id }}">{{ raid.map }} · {{ raid.started_at }}</a>
-        {% if let Some(status) = raid.exit_status %} · {{ status }}{% else %} · In progress{% endif %}</p>
-    {% else %}
-    <p class="text-muted">No raids recorded yet.</p>
-    {% endif %}
-    <a href="/quma/profiles/{{ user.username }}/raids">My raid history</a>
+{% let can_review = user.can("queue.manage") || user.can("requests.resolve") %}
+<div class="page-heading"><h1>Overview</h1></div>
+
+<section class="overview-connection" aria-labelledby="overview-connection-heading">
+    <div class="page-heading">
+        <h2 id="overview-connection-heading">Server connection</h2>
+        <a id="overview-player-setup" href="/quma/setup" class="btn {% if can_review || user.can("server.control") || user.can("server.logs") || user.can("server.metrics") %}btn-outline{% else %}btn-primary{% endif %}">Player setup</a>
+    </div>
+    <div id="server-status" hx-get="/quma/api/dashboard/server" hx-trigger="load, every 30s, sse:serverStateChanged" hx-swap="innerHTML">
+        <div class="hero-card"><div class="hero-status"><span class="text-muted loading-pulse">Loading server status...</span></div></div>
+    </div>
 </section>
 
-<div class="card" style="padding: 0.75rem 1.25rem">
-    <div class="flex-between">
-        <span>
-            <strong>SPT {{ spt_version }}</strong>
-            <span class="text-muted text-sm" style="margin-left: 1rem">Tarkov {{ tarkov_version }}</span>
-        </span>
-        <a href="https://sp-mod.com" class="btn btn-sm btn-outline" target="_blank" rel="noopener">SPT Forge ↗</a>
+{% if !can_review %}{% include "partials/dashboard_progress.html" %}{% endif %}
+<div id="overview-mod-summary" hx-get="/quma/api/dashboard/mods" hx-trigger="load, every 60s, sse:modsChanged" hx-swap="innerHTML">
+    <div class="card overview-review">
+        {% if can_review %}
+        <h2>Review work</h2>
+        <div class="workbench-actions">
+            {% if user.can("queue.manage") %}<a id="overview-staged-changes" href="/quma/mods?tab=staged" class="btn btn-outline">Review staged changes</a>{% endif %}
+            {% if user.can("requests.resolve") %}<a id="overview-request-decisions" href="/quma/mods?tab=requests" class="btn btn-outline">Review requests</a>{% endif %}
+        </div>
+        {% else %}
+        <h2>My requests</h2>
+        {% endif %}
+        <p class="text-muted text-sm" role="status">Loading mod summary...</p>
     </div>
 </div>
+{% if can_review %}{% include "partials/dashboard_progress.html" %}{% endif %}
 
+<section class="card library-environment" aria-label="Runtime versions">
+    <div class="workbench-actions">
+        <strong>SPT {{ spt_version }}</strong>
+        <span class="text-muted text-sm">Tarkov {{ tarkov_version }}</span>
+        <a href="https://sp-mod.com" class="btn btn-sm btn-outline" target="_blank" rel="noopener">SPT Forge ↗</a>
+    </div>
+</section>
 {% call nav::section("server", user, nav) %}{% endcall %}
-<div id="server-status" hx-get="/quma/api/dashboard/server" hx-trigger="load, every 30s, sse:serverStateChanged" hx-swap="innerHTML">
-    <div class="hero-card"><div class="hero-status"><span class="text-muted loading-pulse">Loading server status...</span></div></div>
-</div>
-
-<div hx-get="/quma/api/dashboard/mods" hx-trigger="load, every 60s, sse:modsChanged" hx-swap="innerHTML">
-    <div class="card"><h2>Mods</h2><span class="loading-pulse" role="status">Loading mod summary...</span></div>
-</div>
 
 <div class="card">
     <div class="card-header"><h2>Online Players</h2></div>

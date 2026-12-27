@@ -1,17 +1,18 @@
 <div id="request-form-area" class="card">
     <h3>Request a Mod</h3>
     <div>
-        <input type="text" id="mod-search-input" placeholder="Search Forge by name, paste a URL, or enter a mod ID..."
+        <label for="mod-search-input" class="sr-only">Search for a mod to request</label>
+        <input type="text" id="mod-search-input" data-forge-search placeholder="Search Forge by name, paste a URL, or enter a mod ID..."
                hx-get="/quma/api/requests/search"
-               hx-trigger="input changed delay:300ms"
+               hx-trigger="input delay:300ms, retryForgeSearch"
                hx-target="#search-results"
                hx-swap="innerHTML"
                hx-indicator="#search-spinner"
                name="q" autocomplete="off" style="width:100%;margin-bottom:0.5rem">
-        <span id="search-spinner" class="htmx-indicator text-muted text-sm">Searching...</span>
+        <span id="search-spinner" class="htmx-indicator text-muted text-sm" aria-hidden="true">Searching...</span>
     </div>
-    <div id="search-results"></div>
-    <form id="request-create-form" style="display:none" method="post" action="/quma/api/requests"
+    <div id="search-results" aria-live="polite"></div>
+    <form id="request-create-form" hidden method="post" action="/quma/api/requests"
           hx-post="/quma/api/requests" hx-target="#mods-tab-content" hx-swap="innerHTML">
         <input type="hidden" id="request-create-csrf" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="forge_mod_id" id="selected-mod-id">
@@ -19,7 +20,8 @@
         <label for="request-reason">Why do you want this mod? (optional)</label>
         <textarea name="reason" id="request-reason" rows="2" placeholder="Tell the admins why this mod would be great..."
                   style="width:100%;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);padding:0.5rem;font-size:0.9rem;resize:vertical"></textarea>
-        <button type="submit" class="btn mt-1">Submit Request</button>
+        <button type="submit" id="request-create-submit" class="btn mt-1" disabled>Submit Request</button>
     </form>
 </div>
+<div id="request-late-feedback" role="status" aria-live="polite" aria-atomic="true"></div>
 {{ workbench_html|safe }}

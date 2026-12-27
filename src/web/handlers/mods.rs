@@ -7,9 +7,12 @@ pub use lifecycle::{
 };
 
 use actix_session::Session;
+use actix_web::http::header;
 use actix_web::web::{self, Data, Form, Html, Path, Query};
 use actix_web::{HttpRequest, HttpResponse};
 use askama::Template;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::db::addons::InstalledAddon;
 use crate::db::mods::{
@@ -25,6 +28,7 @@ use crate::web::error::WebError;
 use crate::web::flash::{set_flash, take_flash, FlashMessage, FlashType};
 use crate::web::nav::NavContext;
 use crate::web::state::AppState;
+use crate::web::update_cache::UpdateQuery;
 
 #[allow(unused_imports)] // Used by Askama template macro expansion
 mod filters {
@@ -106,6 +110,14 @@ struct ModListEntry {
 }
 
 impl ModListEntry {
+    fn has_update_source(&self) -> bool {
+        has_update_source(&self.mod_info)
+    }
+
+    fn update_row_key(&self) -> String {
+        update_row_key(&self.mod_info)
+    }
+
     fn from_db_row(
         row: (InstalledMod, usize, i64),
         addon_counts: &std::collections::HashMap<i64, usize>,
@@ -195,18 +207,32 @@ struct DependencyTreeTemplate {
     unavailable: bool,
 }
 
-struct UpdateStatusEntry {
-    db_id: i64,
-    installed_version: String,
-    new_version: Option<String>,
-    target: Option<String>,
-    csrf_token: String,
+fn has_update_source(local: &InstalledMod) -> bool {
+    local.forge_mod_id.is_some() || local.source_url.is_some()
 }
 
-#[derive(Template)]
-#[template(path = "mods/partials/update_status.html")]
-struct UpdateStatusTemplate {
-    entries: Vec<UpdateStatusEntry>,
+// Identifies the installed row, not its display label or offered target.
+fn update_row_key(local: &InstalledMod) -> String {
+    let identity = serde_json::json!([
+        local.id,
+        local.forge_mod_id,
+        local.forge_version_id,
+        local.version,
+        local.source,
+        local.source_url,
+        local.disabled,
+        local.installed_at,
+        local.updated_at
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum UpdateStatus {
+    Available { version: String, target: String },
+    None,
+    Unavailable,
 }
 
 struct UpdatesCarouselEntry {
@@ -272,6 +298,7 @@ pub struct ModSearchQuery {
 #[derive(serde::Deserialize)]
 pub struct ModListQuery {
     pub tab: Option<String>,
+    pub request_status: Option<String>,
     pub group: Option<String>,
     pub q: Option<String>,
     pub status: Option<String>,
@@ -279,11 +306,16 @@ pub struct ModListQuery {
     pub dir: Option<String>,
 }
 
+impl ModListQuery {
+    pub(super) fn library_suffix(&self) -> String {
+        library::query_suffix(self)
+    }
+}
+
 #[derive(Template)]
 #[template(path = "mods/partials/install_search_results.html")]
 struct InstallSearchResultsTemplate {
-    results: Vec<crate::web::handlers::common::ForgeSearchResult>,
-    error: Option<String>,
+    search: super::common::ForgeSearch,
 }
 
 #[derive(Template)]
@@ -297,8 +329,9 @@ struct CompatBadgeTemplate {
 struct VersionListTemplate {
     versions: Vec<crate::forge::models::ForgeVersion>,
     compatible_ids: std::collections::HashSet<i64>,
+    compatibility_known: bool,
+    failed: bool,
     show_all: bool,
-    selected_version_id: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -349,20 +382,13 @@ async fn get_or_fetch_updates(
     state: &Data<AppState>,
     installed: &[InstalledMod],
 ) -> Option<crate::forge::models::UpdatesResponseData> {
-    if let Some(cached) = state.update_cache.get() {
+    let query = UpdateQuery::new(installed, &state.spt_info.spt_version);
+    if let Some(cached) = state.update_cache.get(&query) {
         return Some(cached);
     }
-    let check_list: Vec<(i64, String)> = installed
-        .iter()
-        .filter_map(|m| m.forge_mod_id.map(|id| (id, m.version.clone())))
-        .collect();
-    match state
-        .forge
-        .check_updates(&check_list, &state.spt_info.spt_version)
-        .await
-    {
+    match query.fetch(&state.forge).await {
         Ok(data) => {
-            state.update_cache.set(data.clone());
+            state.update_cache.set(query, data.clone());
             Some(data)
         }
         Err(_) => None,
@@ -555,18 +581,28 @@ pub async fn list_mods(
     }
     .to_string();
     let group = query.group.clone().unwrap_or_default();
-    let library_query = library::query_suffix(&query);
+    let library_query = query.library_suffix();
     let sort_query = library::sort_suffix(&query);
     let group_query = library::query_suffix(&ModListQuery {
         group: None,
         tab: None,
+        request_status: None,
         q: query.q.clone(),
         status: query.status.clone(),
         sort: query.sort.clone(),
         dir: query.dir.clone(),
     });
     let tab_content = match active_tab.as_str() {
-        "requests" => super::requests::render_requests_tab(&state, user.clone(), &session).await?,
+        "requests" => {
+            super::requests::render_requests_tab(
+                &state,
+                user.clone(),
+                &session,
+                query.request_status.as_deref(),
+                &library_query,
+            )
+            .await?
+        }
         "staged" => super::queue::render_queue_content(&state, user.clone(), &session).await?,
         _ if group == "edit" => {
             require_permission(&user, Permission::ConvoyManage)?;
@@ -873,34 +909,27 @@ pub async fn refresh_updates(
 pub async fn update_status_partial(
     state: Data<AppState>,
     req: HttpRequest,
-    session: Session,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsUpdate)?;
-    let csrf_token = crate::web::csrf::get_or_create_token(&session);
     let installed = list_installed_mods(state.db.clone()).await?;
     let mut offers = update_targets::offers(&state, &installed).await;
-    let mut entries = Vec::new();
-    for local in installed {
-        let candidate = offers.remove(&local.id).and_then(Result::ok).flatten();
-        let target = candidate
-            .as_ref()
-            .map(|c| serde_json::to_string(&c.target))
-            .transpose()
-            .map_err(WebError::from)?;
-        entries.push(UpdateStatusEntry {
-            db_id: local.id,
-            installed_version: local.version,
-            new_version: candidate.map(|c| c.target.version),
-            target,
-            csrf_token: csrf_token.clone(),
-        });
+    let mut entries = BTreeMap::new();
+    for local in installed.iter().filter(|m| has_update_source(m)) {
+        let status = match offers.remove(&local.id) {
+            Some(Ok(Some(candidate))) => UpdateStatus::Available {
+                // Preserve i64 identities without decoding numbers in a browser.
+                target: serde_json::to_string(&candidate.target).map_err(WebError::from)?,
+                version: candidate.target.version,
+            },
+            Some(Err(_)) => UpdateStatus::Unavailable,
+            _ => UpdateStatus::None,
+        };
+        entries.insert(update_row_key(local), status);
     }
-    Ok(Html::new(
-        UpdateStatusTemplate { entries }
-            .render()
-            .map_err(WebError::from)?,
-    ))
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(entries))
 }
 
 pub async fn updates_carousel_partial(
@@ -1042,8 +1071,8 @@ pub async fn search_mods(
     require_permission(&user, Permission::ModsInstall)?;
     let q = query.q.as_deref().unwrap_or("");
 
-    let (results, error) = crate::web::handlers::common::forge_search(&state.forge, q).await;
-    let tmpl = InstallSearchResultsTemplate { results, error };
+    let search = super::common::forge_search(&state.forge, q).await;
+    let tmpl = InstallSearchResultsTemplate { search };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 
@@ -1081,30 +1110,28 @@ pub async fn mod_versions(
     let mod_id = path.into_inner();
     let show_all = query.all;
 
-    let compatible = state
-        .forge
-        .get_versions(mod_id, Some(&state.spt_info.spt_version))
-        .await
-        .unwrap_or_default();
-    let compatible_ids: std::collections::HashSet<i64> = compatible.iter().map(|v| v.id).collect();
-
-    let versions = if show_all {
-        state
-            .forge
-            .get_versions(mod_id, None)
-            .await
-            .unwrap_or_default()
-    } else {
-        compatible
+    let fetch = |spt_version| {
+        let request = state.forge.get_versions(mod_id, spt_version);
+        async move {
+            tokio::time::timeout(super::common::FORGE_LOOKUP_BUDGET, request)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
     };
-
-    let selected_version_id = crate::forge::models::latest_version(&versions).map(|v| v.id);
-
+    let spt_version = Some(state.spt_info.spt_version.as_str());
+    let (versions, compatible) = if show_all {
+        tokio::join!(fetch(None), fetch(spt_version))
+    } else {
+        (fetch(spt_version).await, None)
+    };
+    let compatible_ids = compatible.iter().flatten().map(|v| v.id).collect();
     let tmpl = VersionListTemplate {
-        versions,
+        failed: versions.is_none(),
+        versions: versions.unwrap_or_default(),
         compatible_ids,
+        compatibility_known: !show_all || compatible.is_some(),
         show_all,
-        selected_version_id,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -1173,8 +1200,29 @@ pub async fn install_mod(
             .finish());
     }
 
-    // URL install — skip Forge resolution entirely
+    let requested_version_id = form
+        .version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    WebError::BadRequest(
+                        "Invalid version pin. Choose the mod version again.".into(),
+                    )
+                })
+        })
+        .transpose()?;
+
+    // URL install — skip Forge resolution entirely.
     if mod_ref.starts_with("http://") || mod_ref.starts_with("https://") {
+        if requested_version_id.is_some() {
+            return Err(WebError::BadRequest("An archive URL cannot be used with a Forge version pin. Choose the mod and version again.".into()).into());
+        }
         return install_mod_from_url(mod_ref, &state, &session, &user.username).await;
     }
 
@@ -1233,12 +1281,6 @@ pub async fn install_mod(
                 .finish());
         }
     };
-
-    let requested_version_id: Option<i64> = form
-        .version_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok());
 
     let version: crate::forge::models::ForgeVersion = if let Some(vid) = requested_version_id {
         match versions.iter().find(|v| v.id == vid) {

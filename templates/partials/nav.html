@@ -25,7 +25,7 @@
         <p>{{ user.username }} <span>{{ user.role_display_name }}</span></p>
         {% if user.has_password %}<a href="/quma/change-password">Change password</a>{% endif %}
         <form method="post" action="/quma/logout">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" id="sidebar-logout-csrf" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm btn-outline">Log out</button>
         </form>
     </div>

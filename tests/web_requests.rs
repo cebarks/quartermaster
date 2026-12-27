@@ -239,6 +239,19 @@ async fn workbench_request_retry_and_unstage() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let destination = response
+        .headers()
+        .get("Location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(destination, "/quma/mods?tab=staged");
+    let page = app.get(destination).await;
+    let html = String::from_utf8(read_body(page).await.to_vec()).unwrap();
+    assert!(
+        html.contains("id=\"staged-review\"")
+            && html.contains("Unstaged · linked requests need review")
+    );
     assert_eq!(
         app.db.lock().get_mod_request(id).unwrap().unwrap().status,
         "pending"
@@ -320,6 +333,10 @@ async fn workbench_request_legacy_stage_requires_install_not_decision() {
     let response = app.get("/quma/api/requests/tab?status=approved").await;
     let html = String::from_utf8(read_body(response).await.to_vec()).unwrap();
     assert!(html.contains("Stage install") && !html.contains("value=\"reject\""));
+    assert!(
+        html.contains("data-request-status=\"approved\"") && html.contains("Needs staging (1)")
+    );
+    assert!(html.contains("<th scope=\"col\">Status</th>"));
     let response = app
         .post_form_hx(
             "/quma/api/requests/install-all",
@@ -589,6 +606,201 @@ async fn serve_browser_fixture(app: &TestApp) {
     .unwrap();
     println!("BROWSER_FIXTURE_URL=http://{}", server.addrs()[0]);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(600), server.run()).await;
+}
+
+#[actix_web::test]
+#[ignore = "local browser reproduction with a delayed provider and disposable database"]
+async fn workbench_request_phase_race_fixture() {
+    let evidence =
+        std::path::PathBuf::from(std::env::var_os("QUMA_REQUEST_PHASE_EVIDENCE_DIR").unwrap());
+    assert!(evidence.is_absolute());
+    let app = fixture(200).await;
+    let staging = seed_state_request(&app, 42, true);
+    let drafting = seed_state_request(&app, 44, false);
+    let hash = spt_quartermaster::web::auth::hash_password("fixture-phase-local-67").unwrap();
+    app.db
+        .lock()
+        .insert_user("owner", None, Some(&hash), "admin", false)
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/mod/42/versions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(8))
+                .set_body_json(serde_json::json!({"data":[{
+                    "id":420,"version":"1.0","link":format!("{}/archive", app._mock_server.uri())
+                }]})),
+        )
+        .with_priority(1)
+        .mount(&app._mock_server)
+        .await;
+
+    let (server, port) = app.serve_loopback().await;
+    std::fs::write(evidence.join("ready.tmp"), port.to_string()).unwrap();
+    std::fs::rename(evidence.join("ready.tmp"), evidence.join("ready")).unwrap();
+    wait_ga_marker(&evidence, "stop").await;
+    server.stop(true).await;
+    {
+        let db = app.db.lock();
+        assert_eq!(
+            db.get_mod_request(staging).unwrap().unwrap().status,
+            "queued"
+        );
+        let pending = db.get_mod_request(drafting).unwrap().unwrap();
+        assert_eq!(pending.status, "pending");
+        assert!(pending.resolve_comment.is_none());
+        let ops = db.list_pending_ops().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].forge_version_id, Some(420));
+        assert!(db.get_mod_by_forge_id(42).unwrap().is_none());
+    }
+    std::fs::remove_file(evidence.join("ready")).unwrap();
+    std::fs::write(
+        evidence.join("verified"),
+        "one exact stage; unrelated request retained; no install",
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "local browser journey with a disposable database, mock Forge and private inspection double"]
+fn workbench_ga_review_fixture() {
+    queue_inspection::inspected("workbench_ga_review_fixture", || {
+        actix_web::rt::System::new().block_on(async {
+            let evidence =
+                std::path::PathBuf::from(std::env::var_os("QUMA_GA_EVIDENCE_DIR").unwrap());
+            let app = graph_fixture(200, true, false).await;
+            let hash = spt_quartermaster::web::auth::hash_password("fixture-ga-local-98").unwrap();
+            {
+                let db = app.db.lock();
+                for username in ["player", "resolver"] {
+                    let id = db.get_user_by_username(username).unwrap().unwrap().id;
+                    db.update_user_password(id, &hash).unwrap();
+                }
+                db.insert_user("owner", None, Some(&hash), "admin", false)
+                    .unwrap();
+                db.create_invite("ga-fixture-invite", None, None, Some(1))
+                    .unwrap();
+            }
+            let (server, port) = app.serve_loopback().await;
+            let ready = evidence.join("ready.tmp");
+            std::fs::write(&ready, port.to_string()).unwrap();
+            std::fs::rename(ready, evidence.join("ready")).unwrap();
+
+            wait_ga_marker(&evidence, "lose-proof").await;
+            let staged = ga_staged_snapshot(&app);
+            app.app_state.config.write().server_container = Some("unknown".into());
+            std::fs::write(
+                evidence.join("proof-unavailable"),
+                "3 exact stages; no live writes",
+            )
+            .unwrap();
+
+            wait_ga_marker(&evidence, "restore-proof").await;
+            assert_eq!(ga_staged_snapshot(&app), staged);
+            app.app_state.config.write().server_container = Some("stopped".into());
+            std::fs::write(
+                evidence.join("proof-restored"),
+                "retained intents and archives; no live writes",
+            )
+            .unwrap();
+
+            wait_ga_marker(&evidence, "stop").await;
+            server.stop(true).await;
+            let db = app.db.lock();
+            assert!(db.list_pending_ops().unwrap().is_empty());
+            let player = db.get_user_by_username("player").unwrap().unwrap().id;
+            let requests = db.list_mod_requests(None, player).unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].request.status, "installed");
+            assert_eq!(requests[0].request.target_version_id, Some(420));
+            for (id, version, dir, bytes) in [
+                (20, 200, "mod-20", "payload 20"),
+                (42, 420, "requested", "requested payload"),
+                (43, 430, "mod-43", "payload 43"),
+            ] {
+                assert_eq!(
+                    db.get_mod_by_forge_id(id)
+                        .unwrap()
+                        .unwrap()
+                        .forge_version_id,
+                    Some(version)
+                );
+                assert_eq!(
+                    std::fs::read_to_string(
+                        app.dirs()
+                            .mod_overlay()
+                            .join("SPT/user/mods")
+                            .join(dir)
+                            .join("payload")
+                    )
+                    .unwrap(),
+                    bytes
+                );
+            }
+            assert_eq!(
+                db.recent_queue_outcomes()
+                    .unwrap()
+                    .iter()
+                    .filter(|outcome| outcome.status == "applied")
+                    .count(),
+                3
+            );
+            std::fs::remove_file(evidence.join("ready")).unwrap();
+            std::fs::write(
+                evidence.join("verified"),
+                "3 exact installs; one request fulfilled; no pending operations",
+            )
+            .unwrap();
+        });
+    });
+}
+
+async fn wait_ga_marker(evidence: &std::path::Path, name: &str) {
+    let path = evidence.join(name);
+    tokio::time::timeout(std::time::Duration::from_secs(200), async {
+        while !path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture timed out waiting for {name}"));
+}
+
+fn ga_staged_snapshot(app: &TestApp) -> Vec<(i64, i64, i64, Vec<u8>)> {
+    let db = app.db.lock();
+    let player = db.get_user_by_username("player").unwrap().unwrap().id;
+    let requests = db.list_mod_requests(None, player).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].request.status, "queued");
+    assert_eq!(requests[0].request.target_version_id, Some(420));
+    let mut staged = Vec::new();
+    for op in db.list_pending_ops().unwrap() {
+        assert_eq!(
+            op.review_policy,
+            spt_quartermaster::db::queue_review::ReviewPolicy::ReviewRequired
+        );
+        let id = op.forge_mod_id.unwrap();
+        assert!(db.get_mod_by_forge_id(id).unwrap().is_none());
+        let archive = std::path::PathBuf::from(op.archive_path.unwrap());
+        assert!(archive.starts_with(&app.dirs().root));
+        staged.push((
+            id,
+            op.forge_version_id.unwrap(),
+            op.id,
+            std::fs::read(archive).unwrap(),
+        ));
+    }
+    staged.sort_unstable_by_key(|op| op.0);
+    assert_eq!(
+        staged.iter().map(|op| (op.0, op.1)).collect::<Vec<_>>(),
+        [(20, 200), (42, 420), (43, 430)]
+    );
+    let overlay = app.dirs().mod_overlay().join("SPT/user/mods");
+    assert!(["mod-20", "requested", "mod-43"]
+        .into_iter()
+        .all(|dir| !overlay.join(dir).exists()));
+    staged
 }
 
 #[actix_web::test]
@@ -1765,7 +1977,7 @@ async fn fix1_f5_native_forms_and_post_redirect_get() {
         .to_str()
         .unwrap();
     assert!(
-        location == "/quma/mods#requests",
+        location == "/quma/mods?tab=requests&request_status=pending",
         "native navigation must have a clean same-origin destination"
     );
     assert_eq!(app.db.lock().get_request_status_log(id).unwrap().len(), 1);
@@ -2053,6 +2265,135 @@ async fn fix3_request_controls_have_stable_identity_and_hidden_disclosures() {
 }
 
 #[actix_web::test]
+async fn workbench_request_phase_is_a_native_deep_link() {
+    use spt_quartermaster::db::requests::RequestStatus;
+    let mut app = fixture(200).await;
+    seed_state_request(&app, 44, false);
+    let history = seed_state_request(&app, 45, false);
+    app.db
+        .lock()
+        .transition_request_status(
+            history,
+            &[RequestStatus::Pending],
+            RequestStatus::Rejected,
+            None,
+            None,
+        )
+        .unwrap();
+    app.login_as("player", "pass").await;
+
+    let selected = app
+        .get("/quma/mods?tab=requests&request_status=completed&q=kept+query&status=updates")
+        .await;
+    assert_eq!(selected.status(), StatusCode::OK);
+    let html = String::from_utf8(read_body(selected).await.to_vec()).unwrap();
+    assert!(html.contains("data-request-status=\"completed\"") && html.contains("Fixture 45"));
+    assert!(!html.contains("Fixture 44"));
+    let link = html
+        .split("id=\"request-tab-pending\"")
+        .nth(1)
+        .unwrap()
+        .split('>')
+        .next()
+        .unwrap()
+        .replace("&#38;", "&")
+        .replace("&amp;", "&");
+    assert!(
+        link.contains(
+            "href=\"/quma/mods?tab=requests&request_status=pending&q=kept+query&status=updates\""
+        ),
+        "both request phase and separate library filter should survive native navigation"
+    );
+
+    let fallback = app
+        .get("/quma/mods?tab=requests&request_status=other")
+        .await;
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let html = String::from_utf8(read_body(fallback).await.to_vec()).unwrap();
+    assert!(html.contains("data-request-status=\"pending\"") && html.contains("Fixture 44"));
+}
+
+#[actix_web::test]
+async fn workbench_vote_actions_have_names_and_state() {
+    let mut app = fixture(200).await;
+    let id = seed_state_request(&app, 44, false);
+    app.login_as("player", "pass").await;
+    let response = app.get("/quma/mods?tab=requests").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(read_body(response).await.to_vec()).unwrap();
+    for (action, name) in [
+        ("upvote", "Upvote"),
+        ("downvote", "Downvote"),
+        ("vote-comment-toggle", "Add a vote comment"),
+    ] {
+        let marker = format!("id=\"request-{action}-{id}\"");
+        let attrs = html
+            .split(&marker)
+            .nth(1)
+            .unwrap()
+            .split('>')
+            .next()
+            .unwrap();
+        assert!(
+            attrs.contains(&format!("aria-label=\"{name}\"")),
+            "{action} needs a meaningful name"
+        );
+        if action == "vote-comment-toggle" {
+            assert!(attrs.contains("aria-expanded=\"false\""));
+            assert!(attrs.contains(&format!("aria-controls=\"vote-comment-{id}\"")));
+        } else {
+            assert!(attrs.contains("aria-pressed=\"false\""));
+        }
+    }
+}
+
+#[actix_web::test]
+async fn workbench_two_htmx_votes_keep_sidebar_logout_usable() {
+    let mut app = fixture(200).await;
+    let ids = [
+        seed_state_request(&app, 44, false),
+        seed_state_request(&app, 45, false),
+    ];
+    app.login_as("player", "pass").await;
+    let response = app.get("/quma/mods?tab=requests").await;
+    let html = String::from_utf8(read_body(response).await.to_vec()).unwrap();
+    let original =
+        common::extract_csrf_token(html.split("action=\"/quma/logout\"").nth(1).unwrap()).unwrap();
+    let mut sidebar = original.clone();
+    let mut csrf = original;
+    for id in ids {
+        let response = app
+            .post_form_hx(
+                &format!("/quma/api/requests/{id}/vote"),
+                &format!("csrf_token={csrf}&upvote=true"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let fragment = String::from_utf8(read_body(response).await.to_vec()).unwrap();
+        if let Some(token) = fragment.split("id=\"sidebar-logout-csrf\"").nth(1) {
+            assert!(token
+                .split('>')
+                .next()
+                .unwrap()
+                .contains("hx-swap-oob=\"outerHTML\""));
+            sidebar = common::extract_csrf_token(token).unwrap();
+        }
+        csrf = common::extract_csrf_token(&fragment).unwrap();
+    }
+    let logout = app
+        .post_form("/quma/logout", &format!("csrf_token={sidebar}"))
+        .await;
+    assert_eq!(
+        logout.status(),
+        StatusCode::SEE_OTHER,
+        "sidebar must still be usable without another GET"
+    );
+    let private = app.get("/quma/mods?tab=requests").await;
+    assert_eq!(private.status(), StatusCode::SEE_OTHER);
+    assert_eq!(private.headers().get("location").unwrap(), "/quma/login");
+}
+
+#[actix_web::test]
 async fn fix2_n3_retained_create_token_follows_two_bulk_posts() {
     let mut app = fixture(200).await;
     seed_state_request(&app, 44, true);
@@ -2238,7 +2579,7 @@ async fn check_bulk_outcomes(enhanced: bool) {
         "bulk result must identify each eligible request"
     );
     assert!(html.contains("Unavailable Q") && html.contains("failed") && html.contains("1.0"));
-    assert!(html.contains("Approved (1)") && html.contains("Awaiting installation (1)"));
+    assert!(html.contains("Needs staging (1)") && html.contains("Awaiting installation (1)"));
     assert!(
         !html.contains("View batch")
             && !html.contains("queued-")
@@ -2281,8 +2622,46 @@ async fn workbench_request_fulfilled_history() {
         "installed"
     );
     assert!(!app.db.lock().has_active_request_for_mod(42).unwrap());
+    {
+        use spt_quartermaster::db::requests::RequestStatus;
+        let db = app.db.lock();
+        let user = db.get_user_by_username("player").unwrap().unwrap();
+        let rejected = db
+            .create_mod_request(
+                user.id,
+                599,
+                "Rejected fixture",
+                None,
+                None,
+                "unknown",
+                None,
+            )
+            .unwrap();
+        assert!(db
+            .transition_request_status(
+                rejected,
+                &[RequestStatus::Pending],
+                RequestStatus::Rejected,
+                None,
+                None,
+            )
+            .unwrap());
+    }
     app.login_as("player", "pass").await;
     let response = app.get("/quma/api/requests/tab?status=completed").await;
+    assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(read_body(response).await.to_vec()).unwrap();
-    assert!(html.contains("Previously fulfilled") && html.contains("no longer installed"));
+    assert!(html.contains("data-request-status=\"completed\"") && html.contains("History (2)"));
+    let outcomes: Vec<_> = html
+        .split("<td class=\"request-outcome\">")
+        .skip(1)
+        .map(|cell| cell.split_once("</td>").unwrap().0)
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes
+        .iter()
+        .any(|cell| cell.contains("Previously fulfilled") && cell.contains("no longer installed")));
+    assert!(outcomes.iter().any(|cell| cell.contains("Rejected")));
+    assert_eq!(html.matches("colspan=\"5\"").count(), 2);
+    assert!(!html.contains("View batch") && !html.contains("Approve &amp; stage"));
 }

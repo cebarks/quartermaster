@@ -78,8 +78,7 @@ struct RequestResultTemplate {
 #[derive(Template)]
 #[template(path = "mods/partials/search_results.html")]
 struct SearchResultsTemplate {
-    results: Vec<crate::web::handlers::common::ForgeSearchResult>,
-    error: Option<String>,
+    search: super::common::ForgeSearch,
 }
 
 struct RequestFeedback {
@@ -133,7 +132,9 @@ struct RequestWorkbenchTemplate {
     approved_count: usize,
     queued_count: usize,
     completed_count: usize,
+    library_suffix: String,
     refresh_create_token: bool,
+    refresh_logout_token: bool,
     messages: Vec<RequestFeedback>,
 }
 
@@ -144,6 +145,23 @@ fn request_tab(status: &str) -> &str {
         "pending" | "approved" | "queued" => status,
         _ => "completed",
     }
+}
+
+fn selected_phase(status: Option<&str>) -> &str {
+    match status {
+        Some(phase @ ("pending" | "approved" | "queued" | "completed")) => phase,
+        _ => "pending",
+    }
+}
+
+fn library_context(req: &HttpRequest) -> String {
+    req.headers()
+        .get("HX-Current-URL")
+        .and_then(|url| reqwest::Url::parse(url.to_str().ok()?).ok())
+        .filter(|url| url.path() == "/quma/mods")
+        .and_then(|url| web::Query::<super::mods::ModListQuery>::from_query(url.query()?).ok())
+        .map(|query| query.library_suffix())
+        .unwrap_or_default()
 }
 
 impl RequestWorkbenchTemplate {
@@ -176,7 +194,9 @@ impl RequestWorkbenchTemplate {
             approved_count: counts[1],
             queued_count: counts[2],
             completed_count: counts[3],
+            library_suffix: String::new(),
             refresh_create_token: false,
+            refresh_logout_token: false,
         }
     }
 }
@@ -214,7 +234,10 @@ async fn request_response(
             },
         );
         return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", "/quma/mods#requests"))
+            .insert_header((
+                "Location",
+                format!("/quma/mods?tab=requests&request_status={status}"),
+            ))
             .finish());
     }
     let db = state.db.clone();
@@ -226,7 +249,9 @@ async fn request_response(
     let csrf_token = csrf::get_or_create_token(session);
     let mut workbench =
         RequestWorkbenchTemplate::new(user, csrf_token.clone(), all, status, messages);
+    workbench.library_suffix = library_context(req);
     workbench.refresh_create_token = enhanced && !include_form;
+    workbench.refresh_logout_token = enhanced;
     let html = workbench.render().map_err(WebError::from)?;
     let html = if include_form || !enhanced {
         RequestsTabTemplate {
@@ -429,7 +454,7 @@ pub async fn requests_tab(
 ) -> actix_web::Result<Html> {
     let user = require_auth(&req)?;
     Ok(Html::new(
-        render_requests_tab(&state, user, &session).await?,
+        render_requests_tab(&state, user, &session, None, "").await?,
     ))
 }
 
@@ -437,6 +462,8 @@ pub(super) async fn render_requests_tab(
     state: &Data<AppState>,
     user: SessionUser,
     session: &Session,
+    phase: Option<&str>,
+    library_suffix: &str,
 ) -> actix_web::Result<String> {
     let csrf_token = csrf::get_or_create_token(session);
 
@@ -496,10 +523,15 @@ pub(super) async fn render_requests_tab(
         }
     }
 
-    let workbench_html =
-        RequestWorkbenchTemplate::new(user, csrf_token.clone(), all_requests, "pending", vec![])
-            .render()
-            .map_err(WebError::from)?;
+    let mut workbench = RequestWorkbenchTemplate::new(
+        user,
+        csrf_token.clone(),
+        all_requests,
+        selected_phase(phase),
+        vec![],
+    );
+    workbench.library_suffix = library_suffix.to_owned();
+    let workbench_html = workbench.render().map_err(WebError::from)?;
     let tmpl = RequestsTabTemplate {
         workbench_html,
         csrf_token,
@@ -515,8 +547,8 @@ pub async fn search_mods(
     let _user = require_auth(&req)?;
     let q = query.q.as_deref().unwrap_or("");
 
-    let (results, error) = crate::web::handlers::common::forge_search(&state.forge, q).await;
-    let tmpl = SearchResultsTemplate { results, error };
+    let search = super::common::forge_search(&state.forge, q).await;
+    let tmpl = SearchResultsTemplate { search };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 
@@ -1023,7 +1055,10 @@ pub async fn request_tab_body(
         .await
         .map_err(WebError::from)?
         .map_err(WebError::from)?;
-    let tmpl = RequestWorkbenchTemplate::new(user, csrf_token, requests, &query.status, vec![]);
+    let mut tmpl = RequestWorkbenchTemplate::new(user, csrf_token, requests, &query.status, vec![]);
+    tmpl.library_suffix = library_context(&req);
+    tmpl.refresh_create_token = true;
+    tmpl.refresh_logout_token = true;
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 

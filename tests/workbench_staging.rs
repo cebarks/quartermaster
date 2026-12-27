@@ -225,11 +225,16 @@ async fn bulk_results(running: bool, queue_changes: bool) {
     app.login_as("admin", "password").await;
     let csrf = app.csrf_token_from("/quma/mods").await;
     let available = app.get("/quma/api/mods/update-status").await;
-    let available =
-        String::from_utf8(actix_web::test::read_body(available).await.to_vec()).unwrap();
-    assert!(
-        available.contains("Update available:") && available.contains("id=\"stage-update-"),
-        "available updates are not installed or staged targets and retain stable action IDs"
+    let status: serde_json::Value = actix_web::test::read_body_json(available).await;
+    let available = status
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|v| v["status"] == "available")
+        .count();
+    assert_eq!(
+        available, 2,
+        "offers do not depend on applying or staging the targets"
     );
     let response = if running {
         app.post_form_hx("/quma/mods/update-all", &format!("csrf_token={csrf}"))

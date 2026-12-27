@@ -143,6 +143,140 @@ async fn task_visibility_applies_to_reads_and_dismissals() {
 }
 
 #[actix_web::test]
+async fn workbench_desktop_review_disclosure() {
+    let mut app = TestAppBuilder::new()
+        .with_user("manager", "pass", "admin")
+        .build()
+        .await;
+    app.app_state.config.write().server_container = None;
+    seed_private_pending_item(&app);
+    let archive = app.dirs().root.join("desktop-review.zip");
+    std::fs::write(&archive, b"inert artifact projection fixture").unwrap();
+    {
+        let db = app.db.lock();
+        db.insert_mod(
+            Some(987),
+            Some(9870),
+            "Pinned prerequisite",
+            None,
+            "3.0",
+            "forge",
+            None,
+            None,
+        )
+        .unwrap();
+        db.insert_pending_op(&InsertPendingOp {
+            origin: "web",
+            review_policy: spt_quartermaster::db::queue_review::ReviewPolicy::ReviewRequired,
+            action: QueueAction::Install,
+            forge_mod_id: Some(58),
+            forge_version_id: Some(580),
+            mod_name: "Ready for review fixture",
+            metadata: Some(
+                r#"{"version":"2.1","dependencies":[{"forge_mod_id":987,"version_id":9870}]}"#,
+            ),
+            queued_by: Some("manager"),
+            item_type: "mod",
+            forge_addon_id: None,
+            archive_path: archive.to_str(),
+            source: "forge",
+            source_url: None,
+        })
+        .unwrap();
+    }
+    app.login_as("manager", "pass").await;
+    let response = app.get("/quma/api/queue/content").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    assert_eq!(body.matches("Apply unavailable").count(), 1);
+    assert!(body.contains("No managed server is configured."));
+    assert!(!body.contains("action=\"/quma/queue/apply\""));
+    assert!(!body.contains("data-review-confirm"));
+    assert!(body.contains("Review blocked") && body.contains("Artifact identity unavailable"));
+    assert!(body.contains("No staged changes in this scope."));
+    let (summary, diagnostics) = body
+        .split_once("<details class=\"staged-review-details\">")
+        .unwrap();
+    assert!(summary.contains("Ready for review fixture") && summary.contains("absent → 2.1"));
+    assert!(summary.contains(">Ready for review</span>"));
+    assert!(
+        summary.contains("Declared prerequisites: ")
+            && summary.contains("mod 987 at version ID 9870")
+    );
+    assert!(!summary.contains("Artifact SHA256") && !summary.contains("Review identity:"));
+    assert!(
+        diagnostics.contains("Artifact SHA256") && diagnostics.contains("Target version ID: 580")
+    );
+    assert!(diagnostics.contains("Review identity:"));
+}
+
+#[actix_web::test]
+async fn workbench_desktop_review_shows_removal_order_before_details() {
+    use spt_quartermaster::queue::stage::{removal_preview, stage_lifecycle, RemovalRoot};
+
+    let mut app = TestAppBuilder::new()
+        .with_user("manager", "pass", "admin")
+        .build()
+        .await;
+    {
+        let db = app.db.lock();
+        let root = db
+            .insert_mod(
+                Some(701),
+                Some(7010),
+                "Removal root",
+                None,
+                "1.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let child = db
+            .insert_mod(
+                Some(702),
+                Some(7020),
+                "Dependent mod",
+                None,
+                "2.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        db.insert_dependency(child, Some(root), Some(701), Some("Removal root"), None)
+            .unwrap();
+        let root = RemovalRoot::Mod(root);
+        let preview = removal_preview(&db, root).unwrap();
+        stage_lifecycle(
+            &db,
+            root,
+            QueueAction::Remove,
+            Some(&preview.digest),
+            "manager",
+        )
+        .unwrap();
+    }
+    app.login_as("manager", "pass").await;
+    let response = app.get("/quma/api/queue/content").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    let (summary, details) = body
+        .split_once("<details class=\"staged-review-details\">")
+        .unwrap();
+    let order = summary
+        .split_once("aria-label=\"Confirmed removal set\"")
+        .unwrap()
+        .1
+        .split_once("</ol>")
+        .unwrap()
+        .0;
+    assert!(order.find("Dependent mod — 2.0").unwrap() < order.find("Removal root — 1.0").unwrap());
+    assert!(!order.contains("ID 702"));
+    assert!(details.contains("Dependent mod: mod ID"));
+}
+
+#[actix_web::test]
 async fn reviewed_queue_get_shows_scopes_and_legacy_blocker() {
     let mut app = TestAppBuilder::new()
         .with_user("manager", "pass", "admin")
@@ -189,7 +323,12 @@ async fn reviewed_queue_get_shows_scopes_and_legacy_blocker() {
         assert!(html.contains(text), "missing {text}: {html}");
     }
     assert!(!html.contains("Apply All"));
-    assert!(html.contains("Reviewed Apply is unavailable"));
+    assert!(!html.contains("action=\"/quma/queue/apply\""));
+    assert_eq!(
+        html.matches("No changes in this scope are ready to apply.")
+            .count(),
+        2
+    );
 }
 
 #[actix_web::test]

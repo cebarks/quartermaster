@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Review staged changes — Quartermaster{% endblock %}
+{% block flash %}{% endblock %}
+{% block content %}
+<div class="card">
+    <h1>Apply was not accepted</h1>
+    <p style="overflow-wrap:anywhere">{{ message }}</p>
+    <p>Check what is still staged and read any recent outcomes before making a new confirmation.</p>
+    <a href="/quma/mods?tab=staged" class="btn btn-primary">Review staged changes</a>
+</div>
+{% endblock %}

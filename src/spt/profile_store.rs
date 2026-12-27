@@ -101,34 +101,20 @@ fn validate_profile_name(name: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct ProfileWriter {
-    scope: ScopedDir,
-}
-
-impl ProfileWriter {
-    pub(crate) fn open(dirs: &QumaDirs) -> Result<Self> {
-        let root = dirs.profile_write_root()?;
-        std::fs::create_dir_all(&root)?;
-        let layer = ScopedDir::open(&root)?;
-        let relative = dirs
-            .server_runtime_dir()?
-            .strip_prefix(&dirs.spt_server)?
-            .join("user/profiles");
-        layer.require_unaliased_directories(&relative)?;
-        layer.create_dir_all(&relative)?;
-        Ok(Self {
-            scope: layer.child(&relative)?,
-        })
-    }
-
-    pub(crate) fn copy_from(&self, name: &Path, source: &mut File) -> Result<u64> {
-        validate_profile_name(name)?;
-        let metadata = source.metadata()?;
-        ensure!(metadata.is_file(), "backup profile is not a regular file");
-        let mut target = self.scope.create_file(name)?;
-        target.set_permissions(metadata.permissions())?;
-        Ok(std::io::copy(source, &mut target)?)
-    }
+/// Select the writable profile entry without creating live directories. A
+/// confined leaf alias is retained; directory aliases and escapes are refused.
+pub(crate) fn restore_target(dirs: &QumaDirs, name: &Path) -> Result<std::path::PathBuf> {
+    validate_profile_name(name)?;
+    let profiles = dirs.profiles_dir()?;
+    let relative = profiles.strip_prefix(&dirs.root)?;
+    let installation = ScopedDir::open(&dirs.root)?;
+    installation.require_unaliased_directories(relative)?;
+    let target = installation.resolve(&relative.join(name))?;
+    ensure!(
+        target.starts_with(relative),
+        "profile restore leaves the writable profile directory"
+    );
+    Ok(dirs.root.join(target))
 }
 
 #[cfg(test)]
@@ -199,26 +185,20 @@ mod tests {
     }
 
     #[test]
-    fn scoped_profile_writer_retains_confined_leaf_aliases() {
+    fn profile_restore_selects_confined_leaf_alias_without_writing() {
         use std::os::unix::fs::symlink;
-        let (tmp, dirs, _base, upper) = fixture();
-        std::fs::write(upper.join("target.json"), "old").unwrap();
+        let (_tmp, dirs, _base, upper) = fixture();
+        let target = upper.join("target.json");
+        std::fs::write(&target, "old").unwrap();
         symlink("target.json", upper.join("alias.json")).unwrap();
-        let source_path = tmp.path().join("saved.json");
-        std::fs::write(&source_path, "saved").unwrap();
-        let mut source = File::open(source_path).unwrap();
-        ProfileWriter::open(&dirs)
-            .unwrap()
-            .copy_from(Path::new("alias.json"), &mut source)
-            .unwrap();
+        assert_eq!(
+            restore_target(&dirs, Path::new("alias.json")).unwrap(),
+            target
+        );
         assert!(std::fs::symlink_metadata(upper.join("alias.json"))
             .unwrap()
-            .file_type()
             .is_symlink());
-        assert_eq!(
-            std::fs::read_to_string(upper.join("target.json")).unwrap(),
-            "saved"
-        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "old");
     }
 
     #[test]

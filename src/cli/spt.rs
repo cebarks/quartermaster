@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 
+use crate::server_transition::{require_no_restore_recovery, TransitionGuard};
 use crate::spt::detect::read_spt_version;
 use crate::spt::releases;
 
@@ -24,7 +25,7 @@ pub async fn run(action: &SptAction, ctx: &CliContext) -> Result<()> {
     match action {
         SptAction::Version => version(ctx),
         SptAction::Check => check(ctx).await,
-        SptAction::Update { yes } => update(ctx, *yes).await,
+        SptAction::Update { yes } => update(ctx, *yes, releases::get_latest_release()).await,
     }
 }
 
@@ -54,9 +55,14 @@ async fn check(ctx: &CliContext) -> Result<()> {
     Ok(())
 }
 
-async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
+async fn update(
+    ctx: &CliContext,
+    skip_confirm: bool,
+    latest_release: impl std::future::Future<Output = Result<releases::SptRelease>>,
+) -> Result<()> {
     let installed = &ctx.spt_info.spt_version;
-    let latest = releases::get_latest_release().await?;
+    require_no_restore_recovery(&ctx.dirs)?;
+    let latest = latest_release.await?;
 
     if latest.version == *installed {
         println!("SPT {} is already the latest version.", installed);
@@ -95,6 +101,7 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
         }
     })
     .await?;
+    let _transition = TransitionGuard::try_acquire(&ctx.dirs)?;
     downloaded.ensure_compatible(&ctx.dirs.spt_server)?;
 
     // Stop server if running
@@ -153,4 +160,38 @@ async fn update(ctx: &CliContext, skip_confirm: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config, db::Database, dirs::QumaDirs, forge::client::ForgeClient,
+        spt::detect::SptInfo,
+    };
+
+    #[tokio::test]
+    async fn spt_update_refuses_restore_recovery_before_release_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root
+            .path()
+            .join(crate::server_transition::RESTORE_RECOVERY_FILE);
+        std::fs::write(&marker, "fixture inventory").unwrap();
+        let ctx = CliContext {
+            dirs: QumaDirs::from_legacy(root.path().into()),
+            spt_info: SptInfo {
+                root: root.path().into(),
+                spt_version: "4.0.0".into(),
+                tarkov_version: "1".into(),
+            },
+            config: Config::default(),
+            db: Database::open_in_memory().unwrap(),
+            forge: ForgeClient::with_base_url("http://127.0.0.1:1".into()).unwrap(),
+            container_mgr: None,
+        };
+        let provider = async { anyhow::bail!("fixture provider was consulted") };
+        let error = update(&ctx, true, provider).await.unwrap_err();
+        assert!(error.to_string().contains("Restore recovery required"));
+        assert_eq!(std::fs::read(marker).unwrap(), b"fixture inventory");
+    }
 }

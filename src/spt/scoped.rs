@@ -225,9 +225,13 @@ impl ScopedDir {
     }
 
     pub(crate) fn file_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>> {
-        let child = self.child(path)?;
-        let names = child
-            .dir
+        self.verify_identity()?;
+        let dir = if path.as_os_str().is_empty() {
+            self.dir.try_clone()?
+        } else {
+            self.child(path)?.dir
+        };
+        let names = dir
             .entries()?
             .map(|entry| Ok(entry?.file_name()))
             .collect::<Result<_>>()?;
@@ -361,6 +365,58 @@ impl ScopedDir {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         Ok(self.dir.open_with(relative, &options)?.into_std())
+    }
+
+    pub(crate) fn create_private_file(&self, path: &Path) -> Result<File> {
+        use cap_std::fs::OpenOptionsExt;
+        validate_relative(path)?;
+        self.verify_identity()?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        Ok(self.dir.open_with(path, &options)?.into_std())
+    }
+
+    pub(crate) fn entry_metadata(&self, path: &Path) -> Result<cap_std::fs::Metadata> {
+        validate_relative(path)?;
+        self.verify_identity()?;
+        Ok(self.dir.symlink_metadata(path)?)
+    }
+
+    pub(crate) fn create_directory(&self, path: &Path) -> Result<()> {
+        validate_relative(path)?;
+        self.verify_identity()?;
+        Ok(self.dir.create_dir(path)?)
+    }
+
+    pub(crate) fn remove_empty_directory(&self, path: &Path) -> Result<()> {
+        validate_relative(path)?;
+        self.verify_identity()?;
+        Ok(self.dir.remove_dir(path)?)
+    }
+
+    pub(crate) fn remove_restore_workspace(&self, path: &Path) -> Result<()> {
+        validate_relative(path)?;
+        self.verify_identity()?;
+        Ok(self.dir.remove_dir_all(path)?)
+    }
+
+    /// Rename directory entries, never the target of a final symlink.
+    pub(crate) fn rename_entry(&self, from: &Path, to: &Path) -> Result<()> {
+        validate_relative(from)?;
+        validate_relative(to)?;
+        self.verify_identity()?;
+        Ok(self.dir.rename(from, &self.dir, to)?)
+    }
+
+    pub(crate) fn sync_directory(&self, path: &Path) -> Result<()> {
+        self.verify_identity()?;
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            validate_relative(path)?;
+            path
+        };
+        Ok(self.dir.open(path)?.into_std().sync_all()?)
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> Result<()> {
