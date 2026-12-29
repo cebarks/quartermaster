@@ -12,9 +12,10 @@
     </div>
     {% if user.can("mods.update") %}
     <form method="post" action="/quma/mods/update-all" style="display:inline"
-          onsubmit="return confirm('Update all {{ total }} mods?')">
+          onsubmit="return confirm('Stage updates for all {{ total }} mods?')">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Update All</button>
+        <input type="hidden" name="targets" value="{{ targets }}">
+        <button type="submit" class="btn btn-sm btn-outline">{% call icons::refresh() %}{% endcall %} Stage updates</button>
     </form>
     {% endif %}
 </div>
@@ -37,7 +38,8 @@
         {% if user.can("mods.update") %}
         <form method="post" action="/quma/mods/{{ e.db_id }}/update" style="display:inline">
             <input type="hidden" name="csrf_token" value="{{ e.csrf_token }}">
-            <button type="submit" class="btn btn-sm">{% call icons::refresh() %}{% endcall %} Update</button>
+            <input type="hidden" name="target" value="{{ e.target }}">
+            <button type="submit" class="btn btn-sm">{% call icons::refresh() %}{% endcall %} Stage update</button>
         </form>
         {% endif %}
     </div>
@@ -75,15 +77,13 @@
 {% endif %}
 {% endif %}
 {% else %}
-<div class="flex-between">
-    <div style="display: flex; align-items: center; gap: 0.5rem">
-        <h2 style="margin: 0">Updates</h2>
-        <button class="btn btn-sm btn-outline"
-                hx-post="/quma/api/mods/refresh-updates"
-                hx-swap="none"
-                hx-on::after-request="htmx.trigger('#updates-carousel-inner', 'refreshUpdates')"
-                title="Check for updates">{% call icons::refresh() %}{% endcall %}</button>
-    </div>
+<div class="workbench-actions">
+    <span class="text-sm"><strong>Updates:</strong>
+        <span class="text-muted">{% if resolution_failed %}Update checks incomplete{% else %}All mods are up to date{% endif %}</span>
+    </span>
+    <button type="button" class="btn btn-sm btn-outline"
+            hx-post="/quma/api/mods/refresh-updates"
+            hx-swap="none"
+            hx-on::after-request="htmx.trigger('#updates-carousel-inner', 'refreshUpdates')">Check for updates</button>
 </div>
-<p class="text-muted" style="margin: 0.5rem 0 0">{% call icons::check() %}{% endcall %} All mods are up to date</p>
 {% endif %}

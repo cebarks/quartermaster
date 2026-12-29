@@ -4,6 +4,8 @@
 {% block title %}History: {{ filename }} — {{ mod_name }} — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("configs", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("configs", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>{{ mod_name }} / {{ filename }} — History</h1>
 
 {% if !server_stopped %}
@@ -45,4 +47,5 @@
     </table>
 </div>
 {% endif %}
+</div>
 {% endblock %}

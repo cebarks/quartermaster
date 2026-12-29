@@ -9,6 +9,26 @@ use anyhow::{bail, Context, Result};
 
 type Svm = Arc<parking_lot::RwLock<Option<crate::svm::SvmManager>>>;
 
+pub(crate) const RESTORE_RECOVERY_FILE: &str = ".quma-restore-recovery.json";
+
+pub(crate) fn restore_recovery_pending(dirs: &QumaDirs) -> bool {
+    // A corrupt file, symlink, directory or unreadable record is still a hold.
+    !matches!(
+        std::fs::symlink_metadata(dirs.root.join(RESTORE_RECOVERY_FILE)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+pub(crate) fn require_no_restore_recovery(dirs: &QumaDirs) -> Result<()> {
+    if restore_recovery_pending(dirs) {
+        bail!(
+            "Restore recovery required; keep the server stopped and inspect {} before continuing (see Restore recovery in USAGE.md)",
+            dirs.root.join(RESTORE_RECOVERY_FILE).display()
+        );
+    }
+    Ok(())
+}
+
 /// A known running server refused stopped-state preparation.
 #[derive(Debug)]
 pub(crate) struct ServerRunning;
@@ -40,6 +60,12 @@ impl Drop for TransitionGuard {
 
 impl TransitionGuard {
     pub fn try_acquire(dirs: &QumaDirs) -> Result<Arc<Self>> {
+        let guard = Self::lock(dirs)?;
+        require_no_restore_recovery(dirs)?;
+        Ok(guard)
+    }
+
+    fn lock(dirs: &QumaDirs) -> Result<Arc<Self>> {
         let root = dirs
             .root
             .canonicalize()
@@ -65,11 +91,16 @@ impl TransitionGuard {
             root_dir,
             file,
         });
-        guard.validate(dirs)?;
+        guard.validate_ownership(dirs)?;
         Ok(guard)
     }
 
     pub fn validate(&self, dirs: &QumaDirs) -> Result<()> {
+        self.validate_ownership(dirs)?;
+        require_no_restore_recovery(dirs)
+    }
+
+    fn validate_ownership(&self, dirs: &QumaDirs) -> Result<()> {
         if self.root != dirs.root.canonicalize()? {
             bail!("transition guard belongs to another installation");
         }
@@ -104,11 +135,20 @@ fn validate_lock_metadata(meta: &std::fs::Metadata) -> Result<()> {
 pub struct PreparedUpdate {
     guard: Arc<TransitionGuard>,
     svm: Option<Svm>,
+    managed_stop: bool,
 }
 
 impl PreparedUpdate {
     pub fn validate(&self, dirs: &QumaDirs) -> Result<()> {
         self.guard.validate(dirs)
+    }
+
+    pub(crate) fn guard(&self) -> Arc<TransitionGuard> {
+        self.guard.clone()
+    }
+
+    pub(crate) fn managed_stop_verified(&self) -> bool {
+        self.managed_stop
     }
 
     pub(crate) fn svm(&self) -> Option<&Svm> {
@@ -172,6 +212,24 @@ pub(crate) fn preflight_clean_publication(db: &crate::db::Database) -> Result<()
 pub async fn acquire(dirs: &QumaDirs) -> Result<Arc<TransitionGuard>> {
     let dirs = dirs.clone();
     tokio::task::spawn_blocking(move || TransitionGuard::try_acquire(&dirs)).await?
+}
+
+/// Explicit Stop can retain exclusion during a recovery hold. The resulting
+/// guard still cannot validate for preparation, Apply, or other mutations.
+pub(crate) async fn acquire_for_stop(dirs: &QumaDirs) -> Result<Arc<TransitionGuard>> {
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || TransitionGuard::lock(&dirs)).await?
+}
+
+/// Inspect under installation ownership without lifecycle changes.
+pub async fn check_running(
+    guard: &TransitionGuard,
+    config: &Config,
+    dirs: &QumaDirs,
+    container_mgr: Option<&ContainerManager>,
+) -> Result<bool> {
+    guard.validate(dirs)?;
+    server_running_for_update(config, dirs, container_mgr).await
 }
 
 /// Local retirement must never stop or detach the operator's server.
@@ -283,13 +341,11 @@ pub async fn prepare_update(
     container_mgr: Option<&ContainerManager>,
     svm: Option<Svm>,
 ) -> Result<PreparedUpdate> {
-    guard.validate(dirs)?;
-    let managed = config.server_container.is_some();
-    let running = server_running_for_update(config, dirs, container_mgr).await?;
+    let running = check_running(&guard, config, dirs, container_mgr).await?;
     prepare_stopped(
         guard,
         dirs,
-        managed,
+        config.server_container.is_some(),
         running,
         svm,
         |dirs| Ok(!dirs.is_legacy() && dirs.spt_overlay().is_mounted()?),
@@ -312,7 +368,11 @@ async fn prepare_stopped(
         return Err(ServerRunning.into());
     }
     let dirs = dirs.clone();
-    let prepared = PreparedUpdate { guard, svm };
+    let prepared = PreparedUpdate {
+        guard,
+        svm,
+        managed_stop: managed,
+    };
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm.as_ref().map(|s| s.write());

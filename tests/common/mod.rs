@@ -28,6 +28,9 @@ pub struct TestAppBuilder {
     api_token: Option<String>,
     proxy_auth: bool,
     nested_layout: bool,
+    fika_installed: bool,
+    mock_fika: bool,
+    managed_container: Option<String>,
     headless_service: bool,
     fika_client: Option<Arc<spt_quartermaster::fika::client::FikaClient>>,
 }
@@ -43,6 +46,9 @@ impl TestAppBuilder {
             api_token: None,
             proxy_auth: false,
             nested_layout: false,
+            fika_installed: false,
+            mock_fika: false,
+            managed_container: None,
             headless_service: false,
             fika_client: None,
         }
@@ -102,6 +108,23 @@ impl TestAppBuilder {
 
     pub fn with_nested_layout(mut self) -> Self {
         self.nested_layout = true;
+        self
+    }
+
+    /// Enable the Fika feature flag for navigation and page fixture coverage.
+    pub fn with_fika_installed(mut self) -> Self {
+        self.fika_installed = true;
+        self
+    }
+
+    pub fn with_mock_fika(mut self) -> Self {
+        self.fika_installed = true;
+        self.mock_fika = true;
+        self
+    }
+
+    pub fn with_managed_container(mut self, name: &str) -> Self {
+        self.managed_container = Some(name.to_owned());
         self
     }
 
@@ -190,6 +213,7 @@ impl TestAppBuilder {
             proxy_auth: true,
             // Never discover or queue against a developer's live SPT server.
             server_port: Some(1),
+            server_container: self.managed_container.clone(),
             external_url: self.external_url.clone(),
             ..Config::default()
         };
@@ -220,29 +244,50 @@ impl TestAppBuilder {
         let log_level_counts = Arc::new(parking_lot::RwLock::new(
             db_arc.lock().log_counts_by_level().unwrap_or_default(),
         ));
-        let container_mgr = self
-            .headless_service
-            .then(|| Arc::new(spt_quartermaster::container::ContainerManager::new(1).unwrap()));
-        let headless_service = container_mgr.as_ref().map(|mgr| {
-            let states = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-            spt_quartermaster::headless::HeadlessService::new(
-                (**mgr).clone(),
-                config_arc.clone(),
-                config_path.clone(),
-                Arc::new(parking_lot::Mutex::new(())),
-                Arc::new(dirs.clone()),
-                db_arc.clone(),
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                states,
-                self.fika_client.clone(),
-                Arc::new(parking_lot::Mutex::new(())),
-                forge.clone(),
-                events_tx.clone(),
-            )
+        let container_mgr =
+            (self.headless_service || self.managed_container.is_some()).then(|| {
+                Arc::new(
+                    spt_quartermaster::container::ContainerManager::new(
+                        config.container_stop_timeout,
+                    )
+                    .unwrap(),
+                )
+            });
+        let fika_client = self.fika_client.or_else(|| {
+            self.mock_fika.then(|| {
+                Arc::new(
+                    spt_quartermaster::fika::client::FikaClient::new(
+                        &mock_server.uri(),
+                        "fixture-only".to_string(),
+                    )
+                    .unwrap(),
+                )
+            })
         });
+        let headless_service = container_mgr
+            .as_ref()
+            .filter(|_| self.headless_service)
+            .map(|mgr| {
+                let states = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+                spt_quartermaster::headless::HeadlessService::new(
+                    (**mgr).clone(),
+                    config_arc.clone(),
+                    config_path.clone(),
+                    Arc::new(parking_lot::Mutex::new(())),
+                    Arc::new(dirs.clone()),
+                    db_arc.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    states,
+                    fika_client.clone(),
+                    Arc::new(parking_lot::Mutex::new(())),
+                    forge.clone(),
+                    events_tx.clone(),
+                )
+            });
         let app_state = web::Data::new(AppState {
             db: db_arc.clone(),
             forge,
+            github: spt_quartermaster::github::ReleaseClient::with_api_base(mock_server.uri()),
             config: config_arc.clone(),
             config_path,
             config_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -259,8 +304,8 @@ impl TestAppBuilder {
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
             container_mgr,
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fika_installed: self.fika_client.is_some(),
-            fika_client: self.fika_client,
+            fika_installed: self.fika_installed || fika_client.is_some(),
+            fika_client,
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
             headless_service,
             fika_items: Arc::new(parking_lot::Mutex::new(None)),
@@ -323,7 +368,7 @@ pub struct TestApp {
     cookies: Vec<String>,
     governor: Option<GovernorConfig<PeerIpKeyExtractor, NoOpMiddleware>>,
     pub(crate) _tmp_dir: TempDir,
-    _mock_server: wiremock::MockServer,
+    pub(crate) _mock_server: wiremock::MockServer,
 }
 
 impl TestApp {
@@ -335,8 +380,17 @@ impl TestApp {
         self.app_state.config.write().convoy = convoy;
     }
 
+    pub fn enable_auto_drain(&self) {
+        self.app_state.config.write().auto_drain_on_lifecycle = true;
+    }
+
     pub fn set_proxy_auth(&self, enabled: bool) {
         self.app_state.config.write().proxy_auth = enabled;
+    }
+
+    /// Start a real tracked task so route tests can assert rendered task visibility.
+    pub fn start_task(&self, action: &str, subject: &str, forge_mod_id: i64) -> u64 {
+        self.app_state.tasks.start(action, subject, forge_mod_id)
     }
 
     #[allow(dead_code)] // Opt-in for the production-route cutover matrix.
@@ -348,6 +402,35 @@ impl TestApp {
                 .finish()
                 .unwrap(),
         );
+    }
+
+    /// Opt-in browser fixture using the same routes and private state as Actix tests.
+    #[allow(dead_code)]
+    pub async fn serve_loopback(&self) -> (actix_web::dev::ServerHandle, u16) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = self.app_state.clone();
+        let key = self.session_key.clone();
+        let api = self.api_token_state.clone().unwrap();
+        let server = actix_web::HttpServer::new(move || {
+            App::new()
+                .app_data(state.convoy_publisher.clone())
+                .app_data(state.clone())
+                .app_data(api.clone())
+                .app_data(web::PayloadConfig::new(64 * 1024 * 1024))
+                .wrap(middleware::NormalizePath::new(
+                    middleware::TrailingSlash::MergeOnly,
+                ))
+                .configure(|cfg| configure_app(cfg, key.clone(), false, false, None, None))
+        })
+        .workers(1)
+        .disable_signals()
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        (handle, port)
     }
 
     async fn make_service(
@@ -432,6 +515,18 @@ impl TestApp {
         }
         self.send(req.set_payload(body.to_string()).to_request())
             .await
+    }
+
+    #[allow(dead_code)] // Explicit enhancement contract; post_form stays a genuine native POST.
+    pub async fn post_form_hx(&mut self, path: &str, body: &str) -> ServiceResponse {
+        self.send_authenticated(
+            TestRequest::post()
+                .uri(path)
+                .insert_header(("content-type", "application/x-www-form-urlencoded"))
+                .insert_header(("HX-Request", "true"))
+                .set_payload(body.to_owned()),
+        )
+        .await
     }
 
     pub async fn post_json(&mut self, path: &str, body: &serde_json::Value) -> ServiceResponse {

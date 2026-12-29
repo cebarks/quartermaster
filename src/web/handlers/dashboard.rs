@@ -3,7 +3,8 @@ use actix_web::web::{self, Data, Html};
 use actix_web::HttpRequest;
 use askama::Template;
 
-use crate::health::{self, ModsHealth, ServerHealth};
+use crate::db::rbac::Permission;
+use crate::health::{self, ServerHealth};
 use crate::server_detect::resolve_server_addr;
 use crate::spt::server::SptClient;
 use crate::web::auth::{require_auth, SessionUser};
@@ -23,6 +24,8 @@ struct DashboardTemplate {
     user: SessionUser,
     spt_version: String,
     tarkov_version: String,
+    linked_profile: bool,
+    latest_raid: Option<crate::db::raids::Raid>,
     flash: Option<FlashMessage>,
     csrf_token: String,
     nav: NavContext,
@@ -37,9 +40,25 @@ pub async fn dashboard(
     let flash = take_flash(&session);
     let csrf_token = crate::web::csrf::get_or_create_token(&session);
 
+    let db = state.db.clone();
+    let user_id = user.user_id;
+    let (linked_profile, latest_raid) = web::block(move || {
+        let db = db.lock();
+        let linked = db
+            .get_user_by_id(user_id)?
+            .and_then(|u| u.spt_profile_id)
+            .is_some_and(|id| !id.is_empty());
+        let latest = db.get_raids_for_user(user_id, 1, 0)?.into_iter().next();
+        Ok::<_, anyhow::Error>((linked, latest))
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
     let nav = NavContext::from_state(&state);
     let tmpl = DashboardTemplate {
         user,
+        linked_profile,
+        latest_raid,
         spt_version: state.spt_info.spt_version.clone(),
         tarkov_version: state.spt_info.tarkov_version.clone(),
         flash,
@@ -73,9 +92,15 @@ pub async fn server_partial(
 
     let mut report = health::check_server(&spt_client, &state.spt_info.spt_version, &address).await;
 
-    let (started_at, transition) = fetch_server_context(&state).await;
-    report.started_at = started_at;
-    report.transition = transition;
+    if user.has_permission(Permission::ServerControl) || user.has_permission(Permission::ServerLogs)
+    {
+        let (started_at, transition) = fetch_server_context(&state).await;
+        report.started_at = started_at;
+        report.transition = transition;
+    }
+    if !user.has_permission(Permission::ServerLogs) {
+        report.error = None;
+    }
 
     let tmpl = DashboardServerTemplate {
         report,
@@ -88,45 +113,48 @@ pub async fn server_partial(
 #[derive(Template)]
 #[template(path = "partials/dashboard_mods.html")]
 struct DashboardModsTemplate {
-    report: ModsHealth,
-    pending_count: usize,
+    installed_count: i64,
+    pending_count: Option<i64>,
+    decisions_count: Option<i64>,
+    requests: Vec<(String, String)>,
 }
 
 pub async fn mods_partial(state: Data<AppState>, req: HttpRequest) -> actix_web::Result<Html> {
-    require_auth(&req)?;
+    let user = require_auth(&req)?;
     let db = state.db.clone();
-    let (installed_mods, pending_count, server_mod_ids, spt_names) = web::block(move || {
+    let tmpl = web::block(move || {
         let db = db.lock();
-        let mods = db.list_mods()?;
-        let pending = db.list_pending_ops()?;
-        let server_ids = db.mods_with_server_files()?;
-        let names = health::resolve_spt_names(&db, &server_ids);
-        Ok::<_, anyhow::Error>((mods, pending.len(), server_ids, names))
+        let installed_count =
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM installed_mods", [], |r| r.get(0))?;
+        let pending_count = if user.has_permission(Permission::QueueManage) {
+            Some(db.conn().query_row(
+                "SELECT COUNT(*) FROM pending_operations WHERE review_policy = 'review_required'",
+                [],
+                |r| r.get(0),
+            )?)
+        } else {
+            None
+        };
+        let decisions_count = if user.has_permission(Permission::RequestsResolve) {
+            Some(db.conn().query_row(
+                "SELECT COUNT(*) FROM mod_requests WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?)
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>(DashboardModsTemplate {
+            installed_count,
+            pending_count,
+            decisions_count,
+            requests: db.recent_own_request_progress(user.user_id)?,
+        })
     })
     .await
     .map_err(WebError::from)?
     .map_err(WebError::from)?;
-
-    let (host, port) = resolve_server_addr(&state.config(), &state.dirs);
-    let loaded_mods = if let Ok(spt_client) = SptClient::new(&host, port) {
-        spt_client.loaded_server_mods().await.ok()
-    } else {
-        None
-    };
-
-    let report = health::check_mods_health(
-        &installed_mods,
-        loaded_mods.as_ref(),
-        &state.forge,
-        &state.spt_info.spt_version,
-        &server_mod_ids,
-        &spt_names,
-    )
-    .await;
-    let tmpl = DashboardModsTemplate {
-        report,
-        pending_count,
-    };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 

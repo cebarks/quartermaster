@@ -41,6 +41,8 @@ pub async fn run(
 
         ctx.db
             .insert_pending_op(&crate::db::users::InsertPendingOp {
+                origin: "cli",
+                review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 action: crate::db::users::QueueAction::Remove,
                 forge_mod_id: Some(installed.forge_mod_id.expect("checked above")), // ponytail: safe, None bails earlier
                 forge_version_id: None,
@@ -105,11 +107,17 @@ pub async fn run(
                 }
                 "2" => {
                     let prepared = prepare_remove(ctx).await?;
-                    // Remove in reverse order (leaves before roots)
-                    for dep in all_dependents.iter().rev() {
-                        remove_single_mod(&prepared, dep, ctx)?;
-                    }
-                    remove_single_mod(&prepared, &installed, ctx)?;
+                    crate::queue::removal::reserve(
+                        &ctx.db,
+                        &ctx.dirs,
+                        prepared.guard(),
+                        crate::queue::removal::RemovalRequest::NamedCascade {
+                            root: installed.id,
+                            dependents: all_dependents.iter().map(|dep| dep.id).collect(),
+                        },
+                        None,
+                    )?
+                    .execute(&prepared, &ctx.db, &ctx.dirs, &ctx.config)?;
                 }
                 _ => {
                     println!("Cancelled.");
@@ -193,6 +201,8 @@ async fn run_addon_remove(addon_ref: &str, force: bool, yes: bool, ctx: &CliCont
 
         ctx.db
             .insert_pending_op(&crate::db::users::InsertPendingOp {
+                origin: "cli",
+                review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 action: crate::db::users::QueueAction::Remove,
                 forge_mod_id: None,
                 forge_version_id: None,

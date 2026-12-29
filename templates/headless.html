@@ -5,6 +5,8 @@
 {% block title %}Headless Clients — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("headless", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("headless", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Headless Clients</h1>
 
 <div class="card">
@@ -376,4 +378,5 @@ function cancelAddClient() {
     resumePolling();
 }
 </script>
+</div>
 {% endblock %}

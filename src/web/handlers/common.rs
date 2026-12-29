@@ -1,5 +1,9 @@
+use std::time::Duration;
+
 use crate::forge::client::ForgeClient;
 use crate::forge::models::FikaCompat;
+
+pub const FORGE_LOOKUP_BUDGET: Duration = Duration::from_secs(12);
 
 pub struct ForgeSearchResult {
     pub id: i64,
@@ -37,53 +41,65 @@ pub(crate) fn fika_compat_to_string(fc: &Option<FikaCompat>) -> String {
     }
 }
 
-pub async fn forge_search(
-    forge: &ForgeClient,
-    query: &str,
-) -> (Vec<ForgeSearchResult>, Option<String>) {
-    let q = query.trim();
+#[derive(Default)]
+pub struct ForgeSearch {
+    pub results: Vec<ForgeSearchResult>,
+    pub notice: Option<String>,
+    pub retryable: bool,
+}
 
-    // Check for direct ID or URL first — single-digit mod IDs are valid
-    if let Some(mod_id) = parse_forge_url(q) {
-        return match forge.get_mod(mod_id, false).await {
-            Ok(m) => (
-                vec![ForgeSearchResult {
-                    id: m.id,
-                    name: m.name,
-                    description: m.description,
-                    fika_compatible: fika_compat_to_string(&m.fika_compatibility),
-                }],
-                None,
-            ),
-            Err(_) => (
-                vec![],
-                Some(format!("Mod with ID {mod_id} not found on Forge.")),
-            ),
-        };
-    }
-
-    // Only apply min-length guard for text searches (not numeric IDs/URLs handled above)
-    if q.len() < 2 {
-        return (vec![], None);
-    }
-
-    match forge.search_mods(q).await {
-        Ok(mods) => {
-            let results = mods
-                .into_iter()
-                .map(|m| ForgeSearchResult {
-                    id: m.id,
-                    name: m.name,
-                    description: m.description,
-                    fika_compatible: fika_compat_to_string(&m.fika_compatibility),
-                })
-                .collect();
-            (results, None)
+impl ForgeSearch {
+    fn unavailable() -> Self {
+        Self {
+            notice: Some("Could not reach SPT Forge.".into()),
+            retryable: true,
+            ..Self::default()
         }
-        Err(_) => (
-            vec![],
-            Some("Could not reach SPT Forge. Try again later.".to_string()),
-        ),
+    }
+}
+
+pub async fn forge_search(forge: &ForgeClient, query: &str) -> ForgeSearch {
+    use tokio::time::timeout;
+
+    let q = query.trim();
+    // Single-digit mod IDs are valid; the minimum only applies to text search.
+    let mods = if let Some(mod_id) = parse_forge_url(q) {
+        match timeout(FORGE_LOOKUP_BUDGET, forge.get_mod(mod_id, false)).await {
+            Ok(Ok(m)) => vec![m],
+            Ok(Err(err))
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                return ForgeSearch {
+                    notice: Some(format!("Mod with ID {mod_id} not found on Forge.")),
+                    ..ForgeSearch::default()
+                };
+            }
+            _ => return ForgeSearch::unavailable(),
+        }
+    } else if q.len() < 2 {
+        return ForgeSearch::default();
+    } else {
+        match timeout(FORGE_LOOKUP_BUDGET, forge.search_mods(q)).await {
+            Ok(Ok(mods)) => mods,
+            _ => return ForgeSearch::unavailable(),
+        }
+    };
+
+    ForgeSearch {
+        notice: mods.is_empty().then(|| "No matching mods found.".into()),
+        results: mods
+            .into_iter()
+            .map(|m| ForgeSearchResult {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+                fika_compatible: fika_compat_to_string(&m.fika_compatibility),
+            })
+            .collect(),
+        retryable: false,
     }
 }
 

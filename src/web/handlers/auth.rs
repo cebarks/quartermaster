@@ -24,6 +24,12 @@ struct LoginTemplate {
     flash: Option<crate::web::flash::FlashMessage>,
 }
 
+#[derive(Template)]
+#[template(path = "logout_retry.html")]
+struct LogoutRetryTemplate {
+    csrf_token: String,
+}
+
 // -- Form structs --
 
 #[derive(serde::Deserialize)]
@@ -156,14 +162,27 @@ pub async fn login_submit(
         .finish())
 }
 
-pub async fn logout(session: Session, form: Form<crate::web::csrf::CsrfForm>) -> HttpResponse {
+pub async fn logout(
+    session: Session,
+    form: Form<crate::web::csrf::CsrfForm>,
+) -> actix_web::Result<HttpResponse> {
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return HttpResponse::Forbidden().body("forbidden");
+        let mut response = HttpResponse::Forbidden();
+        if session.get::<i64>("user_id").ok().flatten().is_none() {
+            return Ok(response.body("forbidden"));
+        }
+        let template = LogoutRetryTemplate {
+            csrf_token: crate::web::csrf::get_or_create_token(&session),
+        };
+        return Ok(response
+            .insert_header(("Cache-Control", "no-store"))
+            .content_type("text/html; charset=utf-8")
+            .body(template.render().map_err(WebError::from)?));
     }
     session.purge();
-    HttpResponse::SeeOther()
+    Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/login"))
-        .finish()
+        .finish())
 }
 
 // -- Reset password --

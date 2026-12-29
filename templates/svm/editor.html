@@ -3,6 +3,8 @@
 {% block title %}SVM Editor — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("svm", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("svm", user, nav) %}{% endcall %}
+<div class="management-content">
 <div class="flex-between">
     <h1>SVM Configuration — {{ active_preset }}</h1>
     <a href="/quma/svm" class="btn btn-outline">Back to Presets</a>
@@ -16,5 +18,6 @@
 
 <div id="section-content">
     {% include "svm/partials/section.html" %}
+</div>
 </div>
 {% endblock %}

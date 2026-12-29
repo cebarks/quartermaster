@@ -1,0 +1,43 @@
+<dialog id="mod-discovery" aria-labelledby="mod-discovery-heading">
+    <div class="page-heading">
+        <h2 id="mod-discovery-heading">Discover &amp; stage a mod</h2>
+        <form method="dialog">
+            <button type="submit" class="btn btn-sm btn-outline">Close</button>
+        </form>
+    </div>
+    <p class="text-muted">Staging prepares a target without changing installed files. A queue manager must review and apply it.</p>
+    <form id="install-form" method="post" action="/quma/mods/install">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="mod_ref" id="install-mod-ref" value="">
+        <input type="hidden" name="version_id" id="install-version-id" value="">
+        <label for="install-search">Search Forge, enter a mod ID, or paste a URL</label>
+        <input type="text" id="install-search" name="q" autocomplete="off" autofocus data-forge-search
+               placeholder="e.g. SAIN, Big Brain, 2326, or https://..."
+               hx-get="/quma/api/mods/search"
+               hx-trigger="input delay:300ms, retryForgeSearch"
+               hx-target="#install-search-results"
+               hx-swap="innerHTML"
+               hx-indicator="#install-search-spinner">
+        <span id="install-search-spinner" class="htmx-indicator text-muted text-sm" aria-hidden="true">Searching...</span>
+        <div id="install-search-results" aria-live="polite"></div>
+        <p id="install-direct-target" class="text-muted text-sm" hidden></p>
+        <div id="install-selected-preview" style="display:none" class="card mt-1" role="status">
+            <div class="flex-between">
+                <div>
+                    <strong id="install-preview-name" tabindex="-1"></strong>
+                    <span class="text-muted text-sm" id="install-preview-id"></span>
+                </div>
+                <button type="button" class="btn btn-sm btn-outline" id="install-clear-btn">Clear selection</button>
+            </div>
+            <p class="text-muted text-sm" id="install-preview-desc"></p>
+            <div id="install-preview-badges" class="workbench-actions"></div>
+            <p class="text-sm"><strong>Target:</strong> <output id="install-target-version">Latest compatible version</output></p>
+            <label class="workbench-actions">
+                <input type="checkbox" id="install-show-all-versions">
+                <span>Show all versions</span>
+            </label>
+            <div id="install-versions-container"></div>
+        </div>
+        <button type="submit" class="btn mt-1" id="install-submit-btn" disabled>{% call icons::download() %}{% endcall %} Stage install</button>
+    </form>
+</dialog>

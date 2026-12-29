@@ -27,6 +27,7 @@ use crate::web::update_cache::UpdateCache;
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
     pub forge: ForgeClient,
+    pub github: crate::github::ReleaseClient,
     pub config: Arc<parking_lot::RwLock<Config>>,
     pub config_path: PathBuf,
     pub config_lock: Arc<parking_lot::Mutex<()>>,

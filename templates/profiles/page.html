@@ -3,7 +3,11 @@
 {% block title %}{{ profile_username }} — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("profile", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>{{ profile_username }}</h1>
+<div class="page-heading">
+    <h1>{{ profile_username }}</h1>
+    <a href="/quma/profiles/{{ profile_username }}/raids" class="btn btn-primary">View raid history</a>
+</div>
+{% include "partials/play_nav.html" %}
 
 {% if let Some(detail) = detail %}
 <div class="card" style="margin-bottom:1.5rem">
@@ -22,7 +26,7 @@
     <div class="stat-card-grid">
         <div class="stat-card">
             <div class="stat-label">Raids</div>
-            <div class="stat-value">{{ detail.stats.raid_count.unwrap_or(0) }}</div>
+            <div class="stat-value">{% if let Some(count) = detail.stats.raid_count %}{{ count }}{% else %}—{% endif %}</div>
         </div>
         <div class="stat-card">
             <div class="stat-label">Deaths</div>

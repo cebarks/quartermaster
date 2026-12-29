@@ -29,6 +29,7 @@ pub enum WebError {
     NotFound,
     Forbidden,
     BadRequest(String),
+    RestoreRecoveryRequired,
     Conflict(String),
     UnprocessableEntity(String),
 }
@@ -40,6 +41,7 @@ impl std::fmt::Display for WebError {
             WebError::NotFound => write!(f, "not found"),
             WebError::Forbidden => write!(f, "forbidden"),
             WebError::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            WebError::RestoreRecoveryRequired => write!(f, "Restore recovery required"),
             WebError::Conflict(msg) => write!(f, "conflict: {msg}"),
             WebError::UnprocessableEntity(msg) => write!(f, "unprocessable: {msg}"),
         }
@@ -53,6 +55,7 @@ impl ResponseError for WebError {
             WebError::NotFound => StatusCode::NOT_FOUND,
             WebError::Forbidden => StatusCode::FORBIDDEN,
             WebError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            WebError::RestoreRecoveryRequired => StatusCode::SERVICE_UNAVAILABLE,
             WebError::Conflict(_) => StatusCode::CONFLICT,
             WebError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
         }
@@ -77,6 +80,10 @@ impl ResponseError for WebError {
                 "You don't have permission to access this page.".to_string(),
             ),
             WebError::BadRequest(msg) => ("Bad Request".to_string(), msg.clone()),
+            WebError::RestoreRecoveryRequired => (
+                "Restore recovery required".into(),
+                "Keep the server stopped. Preserve the recovery record and private workspaces; follow Restore recovery in USAGE.md before retrying.".into(),
+            ),
             WebError::Conflict(msg) => ("Conflict".to_string(), msg.clone()),
             WebError::UnprocessableEntity(msg) => ("Unprocessable Entity".to_string(), msg.clone()),
         };

@@ -1,31 +1,26 @@
-{% if let Some(err) = error.as_deref() %}
-<div class="alert alert-warning text-sm">{{ err }}</div>
+{% include "mods/partials/search_notice.html" %}
+{% if !search.results.is_empty() %}
+<p class="text-muted text-sm">Select a mod to check its available versions.</p>
 {% endif %}
-{% if results.is_empty() && error.is_none() %}
-{% else %}
-{% for m in &results %}
-<div class="search-card card install-search-item" style="padding:0.75rem;margin-bottom:0.25rem;cursor:pointer"
-     data-mod-id="{{ m.id }}" data-mod-name="{{ m.name }}" data-fika="{{ m.fika_compatible }}"
+{% for m in &search.results %}
+<button type="button" class="search-card card workbench-choice install-search-item" style="padding:0.75rem;margin-bottom:0.25rem"
+     data-mod-id="{{ m.id }}" data-mod-name="{{ m.name }}"
      data-description="{{ m.description.as_deref().unwrap_or("") }}">
-    <div class="flex-between">
+    <span class="flex-between">
         <strong>{{ m.name }}</strong>
         <span class="text-muted text-sm">ID: {{ m.id }}</span>
-    </div>
+    </span>
     {% if let Some(desc) = m.description.as_deref() %}
-    <p class="text-muted text-sm" style="margin:0.25rem 0 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ desc }}</p>
+    <span class="workbench-choice-description text-muted text-sm">{{ desc }}</span>
     {% endif %}
-    <div style="margin-top:0.25rem;display:flex;gap:0.5rem;align-items:center">
+    <span class="workbench-actions">
         {% if m.fika_compatible == "compatible" %}
-        <span class="badge badge-success">Fika ✓</span>
+        <span class="badge badge-success">Fika compatible</span>
         {% elif m.fika_compatible == "incompatible" %}
-        <span class="badge badge-danger">Fika ✗</span>
-        {% elif m.fika_compatible == "unknown" %}
-        <span class="badge badge-muted">Fika ?</span>
+        <span class="badge badge-danger">Fika incompatible</span>
+        {% else %}
+        <span class="badge badge-muted">Fika compatibility unknown</span>
         {% endif %}
-        <span hx-get="/quma/api/mods/{{ m.id }}/compat-check"
-              hx-trigger="load"
-              hx-swap="outerHTML"></span>
-    </div>
-</div>
+    </span>
+</button>
 {% endfor %}
-{% endif %}

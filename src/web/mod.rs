@@ -6,7 +6,6 @@ pub mod csrf;
 pub mod error;
 pub mod flash;
 pub mod handlers;
-pub mod install;
 pub mod integrity_cache;
 pub mod invite;
 pub mod nav;
@@ -764,6 +763,10 @@ pub fn configure_app(
         )
         .route(
             "/mods/{id}/remove",
+            web::get().to(handlers::mods::removal_preview_mod),
+        )
+        .route(
+            "/mods/{id}/remove",
             web::post().to(handlers::mods::remove_mod),
         )
         .route(
@@ -793,6 +796,10 @@ pub fn configure_app(
         .route(
             "/addons/{id}/update",
             web::post().to(handlers::mods::update_addon),
+        )
+        .route(
+            "/addons/{id}/remove",
+            web::get().to(handlers::mods::removal_preview_addon),
         )
         .route(
             "/addons/{id}/remove",
@@ -949,10 +956,10 @@ pub fn configure_app(
 }
 
 fn startup_file_work_needed(db: &crate::db::Database) -> Result<bool> {
-    if db.publication_work_needed()? {
-        return Ok(true);
-    }
-    if !db.list_pending_updates()?.is_empty() {
+    if db.has_unresolved_queue_claims()?
+        || db.publication_work_needed()?
+        || !db.list_pending_updates()?.is_empty()
+    {
         return Ok(true);
     }
     for m in db.list_mods()?.into_iter().filter(|m| m.disabled) {
@@ -999,13 +1006,23 @@ where
     F: FnOnce(Arc<crate::server_transition::TransitionGuard>) -> Fut,
     Fut: std::future::Future<Output = Result<crate::server_transition::PreparedUpdate>>,
 {
+    use crate::server_transition::{self, restore_recovery_pending};
+    if restore_recovery_pending(dirs) {
+        tracing::warn!(record = %dirs.root.join(server_transition::RESTORE_RECOVERY_FILE).display(), "Restore recovery required; startup file repair disabled");
+        return Ok(None);
+    }
     let probe = db.clone();
     if !tokio::task::spawn_blocking(move || startup_file_work_needed(&probe.lock())).await?? {
         return Ok(None);
     }
-    let guard = crate::server_transition::acquire(dirs)
-        .await
-        .context("startup repair blocked; retry after the current server operation finishes")?;
+    let guard = match server_transition::acquire(dirs).await {
+        Err(error) if restore_recovery_pending(dirs) => {
+            tracing::warn!(err = %error, "Restore recovery required; startup file repair disabled");
+            return Ok(None);
+        }
+        result => result
+            .context("startup repair blocked; retry after the current server operation finishes")?,
+    };
     let prepared = prepare(guard).await.context(
         "startup repair blocked; safely stop the server, resolve inspection/unmount errors (explicitly unmount unmanaged runtimes), then retry startup; pending markers and staging are preserved",
     )?;
@@ -1127,21 +1144,26 @@ pub(crate) async fn repair_mod_files_under_transition(
     tokio::task::spawn_blocking(move || {
         prepared.validate(&dirs)?;
         let _svm = prepared.svm().map(|s| s.write());
-        let db_handle = db;
-        crate::ops::recover_pending_updates_shared(&prepared, db_handle.clone(), &dirs)
+        crate::ops::recover_pending_updates_shared(&prepared, db.clone(), &dirs)
             .context("startup pending-update recovery failed")?;
         let publication_ids = {
-            let db = db_handle.lock();
+            let db = db.lock();
             db.list_publication_intent_ids()?
         };
         for id in publication_ids {
-            crate::headless::publication::recover_write(&dirs, &db_handle, &prepared, &id)
+            crate::headless::publication::recover_write(&dirs, &db, &prepared, &id)
                 .with_context(|| format!("startup publication recovery failed for {id}"))?;
         }
-        {
-            let db = db_handle.lock();
-            crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
-                .context("startup disabled-file migration failed")?;
+        let db = db.lock();
+        crate::ops::migrate_disabled_to_stash_prepared(&prepared, &db, &dirs)
+            .context("startup disabled-file migration failed")?;
+        let report = crate::queue::execute::reconcile_prepared(&db, &dirs, &prepared)
+            .context("startup pending-update/queue recovery failed")?;
+        if !report.uncertain.is_empty() {
+            tracing::warn!(
+                count = report.uncertain.len(),
+                "queue claims remain uncertain; operator reconciliation required"
+            );
         }
         // No staging sweep: transition ownership does not cover other downloads.
         Ok(())
@@ -1151,6 +1173,18 @@ pub(crate) async fn repair_mod_files_under_transition(
 
 #[cfg(test)]
 mod startup_tests {
+    #[test]
+    fn startup_detects_unresolved_reviewed_claims() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO queue_attempts(scope,digest) VALUES ('protected','startup-fixture')",
+                [],
+            )
+            .unwrap();
+        db.conn().execute("INSERT INTO queue_claims(attempt_id,row_id,ordinal,subject_key,archive_path,frozen,required_rows,status) VALUES (1,1,0,'mod:forge:1','fixture','{}','[]','claimed')", []).unwrap();
+        assert!(super::startup_file_work_needed(&db).unwrap());
+    }
     // Removing transition exclusion would finalize recovery and erase evidence here.
     #[tokio::test]
     async fn blocked_recovery_preserves_marker_and_staging() {
@@ -1736,6 +1770,7 @@ pub async fn start_server(ctx: ServerContext, api_token: String) -> Result<()> {
     let app_state = web::Data::new(AppState {
         db: db_arc,
         forge,
+        github: crate::github::ReleaseClient::default(),
         config: config_handle,
         config_path,
         config_lock,

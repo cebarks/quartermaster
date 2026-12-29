@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::db::mods::InstalledFile;
 use crate::dirs::QumaDirs;
 
+mod restore;
+mod restore_files;
+
+use restore_files::{FileChange, RestoreFiles};
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ModBackupOwnership {
     mod_paths: Vec<String>,
@@ -518,12 +523,8 @@ pub fn auto_backup_mod(
 
 /// Restore a single mod from a mod-type backup.
 ///
-/// Looks up the backup record, locates the backup files on disk, deletes the
-/// mod's current files (if the mod still exists), copies the backup files back
-/// into the SPT directory, re-records them in the database, and marks the
-/// backup as restored.
-///
-/// If the mod was previously removed, re-inserts it from the backup metadata.
+/// Stages replacements and original bytes before reserving publication; after
+/// reservation, reversible file changes and SQL bookkeeping share a recovery hold.
 #[cfg(test)]
 pub fn restore_mod_backup(
     db: &crate::db::Database,
@@ -548,6 +549,242 @@ fn open_backup_root(
     let scope = crate::spt::scoped::ScopedDir::open(&path)
         .with_context(|| format!("open backup root {}", path.display()))?;
     Ok((path, scope))
+}
+
+fn shared_mod_restore_targets(
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+    existing: Option<&crate::db::mods::InstalledMod>,
+) -> Result<std::collections::BTreeSet<PathBuf>> {
+    let mut shared = std::collections::BTreeSet::new();
+    let mods: std::collections::HashMap<_, _> = db
+        .list_mods()?
+        .into_iter()
+        .map(|owner| (owner.id, owner.disabled))
+        .collect();
+    let addons: std::collections::HashMap<_, _> = db
+        .list_addons()?
+        .into_iter()
+        .map(|owner| (owner.id, owner.disabled))
+        .collect();
+    for file in db.get_all_tracked_files()? {
+        if file.mod_id == existing.map(|owner| owner.id) && file.mod_id.is_some() {
+            continue;
+        }
+        let disabled = file
+            .mod_id
+            .and_then(|id| mods.get(&id))
+            .or_else(|| file.addon_id.and_then(|id| addons.get(&id)))
+            .context("tracked file has no installed owner")?;
+        shared.insert(
+            crate::ops::resolve_mod_root(dirs, *disabled)
+                .join(crate::spt::scoped::relative_path(&file.file_path)?),
+        );
+    }
+    Ok(shared)
+}
+
+fn prepared_mod_restore_files(
+    dirs: &QumaDirs,
+    backup_id: i64,
+    source: &crate::spt::scoped::ScopedDir,
+    existing: Option<&crate::db::mods::InstalledMod>,
+    old_files: &[InstalledFile],
+    incoming: &[String],
+    shared: &std::collections::BTreeSet<PathBuf>,
+) -> Result<RestoreFiles> {
+    let mut changes = Vec::new();
+    if let Some(owner) = existing {
+        let root = crate::ops::resolve_mod_root(dirs, owner.disabled);
+        for file in old_files {
+            let relative = crate::spt::scoped::relative_path(&file.file_path)?;
+            changes.push(FileChange {
+                keep_shared: shared.contains(&root.join(&relative)),
+                root: root.clone(),
+                relative,
+                backup_relative: None,
+            });
+        }
+    }
+    let root = dirs.mod_overlay();
+    for path in incoming {
+        let relative = crate::spt::scoped::relative_path(path)?;
+        changes.push(FileChange {
+            keep_shared: shared.contains(&root.join(&relative)),
+            root: root.clone(),
+            relative: relative.clone(),
+            backup_relative: Some(relative),
+        });
+    }
+    RestoreFiles::prepare(dirs, backup_id, source, changes)
+}
+
+fn verify_reversed_restore_facts(
+    dirs: &QumaDirs,
+    before: &[crate::headless::publication::SourceFact],
+) -> Result<Vec<crate::headless::publication::SourceFact>> {
+    use crate::headless::publication::{verify_source_facts, SourceProvenance};
+    // The known undo renamed each displaced original back into place. Rehash
+    // with stable read identity, then require that original inode/size/mtime;
+    // only rename-induced ctime changes may differ from the durable receipt.
+    let mut inputs = before.to_vec();
+    for fact in &mut inputs {
+        if let SourceProvenance::Present { identity, .. } = &mut fact.provenance {
+            *identity = None;
+        }
+    }
+    let verified = verify_source_facts(dirs, &inputs)?;
+    for (old, new) in before.iter().zip(&verified) {
+        if let SourceProvenance::Present {
+            identity: Some(original),
+            ..
+        } = &old.provenance
+        {
+            let SourceProvenance::Present {
+                identity: Some(current),
+                ..
+            } = &new.provenance
+            else {
+                anyhow::bail!("reversed Restore source identity is unavailable");
+            };
+            anyhow::ensure!(
+                original.matches_after_rename(current),
+                "reversed Restore did not retain its original source inode: {}",
+                old.path
+            );
+        }
+    }
+    Ok(verified)
+}
+
+fn seal_reversed_restore(
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+    guard: &crate::server_transition::TransitionGuard,
+    publication: &crate::headless::publication::PublicationWrite,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    // Only this invocation has proof of the successful SQL rollback and file
+    // reversal. Verify the durable receipt and old evidence before resolving it.
+    guard.validate(dirs)?;
+    let intent = db
+        .publication_intent(publication.id())?
+        .context("Restore publication intent disappeared after rollback")?;
+    let stage = dirs
+        .headless_policy_publication_dir()
+        .join(format!("{}.stage", publication.id()));
+    anyhow::ensure!(
+        intent.stage_path == stage.to_string_lossy().as_ref()
+            && intent.final_path
+                == dirs
+                    .headless_policy_publication_dir()
+                    .join(format!("{}.sealed", publication.id()))
+                    .to_string_lossy()
+                    .as_ref(),
+        "Restore publication receipt path changed"
+    );
+    let scope = crate::spt::scoped::ScopedDir::open(&stage)?;
+    let expected: crate::spt::scoped::PublicationIdentity =
+        serde_json::from_str(&intent.stage_identity)?;
+    anyhow::ensure!(
+        scope.identity()? == expected,
+        "Restore publication stage changed"
+    );
+    let mut receipt = scope.read_file_no_alias(Path::new("intent.json"))?;
+    let receipt_identity: crate::spt::scoped::PublicationIdentity =
+        serde_json::from_str(&intent.receipt_identity)?;
+    anyhow::ensure!(
+        crate::spt::scoped::PublicationIdentity::from_file(&receipt)? == receipt_identity,
+        "Restore publication receipt changed"
+    );
+    let mut bytes = Vec::new();
+    receipt.read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == intent.receipt_sha256,
+        "Restore publication receipt digest changed"
+    );
+    let recorded: crate::headless::publication::WriteIntent = serde_json::from_slice(&bytes)?;
+    let before: Vec<crate::headless::publication::SourceFact> =
+        serde_json::from_str(&intent.before_facts)?;
+    anyhow::ensure!(
+        recorded.id == intent.id
+            && recorded.target_id == intent.target_id
+            && recorded.target_kind == intent.target_kind
+            && recorded.predecessor
+                == Some(crate::headless::publication::Stamp {
+                    lineage: intent.lineage.clone(),
+                    revision: intent.predecessor_revision,
+                })
+            && recorded.boot_requirement
+                == intent
+                    .boot_requirement
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+            && recorded.pending_update.is_none()
+            && recorded.install_stage.is_none()
+            && recorded.before == before
+            && serde_json::to_string(&recorded.affected)? == intent.affected_facts
+            && serde_json::to_string(&recorded.metadata.before)? == intent.metadata_before
+            && serde_json::to_string(&recorded.metadata.after)? == intent.metadata_after
+            && serde_json::to_string(&recorded.retirements)? == intent.retirements,
+        "Restore publication receipt does not match its durable intent"
+    );
+    let verified = verify_reversed_restore_facts(dirs, &before)?;
+    let old_metadata: crate::headless::publication::MetadataState =
+        serde_json::from_str(&intent.metadata_before)?;
+    db.validate_publication_metadata(&intent.metadata_before)?;
+    db.seal_publication_intent(
+        &intent,
+        &serde_json::to_string(&verified)?,
+        "[]",
+        &old_metadata,
+    )?;
+    Ok(())
+}
+
+fn finish_restore(
+    db: &crate::db::Database,
+    dirs: &QumaDirs,
+    guard: &crate::server_transition::TransitionGuard,
+    files: RestoreFiles,
+    tx: rusqlite::Transaction<'_>,
+    publication: Option<crate::headless::publication::PublicationWrite>,
+) -> Result<()> {
+    let mut committed = false;
+    let mut reversed = false;
+    match files.publish_and_commit(dirs, tx, &mut committed, &mut reversed) {
+        Ok(()) => {
+            // RestoreFiles has committed SQL and disarmed its recovery marker.
+            // From here onward errors must retain the publication intent; no
+            // second attempt may reverse the committed installation.
+            if let Some(publication) = publication {
+                publication.seal(db, guard).context(
+                    "Restore committed but publication is unresolved; keep the server stopped and verify publication before retrying",
+                )?;
+            }
+            Ok(())
+        }
+        Err(error) if reversed => {
+            if let Some(publication) = publication {
+                seal_reversed_restore(db, dirs, guard, &publication).with_context(|| {
+                    format!(
+                        "Restore rolled back but publication {} remains unresolved; initial failure: {error:#}",
+                        publication.id()
+                    )
+                })?;
+            }
+            Err(error)
+        }
+        Err(error) if committed => Err(error).context(
+            "Restore committed but its recovery marker could not be retired; publication remains unresolved",
+        ),
+        Err(error) => Err(error).context(
+            "Restore did not settle; preserve the publication intent and any recovery inventory",
+        ),
+    }
 }
 
 pub(crate) fn restore_mod_backup_prepared(
@@ -734,6 +971,7 @@ pub(crate) fn restore_mod_backup_prepared(
     } else {
         crate::headless::publication::MetadataState::Absent(after_owner.clone())
     };
+    let shared = shared_mod_restore_targets(db, dirs, existing.as_ref())?;
     let old_by_path: std::collections::HashMap<_, _> = old_files
         .iter()
         .map(|file| (file.file_path.as_str(), file))
@@ -758,6 +996,11 @@ pub(crate) fn restore_mod_backup_prepared(
                 path,
                 crate::headless::publication::SourceLayer::ModOverlay,
             )?
+        } else if old_root
+            .as_ref()
+            .is_some_and(|root| shared.contains(&root.join(path)))
+        {
+            old_fact.clone()
         } else {
             let old_claim = old_root.as_ref().map(|root| FullFileClaim {
                 path: path.to_owned(),
@@ -770,6 +1013,15 @@ pub(crate) fn restore_mod_backup_prepared(
         before_facts.push(old_fact);
         affected_facts.push(final_fact);
     }
+    let files = prepared_mod_restore_files(
+        dirs,
+        backup_db_id,
+        &backup_scope,
+        existing.as_ref(),
+        &old_files,
+        &backup_tree,
+        &shared,
+    )?;
     let publication = crate::headless::publication::PublicationWrite::begin(
         dirs,
         db,
@@ -788,7 +1040,13 @@ pub(crate) fn restore_mod_backup_prepared(
         .with_retirements(
             before_facts
                 .iter()
-                .filter(|old| old.present && !target_paths.contains(old.path.as_str()))
+                .filter(|old| {
+                    old.present
+                        && !target_paths.contains(old.path.as_str())
+                        && !old_root
+                            .as_ref()
+                            .is_some_and(|root| shared.contains(&root.join(&old.path)))
+                })
                 .filter_map(|old| {
                     Some(crate::headless::publication::RetirementWitness {
                         source_path: old.path.clone(),
@@ -804,24 +1062,9 @@ pub(crate) fn restore_mod_backup_prepared(
         ),
     )?;
 
-    // Perform guarded file I/O without holding a SQLite transaction.
-    if let Some(owner) = &existing {
-        let old_paths: Vec<String> = old_files
-            .iter()
-            .map(|file| file.file_path.clone())
-            .collect();
-        let delete_root = crate::ops::resolve_mod_root(dirs, owner.disabled);
-        prepared.validate(dirs)?;
-        crate::spt::mods::delete_mod_files(&delete_root, &old_paths)?;
-        sync_existing_parent_dirs(&delete_root, &old_paths)?;
-    }
-    prepared.validate(dirs)?;
-    let restored_files =
-        copy_backup_tree_collect(&backup_files_dir, &dirs.mod_overlay(), &backup_tree)?;
-    let restored_count = restored_files.len() as u64;
-
-    prepared.validate(dirs)?;
-    let tx = db.begin_transaction()?;
+    // Publication is durable before the SQLite writer and before live file
+    // changes. A preparation/SQL error leaves its intent for verification.
+    let tx = restore::begin_restore(db, dirs, &transition)?;
     let mod_db_id = match &existing {
         Some(owner) => {
             db.delete_files_for_mod(owner.id)?;
@@ -844,8 +1087,12 @@ pub(crate) fn restore_mod_backup_prepared(
             None,
         )?,
     };
-    for (path, hash, size) in &restored_files {
-        db.insert_file(mod_db_id, path, Some(hash), Some(*size))?;
+    for path in &backup_tree {
+        let (hash, size) = files.file(
+            &dirs.mod_overlay(),
+            &crate::spt::scoped::relative_path(path)?,
+        )?;
+        db.insert_file(mod_db_id, path, Some(hash), Some(size))?;
     }
     if let (Some(version_id), Some(version)) =
         (backup.forge_version_id, backup.mod_version.as_deref())
@@ -853,15 +1100,12 @@ pub(crate) fn restore_mod_backup_prepared(
         db.update_mod(mod_db_id, version_id, version)?;
     }
     db.set_mod_disabled(mod_db_id, false)?;
-    tx.commit()?;
-
-    prepared.validate(dirs)?;
-    publication.seal(db, &transition)?;
     db.set_backup_restored(backup_db_id)?;
+    finish_restore(db, dirs, &transition, files, tx, Some(publication))?;
     tracing::info!(
         backup_db_id,
         mod_db_id,
-        restored_count,
+        restored_count = backup_tree.len(),
         "mod restored from backup"
     );
 
@@ -874,6 +1118,55 @@ struct FullFileClaim {
     root: PathBuf,
     layer: crate::headless::publication::SourceLayer,
     owner_key: String,
+}
+
+fn prepared_full_restore_files(
+    dirs: &QumaDirs,
+    backup_id: i64,
+    source: &crate::spt::scoped::ScopedDir,
+    old: &[FullFileClaim],
+    target: &[FullFileClaim],
+    profile_paths: &[String],
+    config_present: bool,
+) -> Result<RestoreFiles> {
+    let mut changes = Vec::new();
+    for claim in old {
+        changes.push(FileChange {
+            root: claim.root.clone(),
+            relative: crate::spt::scoped::relative_path(&claim.path)?,
+            backup_relative: None,
+            keep_shared: false,
+        });
+    }
+    for claim in target {
+        let relative = crate::spt::scoped::relative_path(&claim.path)?;
+        changes.push(FileChange {
+            root: claim.root.clone(),
+            relative: relative.clone(),
+            backup_relative: Some(Path::new("mods").join(relative)),
+            keep_shared: false,
+        });
+    }
+    let profile_root = dirs.profile_write_root()?;
+    for name in profile_paths {
+        let name = Path::new(name);
+        let target = crate::spt::profile_store::restore_target(dirs, name)?;
+        changes.push(FileChange {
+            root: profile_root.clone(),
+            relative: target.strip_prefix(&profile_root)?.to_owned(),
+            backup_relative: Some(Path::new("profiles").join(name)),
+            keep_shared: false,
+        });
+    }
+    if config_present {
+        changes.push(FileChange {
+            root: dirs.root.clone(),
+            relative: dirs.config_path().strip_prefix(&dirs.root)?.to_owned(),
+            backup_relative: Some(PathBuf::from("quartermaster.toml")),
+            keep_shared: false,
+        });
+    }
+    RestoreFiles::prepare(dirs, backup_id, source, changes)
 }
 
 fn full_owner_key(kind: &str, forge_id: Option<i64>, name: &str, version: &str) -> String {
@@ -922,30 +1215,6 @@ fn full_existing_fact(
             Ok(crate::headless::publication::source_fact_absent(path))
         }
         Err(error) => Err(error.into()),
-    }
-}
-
-fn full_remove_claim(claim: &FullFileClaim) -> Result<()> {
-    let scope = match crate::spt::scoped::ScopedDir::open(&claim.root) {
-        Ok(scope) => scope,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(())
-        }
-        Err(error) => return Err(error),
-    };
-    let path = crate::spt::scoped::relative_path(&claim.path)?;
-    match scope.entry_type(&path)? {
-        Some(kind) if kind.is_file() || kind.is_symlink() => {
-            scope.remove_file(&path)?;
-            scope.sync_all()?;
-            Ok(())
-        }
-        Some(_) => anyhow::bail!("full restore owner path changed type: {}", claim.path),
-        None => Ok(()),
     }
 }
 
@@ -1446,6 +1715,15 @@ pub(crate) fn restore_full_backup_prepared(
         Some(_) => anyhow::bail!("full backup config is not a regular file"),
         None => false,
     };
+    let files = prepared_full_restore_files(
+        dirs,
+        backup_db_id,
+        &backup_scope,
+        &old_claims,
+        &target_claims,
+        &profile_paths,
+        config_present,
+    )?;
 
     let publication = if union_paths.is_empty() {
         None
@@ -1494,29 +1772,9 @@ pub(crate) fn restore_full_backup_prepared(
         )
     };
 
-    // All source effects happen outside SQLite transactions. The durable intent is already active.
-    for claim in &old_claims {
-        prepared.validate(dirs)?;
-        full_remove_claim(claim)?;
-    }
-    let mut restored_files = std::collections::HashMap::new();
-    let mut groups: std::collections::BTreeMap<PathBuf, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for claim in &target_claims {
-        groups
-            .entry(claim.root.clone())
-            .or_default()
-            .push(claim.path.clone());
-    }
-    for (root, paths) in groups {
-        std::fs::create_dir_all(&root)?;
-        for (path, hash, size) in copy_backup_tree_collect(&mods_dir, &root, &paths)? {
-            restored_files.insert(path, (hash, size));
-        }
-    }
-    prepared.validate(dirs)?;
-
-    let tx = db.begin_transaction()?;
+    // The durable publication reservation precedes the immediate Restore
+    // transaction; RestoreFiles owns the reversible file/SQL commit boundary.
+    let tx = restore::begin_restore(db, dirs, &transition)?;
     if mods_present {
         for addon in db.list_addons()? {
             db.delete_files_for_addon(addon.id)?;
@@ -1544,11 +1802,10 @@ pub(crate) fn restore_full_backup_prepared(
                 full_owner_key("mod", owner.forge_mod_id, &owner.name, &owner.version),
                 id,
             );
+            let root = crate::ops::resolve_mod_root(dirs, owner.disabled);
             for path in &owner.file_paths {
-                let (hash, size) = restored_files
-                    .get(path)
-                    .context("restored mod file missing from copy result")?;
-                db.insert_file(id, path, Some(hash), Some(*size))?;
+                let (hash, size) = files.file(&root, &crate::spt::scoped::relative_path(path)?)?;
+                db.insert_file(id, path, Some(hash), Some(size))?;
             }
         }
         for owner in &manifest.addons {
@@ -1566,11 +1823,10 @@ pub(crate) fn restore_full_backup_prepared(
                 owner.mod_version_constraint.as_deref(),
             )?;
             db.set_addon_disabled(id, owner.disabled)?;
+            let root = crate::ops::resolve_mod_root(dirs, owner.disabled);
             for path in &owner.file_paths {
-                let (hash, size) = restored_files
-                    .get(path)
-                    .context("restored addon file missing from copy result")?;
-                db.insert_addon_file(id, path, Some(hash), Some(*size))?;
+                let (hash, size) = files.file(&root, &crate::spt::scoped::relative_path(path)?)?;
+                db.insert_addon_file(id, path, Some(hash), Some(size))?;
             }
         }
         if let Some(dependencies) = &manifest.dependencies {
@@ -1613,33 +1869,11 @@ pub(crate) fn restore_full_backup_prepared(
             }
         }
     }
-    tx.commit()?;
-
-    // Profiles and config are private/server data, not publication owners.
-    if !profile_paths.is_empty() {
-        let writer = crate::spt::profile_store::ProfileWriter::open(dirs)?;
-        let source = crate::spt::scoped::ScopedDir::open(&profiles_dir)?;
-        for name in &profile_paths {
-            let mut file = source.read_file_no_alias(Path::new(name))?;
-            writer.copy_from(Path::new(name), &mut file)?;
-        }
-    }
+    db.set_backup_restored(backup_db_id)?;
+    finish_restore(db, dirs, &transition, files, tx, publication)?;
     if config_present {
-        let root = crate::spt::scoped::ScopedDir::open(&dirs.root)?;
-        let temporary = PathBuf::from(format!(".quartermaster.toml.restore-{}", backup_db_id));
-        let mut source = backup_scope.read_file_no_alias(Path::new("quartermaster.toml"))?;
-        let mut staged = root.create_new_file(&temporary)?;
-        std::io::copy(&mut source, &mut staged)?;
-        staged.sync_all()?;
-        root.replace_or_publish_file(&temporary, Path::new("quartermaster.toml"))?;
-        root.sync_all()?;
         tracing::warn!("quartermaster.toml restored — restart the web server to reload config");
     }
-    prepared.validate(dirs)?;
-    if let Some(publication) = publication {
-        publication.seal(db, &transition)?;
-    }
-    db.set_backup_restored(backup_db_id)?;
     tracing::info!(backup_db_id, "full backup restored");
     Ok(())
 }
@@ -1676,73 +1910,6 @@ fn validate_full_manifest(mods_dir: &Path, manifest: &BackupManifest) -> Result<
         "full-backup mods tree contains unmanifested or missing files"
     );
     Ok(())
-}
-
-fn sync_existing_parent_dirs(root: &Path, paths: &[String]) -> Result<()> {
-    let scope = crate::spt::scoped::ScopedDir::open(root)?;
-    let mut parents = std::collections::BTreeSet::new();
-    for name in paths {
-        let path = crate::spt::scoped::relative_path(name)?;
-        let mut parent = path.parent();
-        while let Some(directory) = parent.filter(|directory| !directory.as_os_str().is_empty()) {
-            parents.insert(directory.to_path_buf());
-            parent = directory.parent();
-        }
-    }
-    for parent in parents {
-        match scope.child(&parent) {
-            Ok(directory) => directory.sync_all()?,
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    scope.sync_all()?;
-    Ok(())
-}
-
-/// Confined, no-replace copy of a preflighted backup tree; return exact DB claims.
-fn copy_backup_tree_collect(
-    backup_root: &Path,
-    dst_root: &Path,
-    paths: &[String],
-) -> Result<Vec<(String, String, i64)>> {
-    use std::io::Read;
-    let source = crate::spt::scoped::ScopedDir::open(backup_root)?;
-    let target = crate::spt::scoped::ScopedDir::open(dst_root)?;
-    let mut files = Vec::with_capacity(paths.len());
-    let mut parents = std::collections::BTreeSet::new();
-    for name in paths {
-        let path = crate::spt::scoped::relative_path(name)?;
-        let mut input = source.read_file_no_alias(&path)?;
-        let mut output = target.create_new_file(&path)?;
-        let size = std::io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
-        let mut verified = target.read_file_no_alias(&path)?;
-        let mut bytes = Vec::new();
-        verified.read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() as u64 == size,
-            "restored file size changed during copy"
-        );
-        files.push((
-            name.clone(),
-            crate::spt::mods::compute_hash_public(&bytes),
-            i64::try_from(size).context("restored file exceeds supported size")?,
-        ));
-        let mut parent = path.parent();
-        while let Some(directory) = parent.filter(|directory| !directory.as_os_str().is_empty()) {
-            parents.insert(directory.to_path_buf());
-            parent = directory.parent();
-        }
-    }
-    for parent in parents {
-        target.child(&parent)?.sync_all()?;
-    }
-    target.sync_all()?;
-    Ok(files)
 }
 
 /// Prune backups that exceed the retention limit.
@@ -2032,6 +2199,29 @@ mod tests {
     }
 
     #[test]
+    fn full_profile_restore_keeps_confined_aliases_with_identical_backup_bytes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(root.path().into());
+        let config = crate::config::Config::default();
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let relative = "SPT_Runtime/user/profiles";
+        std::fs::create_dir_all(dirs.spt_server.join(relative)).unwrap();
+        let upper = dirs.runtime_upper().join(relative);
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(upper.join("target.json"), "saved").unwrap();
+        symlink("target.json", upper.join("alias.json")).unwrap();
+        let backup = backup_full(&db, &dirs, &config).unwrap();
+        std::fs::write(upper.join("target.json"), "changed").unwrap();
+        restore_full_backup(&db, &dirs, &config, backup).unwrap();
+        assert_eq!(
+            std::fs::read_link(upper.join("alias.json")).unwrap(),
+            Path::new("target.json")
+        );
+        assert_eq!(std::fs::read(upper.join("target.json")).unwrap(), b"saved");
+    }
+
+    #[test]
     fn review_two_profile_restore_rejects_escaping_leaf_and_parent_aliases() {
         use std::os::unix::fs::symlink;
         for alias_kind in ["base", "outside", "parent"] {
@@ -2163,6 +2353,283 @@ mod tests {
     }
 
     #[test]
+    fn mod_restore_keeps_originals_after_commit_failure() {
+        failed_restore_preserves_installation(false);
+    }
+
+    #[test]
+    fn full_restore_keeps_originals_after_commit_failure() {
+        failed_restore_preserves_installation(true);
+    }
+
+    fn failed_restore_preserves_installation(full: bool) {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let current = "SPT/user/mods/TestMod/package.json";
+        let backup_only = "SPT/user/mods/TestMod/old/data";
+        let current_only = "SPT/user/mods/TestMod/new/data";
+        let profile = "SPT/user/profiles/player.json";
+        for path in [backup_only, profile, "quartermaster.toml"] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"backup bytes").unwrap();
+        }
+        db.insert_file(mod_id, backup_only, None, None).unwrap();
+        let backup_id = if full {
+            backup_full(&db, &dirs, &config).unwrap()
+        } else {
+            backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap()
+        };
+        std::fs::remove_dir_all(root.path().join(backup_only).parent().unwrap()).unwrap();
+        for path in [current, current_only, profile, "quartermaster.toml"] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"pre-restore bytes").unwrap();
+        }
+        db.delete_files_for_mod(mod_id).unwrap();
+        for file in [current, current_only] {
+            db.insert_file(mod_id, file, Some("pre-restore-hash"), Some(17))
+                .unwrap();
+        }
+        db.update_mod(mod_id, 201, "2").unwrap();
+        // The timestamp write succeeds. Only COMMIT, after normal publication,
+        // fails the deferred constraint. Use a real SQLite transaction error.
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE restore_guard(id INTEGER REFERENCES restore_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER reject_restore_commit AFTER UPDATE OF restored_at ON backups
+                 BEGIN INSERT INTO restore_guard VALUES(1); END;",
+            )
+            .unwrap();
+        let error = if full {
+            restore_full_backup(&db, &dirs, &config, backup_id)
+        } else {
+            restore_mod_backup(&db, &dirs, &config, backup_id)
+        }
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("FOREIGN KEY constraint failed"));
+        assert!(db.conn().is_autocommit());
+        assert!(db
+            .get_backup(backup_id)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_none());
+        assert_eq!(
+            db.get_mod(mod_id).unwrap().unwrap().forge_version_id,
+            Some(201)
+        );
+        let mut paths: Vec<_> = db
+            .get_files_for_mod(mod_id)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.file_path, row.file_hash))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [current_only, current].map(|path| (path.into(), Some("pre-restore-hash".to_string())))
+        );
+        for path in [current, current_only, profile, "quartermaster.toml"] {
+            assert_eq!(
+                std::fs::read(root.path().join(path)).ok().as_deref(),
+                Some(b"pre-restore bytes".as_slice()),
+                "changed file: {path}"
+            );
+        }
+        assert!(
+            !root.path().join(backup_only).parent().unwrap().exists(),
+            "Restore left an originally absent directory or payload"
+        );
+        assert!(
+            !root.path().join(".quma-restore-recovery.json").exists(),
+            "verified reversal should not hold the installation"
+        );
+        assert!(
+            db.list_publication_intent_ids().unwrap().is_empty(),
+            "rollback publication did not settle: {error:#}"
+        );
+        assert!(db.headless_publication().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn rollback_sealing_requires_original_inode_even_for_identical_bytes() {
+        use crate::headless::publication::{SourceFact, SourceLayer, SourceProvenance};
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let relative = "SPT/user/mods/rollback/payload";
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let before = vec![SourceFact {
+            path: relative.into(),
+            sha256: Some(format!("{:x}", Sha256::digest(b"original"))),
+            size: Some(8),
+            present: true,
+            provenance: SourceProvenance::Present {
+                layer: SourceLayer::ModOverlay,
+                identity: Some(
+                    crate::spt::scoped::PublicationIdentity::from_file(&original).unwrap(),
+                ),
+            },
+        }];
+        let displaced = root.path().join("displaced");
+        std::fs::rename(&path, &displaced).unwrap();
+        std::fs::rename(&displaced, &path).unwrap();
+        assert!(verify_reversed_restore_facts(&dirs, &before).is_ok());
+        let replacement = root.path().join("replacement");
+        std::fs::write(&replacement, b"original").unwrap();
+        std::fs::rename(replacement, path).unwrap();
+        let error = verify_reversed_restore_facts(&dirs, &before).unwrap_err();
+        assert!(format!("{error:#}").contains("original source inode"));
+    }
+
+    #[test]
+    fn identical_payload_commit_failure_seals_known_rollback_not_ambiguous_evidence() {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let backup_id = backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TABLE rollback_parent(id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE rollback_guard(id INTEGER REFERENCES rollback_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER reject_identical_restore AFTER UPDATE OF restored_at ON backups
+                 BEGIN INSERT INTO rollback_guard VALUES(1); END;",
+            )
+            .unwrap();
+
+        let error = restore_mod_backup(&db, &dirs, &config, backup_id).unwrap_err();
+        assert!(format!("{error:#}").contains("FOREIGN KEY constraint failed"));
+        assert!(
+            db.list_publication_intent_ids().unwrap().is_empty(),
+            "rollback publication did not settle: {error:#}"
+        );
+        assert!(db.headless_publication().unwrap().active.is_none());
+        assert!(!dirs
+            .root
+            .join(crate::server_transition::RESTORE_RECOVERY_FILE)
+            .exists());
+        assert!(db
+            .get_backup(backup_id)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_none());
+    }
+
+    #[test]
+    fn committed_restore_with_failed_publication_seal_remains_dirty_and_cannot_retry() {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let relative = "SPT/user/mods/TestMod/package.json";
+        let backup_id = backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap();
+        std::fs::write(dirs.mod_overlay().join(relative), b"current bytes").unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_publication_seal BEFORE UPDATE OF phase
+             ON headless_publication_intents
+             BEGIN SELECT RAISE(ABORT, 'injected publication seal failure'); END;",
+            )
+            .unwrap();
+
+        let error = restore_mod_backup(&db, &dirs, &config, backup_id).unwrap_err();
+        assert!(format!("{error:#}").contains("Restore committed but publication is unresolved"));
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join(relative)).unwrap(),
+            b"{}"
+        );
+        assert!(db
+            .get_backup(backup_id)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_some());
+        assert!(!dirs
+            .root
+            .join(crate::server_transition::RESTORE_RECOVERY_FILE)
+            .exists());
+        assert_eq!(db.list_publication_intent_ids().unwrap().len(), 1);
+        assert!(db.headless_publication().unwrap().active.is_some());
+        let retry = restore_mod_backup(&db, &dirs, &config, backup_id).unwrap_err();
+        assert!(format!("{retry:#}").contains("unresolved write intent"));
+        assert_eq!(
+            std::fs::read(dirs.mod_overlay().join(relative)).unwrap(),
+            b"{}"
+        );
+    }
+
+    #[test]
+    fn mod_restore_destination_error_does_not_remove_live_files() {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let relative = "SPT/user/mods/TestMod/package.json";
+        let blocked = "SPT/user/mods/TestMod/second-file";
+        std::fs::write(root.path().join(blocked), b"backup second file").unwrap();
+        db.insert_file(mod_id, blocked, None, None).unwrap();
+        let backup_id = backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap();
+        db.delete_files_for_mod(mod_id).unwrap();
+        db.insert_file(mod_id, relative, Some("live"), None)
+            .unwrap();
+        std::fs::remove_file(root.path().join(blocked)).unwrap();
+        std::fs::create_dir(root.path().join(blocked)).unwrap();
+        std::fs::write(root.path().join(blocked).join("unrelated"), b"keep").unwrap();
+        std::fs::write(root.path().join(relative), b"pre-restore bytes").unwrap();
+        let result = restore_mod_backup(&db, &dirs, &config, backup_id);
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(root.path().join(relative)).ok().as_deref(),
+            Some(b"pre-restore bytes".as_slice())
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(blocked).join("unrelated")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(db.get_files_for_mod(mod_id).unwrap().len(), 1);
+        assert!(db
+            .get_backup(backup_id)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_none());
+    }
+
+    #[test]
+    fn full_restore_missing_manifest_member_is_inert() {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let backup_id = backup_full(&db, &dirs, &config).unwrap();
+        let backup = db.get_backup(backup_id).unwrap().unwrap();
+        let relative = "SPT/user/mods/TestMod/package.json";
+        std::fs::remove_file(
+            root.path()
+                .join(backup.backup_path)
+                .join("mods")
+                .join(relative),
+        )
+        .unwrap();
+        let live = root.path().join(relative);
+        std::fs::write(&live, b"pre-restore bytes").unwrap();
+        let result = restore_full_backup(&db, &dirs, &config, backup_id);
+        assert_eq!(
+            std::fs::read(&live).ok().as_deref(),
+            Some(b"pre-restore bytes".as_slice())
+        );
+        assert!(result.is_err());
+        assert_eq!(db.get_files_for_mod(mod_id).unwrap().len(), 1);
+        assert!(db
+            .get_backup(backup_id)
+            .unwrap()
+            .unwrap()
+            .restored_at
+            .is_none());
+    }
+
+    #[test]
     fn restore_full_backup_rejects_missing_manifest_payload_before_effects() {
         let (spt_dir, db, mod_id, config) = test_backup_env();
         let dirs = QumaDirs::from_legacy(spt_dir.path().to_path_buf());
@@ -2184,6 +2651,38 @@ mod tests {
             .unwrap()
             .restored_at
             .is_none());
+    }
+
+    #[test]
+    fn full_restore_missing_mod_tree_does_not_publish_config() {
+        let (root, db, _mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        std::fs::write(dirs.config_path(), "old config").unwrap();
+        let id = backup_full(&db, &dirs, &config).unwrap();
+        let backup = db.get_backup(id).unwrap().unwrap();
+        std::fs::remove_dir_all(dirs.root.join(backup.backup_path).join("mods")).unwrap();
+        std::fs::write(dirs.config_path(), "live config").unwrap();
+        let result = restore_full_backup(&db, &dirs, &config, id);
+        assert_eq!(std::fs::read(dirs.config_path()).unwrap(), b"live config");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn successful_mod_restore_prunes_only_empty_retired_directories() {
+        let (root, db, mod_id, config) = test_backup_env();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let id = backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap();
+        let extra = "SPT/user/mods/TestMod/obsolete/empty-after-restore/file";
+        let path = dirs.root.join(extra);
+        let retired = path.parent().unwrap();
+        let unrelated = retired.parent().unwrap().join("untracked");
+        std::fs::create_dir_all(retired).unwrap();
+        std::fs::write(&path, "tracked").unwrap();
+        std::fs::write(&unrelated, "keep").unwrap();
+        db.insert_file(mod_id, extra, None, None).unwrap();
+        restore_mod_backup(&db, &dirs, &config, id).unwrap();
+        assert!(!retired.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
     }
 
     #[test]
@@ -2302,13 +2801,17 @@ mod tests {
         let backup_id = backup_mod(&db, &dirs, &config, mod_id, "manual").unwrap();
         let current = spt_dir.path().join("SPT/user/mods/TestMod/package.json");
         std::fs::write(&current, b"current").unwrap();
-        let outside = spt_dir.path().parent().unwrap().join("outside-backup");
+        let outside_guard = tempfile::tempdir_in(spt_dir.path().parent().unwrap()).unwrap();
+        let outside = outside_guard.path();
         std::fs::create_dir_all(outside.join("package")).unwrap();
         std::fs::write(outside.join("package/escape.json"), b"outside").unwrap();
+        let escaping = Path::new("..")
+            .join(outside.file_name().unwrap())
+            .join("package");
         db.conn()
             .execute(
                 "UPDATE backups SET backup_path = ?1 WHERE id = ?2",
-                rusqlite::params!["../outside-backup/package", backup_id],
+                rusqlite::params![escaping.to_str().unwrap(), backup_id],
             )
             .unwrap();
 
@@ -2912,7 +3415,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_mod_backup_database_failure_reopens_dirty_after_file_publish() {
+    fn restore_mod_backup_preparation_failure_keeps_publication_dirty_without_file_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_root(tmp.path().to_path_buf());
         let path = "SPT_Runtime/user/mods/CrashMod/package.json";
@@ -2945,7 +3448,7 @@ mod tests {
             .unwrap();
 
         assert!(restore_mod_backup(&db, &dirs, &config, backup_id).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert_eq!(std::fs::read(&target).unwrap(), b"current");
         assert!(db
             .get_backup(backup_id)
             .unwrap()
@@ -2967,6 +3470,12 @@ mod tests {
             .unwrap()
             .final_facts
             .is_none());
+        assert!(!dirs
+            .root
+            .join(crate::server_transition::RESTORE_RECOVERY_FILE)
+            .exists());
+        let retry = restore_mod_backup(&reopened, &dirs, &config, backup_id).unwrap_err();
+        assert!(format!("{retry:#}").contains("unresolved write intent"));
         assert!(reopened
             .get_backup(backup_id)
             .unwrap()
@@ -2976,7 +3485,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_full_backup_staging_collision_does_not_mark_success_after_reopen() {
+    fn restore_full_backup_does_not_touch_legacy_config_staging_name() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_root(tmp.path().to_path_buf());
         let profiles = dirs.spt_server.join("SPT_Runtime/user/profiles");
@@ -2991,13 +3500,13 @@ mod tests {
             .join(format!(".quartermaster.toml.restore-{backup_id}"));
         std::fs::write(&staging, b"collision sentinel").unwrap();
 
-        assert!(restore_full_backup(&db, &dirs, &config, backup_id).is_err());
+        restore_full_backup(&db, &dirs, &config, backup_id).unwrap();
         assert!(db
             .get_backup(backup_id)
             .unwrap()
             .unwrap()
             .restored_at
-            .is_none());
+            .is_some());
         drop(db);
         let reopened = crate::db::Database::open(&dirs.db_path()).unwrap();
         assert!(reopened
@@ -3005,12 +3514,12 @@ mod tests {
             .unwrap()
             .unwrap()
             .restored_at
-            .is_none());
+            .is_some());
         assert_eq!(std::fs::read(staging).unwrap(), b"collision sentinel");
     }
 
     #[test]
-    fn restore_full_backup_db_failure_reopens_dirty_with_receipt_and_mixed_bytes() {
+    fn restore_full_backup_preparation_failure_keeps_receipt_and_old_bytes() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = QumaDirs::from_root(tmp.path().to_path_buf());
         let runtime = dirs.spt_server.join("SPT_Runtime");
@@ -3047,7 +3556,7 @@ mod tests {
             .unwrap();
 
         assert!(restore_full_backup(&db, &dirs, &config, backup_id).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert_eq!(std::fs::read(&target).unwrap(), b"current");
         drop(db);
 
         let reopened = crate::db::Database::open(&dirs.db_path()).unwrap();

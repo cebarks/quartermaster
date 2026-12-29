@@ -2,124 +2,61 @@
 {% import "partials/nav.html" as nav %}
 {% import "partials/icons.html" as icons %}
 {% block title %}Mods — Quartermaster{% endblock %}
-{% block nav %}{% call nav::nav("mods", user, csrf_token, nav) %}{% endcall %}{% endblock %}
-{% block content %}
-<div hx-get="/quma/api/tasks/status" hx-trigger="load" hx-swap="outerHTML" id="task-status"></div>
-
-<div class="tab-bar">
-    <button class="tab active" data-tab="installed"
-            onclick="window.location.href='/quma/mods'; return false;">Installed</button>
-    <button class="tab" data-tab="queue"
-            hx-get="/quma/api/queue/content"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Queue</button>
-    <button class="tab" data-tab="requests"
-            hx-get="/quma/api/mods/requests"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Requests</button>
-    <button class="tab" data-tab="groups"
-            hx-get="/quma/api/mods/groups"
-            hx-target="#mods-tab-content"
-            hx-swap="innerHTML"
-            onclick="tabSwitch(this, {hash: true})">Groups</button>
-</div>
-
-<div id="mods-tab-content">
-    <h2>Installed Mods</h2>
-
-<div class="card" style="padding: 0.75rem 1.25rem">
-    <div class="flex-between">
-        <span>
-            <strong>SPT {{ spt_version }}</strong>
-            <span class="text-muted text-sm" style="margin-left: 1rem">Tarkov {{ tarkov_version }}</span>
-        </span>
-        <a href="https://sp-mod.com" class="btn btn-sm btn-outline" target="_blank" rel="noopener">SPT Forge ↗</a>
-    </div>
-    {% if !infrastructure.is_empty() %}
-    <hr style="margin: 0.5rem 0">
-    <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center">
-        {% for m in &infrastructure %}
-        <div style="display: flex; align-items: center; gap: 0.5rem">
-            <strong>{{ m.mod_info.name }}</strong>
-            <span class="text-muted text-sm">{{ m.mod_info.version }}</span>
-            {% if user.can("mods.update") %}
-            <form method="post" action="/quma/mods/{{ m.mod_info.id }}/update" style="display:inline">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-sm btn-outline" style="padding: 0.1rem 0.4rem; font-size: 0.75rem">{% call icons::refresh() %}{% endcall %}</button>
-            </form>
-            {% endif %}
-        </div>
-        {% endfor %}
-    </div>
+{% block head %}
+<link rel="stylesheet" href="/quma/assets/workbench.css">
+<link rel="stylesheet" href="/quma/assets/workbench-controls.css">
+{% endblock %}
+{% block nav %}
+    {% if active_tab == "staged" %}
+    {% call nav::nav("queue", user, csrf_token, nav) %}{% endcall %}
+    {% else %}
+    {% call nav::nav("mods", user, csrf_token, nav) %}{% endcall %}
     {% endif %}
-</div>
-
-<div class="card" id="updates-carousel-inner"
-     hx-get="/quma/api/mods/updates-carousel"
-     hx-trigger="load, sse:modsChanged, refreshUpdates"
-     hx-swap="innerHTML">
-    <h2 style="margin: 0">Updates</h2>
-    <p class="text-muted loading-pulse" style="margin: 0.5rem 0 0">Checking for updates...</p>
-</div>
-
-{% if user.can("mods.install") %}
-<div class="card">
-    <h2>Install Mod</h2>
-    <form id="install-form" method="post" action="/quma/mods/install">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="mod_ref" id="install-mod-ref" value="">
-        <input type="hidden" name="version_id" id="install-version-id" value="">
-        <label for="install-search">Search Forge, enter a Mod ID, or paste a URL</label>
-        <div style="position:relative">
-            <input type="text" id="install-search"
-                   placeholder="e.g. SAIN, Big Brain, 2326, or https://..."
-                   autocomplete="off"
-                   hx-get="/quma/api/mods/search"
-                   hx-trigger="input changed delay:300ms"
-                   hx-target="#install-search-results"
-                   hx-swap="innerHTML"
-                   hx-indicator="#install-search-spinner"
-                   name="q">
-            <span id="install-search-spinner" class="htmx-indicator text-muted text-sm">Searching...</span>
-            <div id="install-search-results"
-                 style="position:absolute;z-index:100;width:100%;max-height:300px;overflow-y:auto;background:var(--bg-card);border-radius:var(--radius);box-shadow:0 4px 12px rgba(0,0,0,0.3)"></div>
-        </div>
-        <div id="install-selected-preview" style="display:none" class="card mt-1" role="status">
-            <div class="flex-between">
-                <div>
-                    <strong id="install-preview-name"></strong>
-                    <span class="text-muted text-sm" id="install-preview-id"></span>
-                </div>
-                <button type="button" class="btn btn-sm btn-outline" id="install-clear-btn" title="Clear selection">✕</button>
-            </div>
-            <p class="text-muted text-sm" id="install-preview-desc" style="margin:0.25rem 0 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></p>
-            <div id="install-preview-badges" style="margin-top:0.25rem;display:flex;gap:0.5rem"></div>
-            <div style="margin-top:0.5rem">
-                <label style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.5rem">
-                    <input type="checkbox" id="install-show-all-versions"
-                           onchange="fetchVersions(this.checked)">
-                    <span>Show all versions</span>
-                </label>
-                <div id="install-versions-container"></div>
-            </div>
-        </div>
-        <button type="submit" class="btn mt-1" id="install-submit-btn" disabled>{% call icons::download() %}{% endcall %} Install</button>
-    </form>
-</div>
+{% endblock %}
+{% block content %}
+{% if user.can("queue.manage") %}
+<div hx-get="/quma/api/tasks/status" hx-trigger="load" hx-swap="outerHTML" id="task-status"></div>
 {% endif %}
+
+<script src="/quma/assets/mod-library.js" defer></script>
+<script src="/quma/assets/forge-selection.js" defer></script>
+<script src="/quma/assets/request-navigation.js" defer></script>
+<nav class="tab-bar library-tabs" aria-label="Mod library">
+    <a class="tab{% if active_tab == "installed" %} active{% endif %}" href="/quma/mods?tab=installed{{ library_query }}"{% if active_tab == "installed" %} aria-current="page"{% endif %}>Installed</a>
+    <a class="tab{% if active_tab == "requests" %} active{% endif %}" href="/quma/mods?tab=requests{{ library_query }}"{% if active_tab == "requests" %} aria-current="page"{% endif %}>Requests</a>
+    {% if user.can("queue.manage") %}
+    <a class="tab{% if active_tab == "staged" %} active{% endif %}" href="/quma/mods?tab=staged{{ library_query }}"{% if active_tab == "staged" %} aria-current="page"{% endif %}>Staged Changes</a>
+    {% endif %}
+</nav>
+{% include "mods/partials/stage_feedback.html" %}
+<div id="mods-tab-content">
+{% if active_tab != "installed" || group == "edit" %}
+    {% if group == "edit" && active_tab == "installed" %}<a href="/quma/mods?tab=installed{{ group_query }}" class="btn btn-outline">Back to installed mods</a>{% endif %}
+    {{ tab_content|safe }}
+{% else %}
+<div class="page-heading">
+    <h2>Installed Mods</h2>
+    <div class="workbench-actions">
+        <a href="#library-environment" class="btn btn-outline">Versions &amp; updates</a>
+        {% if user.can("mods.install") %}
+        <button type="button" id="open-mod-discovery" class="btn btn-primary" aria-haspopup="dialog" aria-controls="mod-discovery">Discover &amp; stage</button>
+        {% endif %}
+    </div>
+</div>
+{% if user.can("mods.install") %}{% include "mods/partials/discover.html" %}{% endif %}
 
 {% if !has_any_mods %}
 <div class="card">
     <div class="empty-state">
         <p>No mods installed.</p>
-        {% if user.can("mods.install") %}<p class="mt-1">Use the install form above to add your first mod.</p>{% endif %}
+        {% if user.can("mods.install") %}<p class="mt-1">Choose Discover &amp; stage to stage your first mod.</p>{% endif %}
     </div>
 </div>
 {% else %}
 <div class="card">
-    <div class="mod-filter-bar">
+    <form class="mod-filter-bar" method="get" action="/quma/mods">
+        <input type="hidden" name="tab" value="installed">
+        <label for="filter-q" class="sr-only">Filter installed mods</label>
         <input type="text" placeholder="Filter mods..."
                value="{{ filter_q }}"
                name="q"
@@ -128,58 +65,153 @@
                hx-trigger="input changed delay:300ms"
                hx-target="#mod-list-table"
                hx-swap="innerHTML"
-               hx-include="[name='status'],[name='sort'],[name='dir']">
-        <select name="status"
+               hx-include="[name='group'],[name='status'],[name='sort'],[name='dir']">
+        <label for="filter-status" class="sr-only">Installed state</label>
+        <select name="status" id="filter-status"
                 hx-get="/quma/api/mods/list"
                 hx-trigger="change"
                 hx-target="#mod-list-table"
                 hx-swap="innerHTML"
-                hx-include="#filter-q,[name='sort'],[name='dir']">
+                hx-include="[name='group'],#filter-q,[name='sort'],[name='dir']">
             <option value="all"{% if filter_status == "all" %} selected{% endif %}>All</option>
             <option value="enabled"{% if filter_status == "enabled" %} selected{% endif %}>Enabled</option>
             <option value="disabled"{% if filter_status == "disabled" %} selected{% endif %}>Disabled</option>
         </select>
+        {% if user.can("convoy.manage") %}
+        <label for="filter-group" class="sr-only">Mod group</label>
+        <select name="group" id="filter-group" hx-get="/quma/api/mods/list" hx-trigger="change" hx-target="#mod-list-table" hx-include="#filter-q,[name='status'],[name='sort'],[name='dir']">
+            <option value="">All groups</option>
+            {% for item in &groups %}<option value="{{ item.slug }}"{% if group == item.slug %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+        </select>
+        <a class="btn btn-outline" data-library-group="edit" href="/quma/mods?tab=installed{{ group_query }}&amp;group=edit">Edit group membership</a>
+        {% endif %}
+        <button class="btn btn-outline" type="submit">Filter</button>
         <input type="hidden" name="sort" id="sort-input" value="{{ sort_column }}">
         <input type="hidden" name="dir" id="dir-input" value="{{ sort_dir }}">
-    </div>
-    <table id="mod-list-table"
+    </form>
+    <table id="mod-list-table" class="library-table"
            hx-get="/quma/api/mods/list"
            hx-trigger="sse:modsChanged"
            hx-swap="innerHTML"
-           hx-include="#filter-q,[name='status'],[name='sort'],[name='dir']">
+           hx-include="[name='group'],#filter-q,[name='status'],[name='sort'],[name='dir']">
         {% include "mods/partials/list_body.html" %}
     </table>
-    <span hx-get="/quma/api/mods/update-status" hx-trigger="load, sse:modsChanged" hx-swap="none"></span>
 </div>
 {% endif %}
+
+<section class="card library-environment" id="library-environment" aria-label="Versions and updates">
+    <div class="library-version-strip">
+        <div class="library-versions-item">
+            <strong>SPT {{ spt_version }}</strong>
+            <span class="text-muted text-sm">Tarkov {{ tarkov_version }}</span>
+        </div>
+        {% for m in &infrastructure %}
+        <div class="library-versions-item">
+            <strong>{{ m.mod_info.name }}</strong>
+            <span class="text-muted text-sm">Installed {{ m.mod_info.version }}</span>
+            {% for label in &m.staged %}<span class="badge badge-warning">{{ label }}</span>{% endfor %}
+            {% if user.can("mods.update") %}
+            <form method="post" action="/quma/mods/{{ m.mod_info.id }}/update">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-sm btn-outline" aria-label="Stage update for {{ m.mod_info.name }}">Stage update</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endfor %}
+        <a href="https://sp-mod.com" class="btn btn-sm btn-outline" target="_blank" rel="noopener">SPT Forge ↗</a>
+    </div>
+    <div class="library-updates" id="updates-carousel-inner"
+         hx-get="/quma/api/mods/updates-carousel"
+         hx-trigger="load, sse:modsChanged, refreshUpdates"
+         hx-swap="innerHTML">
+        <p class="text-sm"><strong>Updates:</strong> <span class="text-muted loading-pulse">Checking for updates...</span></p>
+    </div>
+</section>
 
 <div hx-get="/quma/api/mods/integrity" hx-trigger="load, sse:integrityChanged" hx-swap="innerHTML">
     <div class="card"><h2>Integrity</h2><p class="text-muted loading-pulse">Checking...</p></div>
 </div>
+{% endif %}
 </div>
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    tabRestore('hash');
 
     var searchInput = document.getElementById('install-search');
     var resultsDiv = document.getElementById('install-search-results');
+    if (!searchInput) return;
+
     var modRefInput = document.getElementById('install-mod-ref');
     var preview = document.getElementById('install-selected-preview');
+    var previewName = document.getElementById('install-preview-name');
     var submitBtn = document.getElementById('install-submit-btn');
+    var directTarget = document.getElementById('install-direct-target');
+    var pin = document.getElementById('install-version-id');
+    var target = document.getElementById('install-target-version');
+    var showAll = document.getElementById('install-show-all-versions');
+    var versions = document.getElementById('install-versions-container');
     var currentModId = null;
 
-    window.fetchVersions = function(showAll, modId) {
-        if (modId) currentModId = modId;
-        if (!currentModId) return;
-        var container = document.getElementById('install-versions-container');
-        container.innerHTML = '<p class="text-muted text-sm loading-pulse">Loading versions...</p>';
-        var url = '/quma/api/mods/' + currentModId + '/versions';
-        if (showAll) url += '?all=true';
-        htmx.ajax('GET', url, {target: '#install-versions-container', swap: 'innerHTML'});
-    };
+    function updatePressedVersions() {
+        versions.querySelectorAll('button[data-version-id]').forEach(function(choice) {
+            var pressed = choice.dataset.versionId === pin.value;
+            choice.setAttribute('aria-pressed', String(pressed));
+            if (!pressed) return;
+            var note = '';
+            if (choice.classList.contains('incompatible')) note = ' · outside compatible results';
+            else if (choice.classList.contains('compatibility-unknown')) note = ' · SPT compatibility unknown';
+            target.textContent = 'Pinned v' + choice.dataset.versionLabel + note;
+        });
+    }
 
-    if (!searchInput) return;
+    function resetTarget() {
+        htmx.trigger(versions, 'htmx:abort');
+        currentModId = null;
+        pin.value = '';
+        target.textContent = 'Latest compatible version';
+        showAll.checked = false;
+        versions.replaceChildren();
+    }
+
+    function refreshVersions() {
+        if (!currentModId) return;
+        htmx.trigger(versions, 'htmx:abort');
+        versions.innerHTML = '<p class="text-muted text-sm loading-pulse">Loading versions...</p>';
+        var url = '/quma/api/mods/' + currentModId + '/versions';
+        if (showAll.checked) url += '?all=true';
+        htmx.ajax('GET', url, {source: versions, target: versions, swap: 'innerHTML'});
+    }
+
+    showAll.addEventListener('change', refreshVersions);
+    versions.addEventListener('htmx:afterSwap', updatePressedVersions);
+    ['htmx:responseError', 'htmx:sendError', 'htmx:timeout'].forEach(function(type) {
+        versions.addEventListener(type, function() {
+            versions.innerHTML = '<p class="text-muted text-sm" role="status">Could not load versions.</p><button type="button" class="btn btn-sm btn-outline" data-retry-versions>Retry versions</button>';
+        });
+    });
+    versions.addEventListener('click', function(e) {
+        if (e.target.closest('[data-retry-versions]')) {
+            showAll.focus();
+            refreshVersions();
+            return;
+        }
+        var choice = e.target.closest('button[data-version-id]');
+        if (!choice) return;
+        pin.value = choice.dataset.versionId;
+        updatePressedVersions();
+    });
+
+    var discovery = document.getElementById('mod-discovery');
+    document.getElementById('open-mod-discovery').addEventListener('click', function() {
+        discovery.showModal();
+    });
+    searchInput.addEventListener('htmx:beforeRequest', function(e) {
+        if (!discovery.open) e.preventDefault();
+    });
+    discovery.addEventListener('close', function() {
+        htmx.trigger(searchInput, 'htmx:abort');
+        resultsDiv.replaceChildren();
+    });
 
     document.addEventListener('click', function(e) {
         if (resultsDiv && !resultsDiv.contains(e.target) && e.target !== searchInput) {
@@ -197,27 +229,24 @@ document.addEventListener('DOMContentLoaded', function() {
         if (modRefInput.value) {
             modRefInput.value = '';
             preview.style.display = 'none';
-            document.getElementById('install-version-id').value = '';
-            document.getElementById('install-versions-container').innerHTML = '';
-            document.getElementById('install-show-all-versions').checked = false;
-            currentModId = null;
+            resetTarget();
         }
         var v = searchInput.value.trim();
-        // ponytail: enable button for URLs or numeric mod IDs typed directly
-        submitBtn.disabled = !(v.startsWith('http://') || v.startsWith('https://') || /^\d+$/.test(v));
+        var archiveUrl = v.startsWith('http://') || v.startsWith('https://');
+        submitBtn.disabled = !archiveUrl && !/^\d+$/.test(v);
+        directTarget.hidden = submitBtn.disabled;
+        directTarget.textContent = archiveUrl ? 'Stage the archive from this URL.' : 'Use Forge ID ' + v + ' · latest compatible version.';
     });
 
     document.getElementById('install-clear-btn').addEventListener('click', function() {
         modRefInput.value = '';
         preview.style.display = 'none';
         submitBtn.disabled = true;
+        directTarget.hidden = true;
         searchInput.value = '';
         searchInput.focus();
-        resultsDiv.innerHTML = '';
-        document.getElementById('install-version-id').value = '';
-        document.getElementById('install-versions-container').innerHTML = '';
-        document.getElementById('install-show-all-versions').checked = false;
-        currentModId = null;
+        resultsDiv.replaceChildren();
+        resetTarget();
     });
 
     resultsDiv.addEventListener('click', function(e) {
@@ -226,13 +255,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
         var id = item.dataset.modId;
         var name = item.dataset.modName;
-        var fika = item.dataset.fika;
         var desc = item.dataset.description;
 
         modRefInput.value = id;
         searchInput.value = name;
 
-        document.getElementById('install-preview-name').textContent = name;
+        previewName.textContent = name;
         document.getElementById('install-preview-id').textContent = '(ID: ' + id + ')';
 
         var descEl = document.getElementById('install-preview-desc');
@@ -244,38 +272,25 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         var badgesEl = document.getElementById('install-preview-badges');
-        badgesEl.innerHTML = '';
-        if (fika === 'compatible') {
-            badgesEl.innerHTML += '<span class="badge badge-success">Fika ✓</span>';
-        } else if (fika === 'incompatible') {
-            badgesEl.innerHTML += '<span class="badge badge-danger">Fika ✗</span>';
-        } else if (fika === 'unknown') {
-            badgesEl.innerHTML += '<span class="badge badge-muted">Fika ?</span>';
-        }
+        var badge = item.querySelector('.badge');
+        badgesEl.replaceChildren();
+        if (badge) badgesEl.append(badge.cloneNode(true));
 
-        var compatBadge = item.querySelector('[hx-get*="compat-check"]');
-        if (compatBadge) {
-            badgesEl.innerHTML += compatBadge.outerHTML;
-        }
-
+        directTarget.hidden = true;
         preview.style.display = '';
         submitBtn.disabled = false;
-        resultsDiv.innerHTML = '';
-
-        // Fetch versions for selected mod
-        document.getElementById('install-version-id').value = '';
-        document.getElementById('install-show-all-versions').checked = false;
-        fetchVersions(false, id);
+        previewName.focus();
+        resultsDiv.replaceChildren();
+        resetTarget();
+        currentModId = id;
+        refreshVersions();
     });
 
     document.getElementById('install-form').addEventListener('submit', function(e) {
         if (!modRefInput.value) {
             var rawValue = searchInput.value.trim();
-            if (rawValue) {
-                modRefInput.value = rawValue;
-            } else {
-                e.preventDefault();
-            }
+            if (rawValue && !submitBtn.disabled) modRefInput.value = rawValue;
+            else e.preventDefault();
         }
     });
 });

@@ -43,10 +43,14 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
     let mgr = state.container_mgr.as_ref().ok_or_else(|| {
         anyhow::anyhow!("Podman socket not available. Ensure podman.socket is enabled.")
     })?;
+    let guard = if matches!(action, Action::Stop) {
+        server_transition::acquire_for_stop(&state.dirs).await?
+    } else {
+        server_transition::acquire(&state.dirs).await?
+    };
     if crate::headless::b1::enabled(&config) && !matches!(action, Action::Stop) {
         crate::headless::b1::release::discover_for_start(&state.dirs, &state.forge).await;
     }
-    let guard = server_transition::acquire(&state.dirs).await?;
     state.set_server_transition(Some(action.status()));
     let _status = TransitionStatus(state.clone());
     let _ = state.events.send(ServerEvent::ServerTransition);
@@ -57,6 +61,9 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
             server_transition::preflight_clean_publication(&db)?;
         }
         mgr.stop(container).await?;
+    }
+    if matches!(action, Action::Stop) && server_transition::restore_recovery_pending(&state.dirs) {
+        return Ok(());
     }
     // Inspection is authoritative even following Stop; failure cannot continue to drain/start.
     let _prepared = server_transition::prepare_update(
@@ -77,8 +84,14 @@ async fn run_lifecycle(state: Data<AppState>, action: Action) -> anyhow::Result<
         .await??;
     }
     if config.auto_drain_on_lifecycle && matches!(action, Action::Restart) {
-        if let Err(e) = super::queue::drain_under_transition(&state, guard.clone()).await {
-            return Err(e.context("queued operation failed; server start withheld"));
+        if let Err(e) = super::queue::drain_automatic_under_transition(&state, guard.clone()).await
+        {
+            if !e.is::<super::queue::QueueApplyFailures>() {
+                return Err(e);
+            }
+            // Preserve restart's existing best-effort per-item drain policy. Preparation
+            // failures are different: they must prevent mount/start entirely.
+            tracing::warn!(err = %e, "some queued operations failed during restart; retained for retry");
         }
     }
     if !matches!(action, Action::Stop) {

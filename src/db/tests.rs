@@ -792,6 +792,8 @@ fn pending_operations_crud() {
 
     let op_id = db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "legacy",
+            review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
             action: QueueAction::Install,
             forge_mod_id: Some(1001),
             forge_version_id: Some(2001),
@@ -808,6 +810,8 @@ fn pending_operations_crud() {
     assert!(op_id > 0);
 
     db.insert_pending_op(&crate::db::users::InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Update,
         forge_mod_id: Some(1002),
         forge_version_id: Some(2002),
@@ -842,6 +846,8 @@ fn pending_op_with_no_version() {
     let db = test_db();
     let op_id = db
         .insert_pending_op(&crate::db::users::InsertPendingOp {
+            origin: "legacy",
+            review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
             action: crate::db::users::QueueAction::Remove,
             forge_mod_id: Some(1001),
             forge_version_id: None,
@@ -1510,6 +1516,8 @@ fn has_pending_op_check() {
 
     // Insert an Install op for forge_mod_id=42
     db.insert_pending_op(&crate::db::users::InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(42),
         forge_version_id: Some(100),
@@ -1752,7 +1760,7 @@ fn transition_request_status_rejects_wrong_from() {
 }
 
 #[test]
-fn transition_request_by_forge_mod_id() {
+fn fulfill_unlinked_requests_matches_explicit_target() {
     let db = test_db();
     let user_id = db
         .insert_user("admin", Some("aid"), Some("hash"), "admin", false)
@@ -1779,17 +1787,13 @@ fn transition_request_by_forge_mod_id() {
     )
     .unwrap();
 
-    // Transition all mod 100 requests from approved to installed
-    let count = db
-        .transition_request_by_forge_mod_id(
-            100,
-            &[RequestStatus::Approved],
-            RequestStatus::Installed,
-            None,
-            None,
+    db.conn()
+        .execute(
+            "UPDATE mod_requests SET target_version_id=101 WHERE id=?1",
+            [req1],
         )
         .unwrap();
-    assert_eq!(count, 1);
+    db.fulfill_unlinked_requests(100, Some(101), "1.0").unwrap();
 
     let r1 = db.get_mod_request(req1).unwrap().unwrap();
     let r2 = db.get_mod_request(req2).unwrap().unwrap();
@@ -1801,7 +1805,7 @@ fn transition_request_by_forge_mod_id() {
 }
 
 #[test]
-fn set_request_resolver() {
+fn set_request_resolver_records_current_decision() {
     let db = test_db();
     let user1 = db
         .insert_user("user1", Some("p1"), Some("hash"), "admin", false)
@@ -1822,21 +1826,27 @@ fn set_request_resolver() {
     assert_eq!(req.resolved_by, Some(user2));
     assert_eq!(req.resolve_comment.as_deref(), Some("resolving"));
 
-    // Try to set resolver again — should have no effect (already set)
-    db.set_request_resolver(req_id, user1, Some("second attempt"))
+    // Decision callers use this in the status/history transaction. A later
+    // decision replaces current attribution; prior decisions remain in history.
+    db.set_request_resolver(req_id, user1, Some("new decision"))
         .unwrap();
 
     let req = db.get_mod_request(req_id).unwrap().unwrap();
-    assert_eq!(req.resolved_by, Some(user2)); // unchanged
-    assert_eq!(req.resolve_comment.as_deref(), Some("resolving")); // unchanged
+    assert_eq!(req.resolved_by, Some(user1));
+    assert_eq!(req.resolve_comment.as_deref(), Some("new decision"));
+    assert!(db.set_request_resolver(req_id + 1, user1, None).is_err());
 }
 
 #[test]
 fn insert_pending_op_stores_all_fields() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let archive = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(archive.path(), b"fixture bytes").unwrap();
     let db = test_db();
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(42),
         forge_version_id: Some(100),
@@ -1845,7 +1855,7 @@ fn insert_pending_op_stores_all_fields() {
         queued_by: Some("testuser"),
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/test.zip"),
+        archive_path: archive.path().to_str(),
         source: "forge",
         source_url: Some("https://forge.sp-tarkov.com/dl/123"),
     })
@@ -1855,7 +1865,9 @@ fn insert_pending_op_stores_all_fields() {
     assert_eq!(ops.len(), 1);
     let op = &ops[0];
     assert_eq!(op.forge_mod_id, Some(42));
-    assert_eq!(op.archive_path.as_deref(), Some("/tmp/test.zip"));
+    assert_eq!(op.archive_path.as_deref(), archive.path().to_str());
+    assert!(op.artifact_sha256.is_some());
+    assert_eq!(op.artifact_size, Some(13));
     assert_eq!(op.source, "forge");
     assert_eq!(
         op.source_url.as_deref(),
@@ -1867,9 +1879,13 @@ fn insert_pending_op_stores_all_fields() {
 fn list_dep_ops_for_parent_filters_correctly() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let dep_archive = tempfile::NamedTempFile::new().unwrap();
+    let other_archive = tempfile::NamedTempFile::new().unwrap();
     let db = test_db();
     // Insert a dep op queued for parent forge_mod_id 42 (SAIN)
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(10),
         forge_version_id: Some(1),
@@ -1878,13 +1894,15 @@ fn list_dep_ops_for_parent_filters_correctly() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/bigbrain.zip"),
+        archive_path: dep_archive.path().to_str(),
         source: "forge",
         source_url: None,
     })
     .unwrap();
     // Insert a non-dep op (no queued_for)
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(20),
         forge_version_id: Some(2),
@@ -1893,7 +1911,7 @@ fn list_dep_ops_for_parent_filters_correctly() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/other.zip"),
+        archive_path: other_archive.path().to_str(),
         source: "forge",
         source_url: None,
     })
@@ -1912,9 +1930,12 @@ fn list_dep_ops_for_parent_filters_correctly() {
 fn cascade_cancel_removes_parent_from_queued_for() {
     use crate::db::users::{InsertPendingOp, QueueAction};
 
+    let archive = tempfile::NamedTempFile::new().unwrap();
     let db = test_db();
     // Dep queued for two parents: 42 and 55
     db.insert_pending_op(&InsertPendingOp {
+        origin: "legacy",
+        review_policy: crate::db::queue_review::ReviewPolicy::ReviewRequired,
         action: QueueAction::Install,
         forge_mod_id: Some(10),
         forge_version_id: Some(1),
@@ -1923,7 +1944,7 @@ fn cascade_cancel_removes_parent_from_queued_for() {
         queued_by: None,
         item_type: "mod",
         forge_addon_id: None,
-        archive_path: Some("/tmp/shared.zip"),
+        archive_path: archive.path().to_str(),
         source: "forge",
         source_url: None,
     })

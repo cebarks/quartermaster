@@ -1,0 +1,70 @@
+/* Only Workbench content opts in; leave the shared sidebar and other pages alone. */
+.workbench-choice {
+    display: block;
+    width: 100%;
+    color: var(--text);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+}
+
+.workbench-choice-description {
+    display: block;
+    margin-block-start: 0.25rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.workbench-choice:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
+
+.workbench-choice[aria-pressed="true"] { border-color: var(--accent); }
+.version-card[aria-pressed="true"] { background: rgba(78,204,163,0.08); }
+.version-card.incompatible { opacity: 1; }
+
+#request-table :is(th, td):nth-child(5) { width: 7.5rem; }
+
+main .badge-muted {
+    color: var(--text);
+    background: var(--bg-input);
+    border-color: var(--border);
+}
+
+main {
+    --workbench-solid-text: #fff;
+    --workbench-danger-bg: var(--accent);
+}
+
+/* The library applies its own foreground to links, including action links. */
+main .btn-danger,
+#mod-list-table a.btn-danger {
+    background: var(--workbench-danger-bg);
+    color: var(--workbench-solid-text);
+}
+
+main .btn-danger:hover,
+#mod-list-table a.btn-danger:hover {
+    background: var(--accent-hover);
+    color: var(--workbench-solid-text);
+}
+
+@media (prefers-color-scheme: dark) {
+    main {
+        --accent: #ff7890;
+        --accent-hover: #ff9aae;
+        --workbench-solid-text: #0d1117;
+        --workbench-danger-bg: var(--danger);
+    }
+
+    main .badge-danger { color: #ff95a7; }
+    main .btn:not(.btn-outline) { color: var(--workbench-solid-text); }
+}
+
+@media (prefers-color-scheme: light) {
+    main .badge-success { color: #17664f; }
+    main .badge-warning { color: #745000; }
+    main .badge-danger { color: #a21b41; }
+}

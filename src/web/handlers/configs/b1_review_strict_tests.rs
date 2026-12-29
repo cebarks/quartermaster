@@ -171,6 +171,7 @@ impl Fixture {
             // Construct clients but never start a listener or send a request.
             forge: crate::forge::client::ForgeClient::with_base_url("http://127.0.0.1:1".into())
                 .unwrap(),
+            github: crate::github::ReleaseClient::with_api_base("http://127.0.0.1:1".into()),
             config,
             config_path: dirs.config_path(),
             config_lock: Arc::new(Mutex::new(())),

@@ -137,13 +137,21 @@ pub async fn restore_backup(
         require_permission(&user, Permission::SettingsManage)?;
     }
 
-    // Check server status
+    // Acquire after authorization/confirmation, before the decisive status check.
+    // No DB or SVM lock is held across the external inspection await.
     let config = state.config_cloned();
     let dirs = Arc::clone(&state.dirs);
-    let running =
-        crate::server_detect::is_server_running(&config, &dirs, state.container_mgr.as_deref())
-            .await
-            .unwrap_or(false);
+    let guard = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(|error| restore_error(&dirs, error))?;
+    let running = crate::server_transition::check_running(
+        &guard,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+    )
+    .await
+    .map_err(WebError::from)?;
     if running {
         set_flash(
             &session,
@@ -157,26 +165,22 @@ pub async fn restore_backup(
 
     let is_full = backup_type == "full";
     let app_db = state.db.clone();
-    let transition = crate::server_transition::acquire(&dirs)
-        .await
-        .map_err(WebError::from)?;
     let prepared = crate::server_transition::prepare_update(
-        transition,
+        guard,
         &config,
         &dirs,
         state.container_mgr.as_deref(),
-        None,
+        Some(state.svm.clone()),
     )
     .await
-    .map_err(WebError::from)?;
+    .map_err(|error| restore_error(&dirs, error))?;
 
-    web::block(move || -> std::result::Result<(), WebError> {
-        prepared.validate(&dirs).map_err(WebError::from)?;
+    web::block(move || -> anyhow::Result<()> {
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
         let db_owned = {
             let original = app_db.lock();
-            original
-                .open_worker_from(&dirs.db_path())
-                .map_err(WebError::from)?
+            original.open_worker_from(&dirs.db_path())?
         };
         match backup_type.as_str() {
             "mod" => crate::backup::restore_mod_backup_prepared(
@@ -185,26 +189,21 @@ pub async fn restore_backup(
                 &dirs,
                 &config,
                 backup_db_id,
-            )
-            .map_err(WebError::from)?,
+            )?,
             "full" => crate::backup::restore_full_backup_prepared(
                 &prepared,
                 &db_owned,
                 &dirs,
                 &config,
                 backup_db_id,
-            )
-            .map_err(WebError::from)?,
-            _ => {
-                return Err(WebError::BadRequest(format!(
-                    "unknown backup type: {backup_type}"
-                )))
-            }
+            )?,
+            _ => anyhow::bail!("unknown backup type: {backup_type}"),
         }
-        Ok::<_, WebError>(())
+        Ok(())
     })
     .await
-    .map_err(WebError::from)??;
+    .map_err(|error| restore_error(&state.dirs, error.into()))?
+    .map_err(|error| restore_error(&state.dirs, error))?;
 
     state.regenerate_convoy();
 
@@ -217,6 +216,29 @@ pub async fn restore_backup(
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/mods"))
         .finish())
+}
+
+fn restore_error(dirs: &crate::dirs::QumaDirs, error: anyhow::Error) -> WebError {
+    if crate::server_transition::restore_recovery_pending(dirs) {
+        tracing::warn!(err = %error, "Restore recovery required");
+        WebError::RestoreRecoveryRequired
+    } else if format!("{error:#}").contains("Restore committed but publication is unresolved")
+        || format!("{error:#}").contains("Restore committed but its recovery marker")
+    {
+        tracing::warn!(err = %error, "Restore committed; publication unresolved");
+        WebError::Conflict(
+            "Restore committed, but its publication is unresolved. Keep the server stopped and verify publication before retrying."
+                .into(),
+        )
+    } else if format!("{error:#}").contains("Restore rolled back but publication") {
+        tracing::warn!(err = %error, "Restore rolled back; publication unresolved");
+        WebError::Conflict(
+            "Restore rolled back, but its publication is unresolved. Keep the server stopped and verify publication before retrying."
+                .into(),
+        )
+    } else {
+        WebError::from(error)
+    }
 }
 
 fn ensure_clean_capture_source(db: &crate::db::Database) -> anyhow::Result<()> {

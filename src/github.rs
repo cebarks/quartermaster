@@ -59,27 +59,73 @@ pub fn normalize_version(s: &str) -> &str {
 /// swapped. Falls back to the only `.zip` in the release when that name is not
 /// found, and gives up if the release is ambiguous — guessing the wrong asset
 /// would install the wrong thing.
-pub async fn latest_release(r: &ReleaseRef) -> Result<LatestRelease> {
-    #[derive(serde::Deserialize)]
-    struct Asset {
-        name: String,
-        browser_download_url: String,
+#[derive(Clone)]
+pub struct ReleaseClient {
+    api_base: String,
+}
+
+impl Default for ReleaseClient {
+    fn default() -> Self {
+        Self::with_api_base("https://api.github.com".into())
     }
-    #[derive(serde::Deserialize)]
-    struct Release {
-        tag_name: String,
-        #[serde(default)]
-        draft: bool,
-        #[serde(default)]
-        prerelease: bool,
-        #[serde(default)]
-        assets: Vec<Asset>,
+}
+
+impl ReleaseClient {
+    /// Explicit upstream injection, as for ForgeClient; no process-global override.
+    pub fn with_api_base(api_base: String) -> Self {
+        Self { api_base }
     }
 
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
-        r.owner, r.repo
-    );
+    pub async fn latest_cached(&self, r: &ReleaseRef) -> Option<LatestRelease> {
+        self.resolve_cached(r).await.ok()
+    }
+
+    /// Cache only repository-wide data. Selection and errors remain attributable
+    /// to this installed asset/tag, not whichever mod first warmed the cache.
+    pub async fn resolve_cached(&self, r: &ReleaseRef) -> Result<LatestRelease> {
+        let key = format!("{}/{}/{}", self.api_base, r.owner, r.repo);
+        let hit = cache().lock().get(&key).cloned();
+        let release = match hit {
+            Some((at, value)) if at.elapsed() < RELEASE_TTL => value,
+            _ => {
+                let fresh = fetch_release(&self.api_base, r)
+                    .await
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| format!("{error:#}"));
+                cache()
+                    .lock()
+                    .insert(key, (std::time::Instant::now(), fresh.clone()));
+                fresh
+            }
+        }
+        .map_err(anyhow::Error::msg)?;
+        select_asset(&release, r)
+    }
+}
+
+#[allow(dead_code)] // Preserve the uncached public API alongside injected clients.
+pub async fn latest_release(r: &ReleaseRef) -> Result<LatestRelease> {
+    select_asset(&fetch_release("https://api.github.com", r).await?, r)
+}
+
+#[derive(serde::Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+async fn fetch_release(api_base: &str, r: &ReleaseRef) -> Result<Release> {
+    let url = format!("{api_base}/repos/{}/{}/releases/latest", r.owner, r.repo);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
@@ -103,6 +149,10 @@ pub async fn latest_release(r: &ReleaseRef) -> Result<LatestRelease> {
         bail!("latest GitHub release is a draft/prerelease — not offering it as an update");
     }
 
+    Ok(rel)
+}
+
+fn select_asset(rel: &Release, r: &ReleaseRef) -> Result<LatestRelease> {
     let version = normalize_version(&rel.tag_name).to_string();
     let want = r.asset.replace(normalize_version(&r.tag), &version);
 
@@ -139,7 +189,13 @@ pub async fn latest_release(r: &ReleaseRef) -> Result<LatestRelease> {
 const RELEASE_TTL: std::time::Duration = std::time::Duration::from_secs(900);
 
 type ReleaseCache = parking_lot::Mutex<
-    std::collections::HashMap<String, (std::time::Instant, Option<LatestRelease>)>,
+    std::collections::HashMap<
+        String,
+        (
+            std::time::Instant,
+            std::result::Result<std::sync::Arc<Release>, String>,
+        ),
+    >,
 >;
 
 fn cache() -> &'static ReleaseCache {
@@ -150,23 +206,78 @@ fn cache() -> &'static ReleaseCache {
 /// `latest_release`, memoised. Returns `None` when there is no answer to give —
 /// callers treat that as "no update known", never as an error worth failing on.
 pub async fn latest_release_cached(r: &ReleaseRef) -> Option<LatestRelease> {
-    let key = format!("{}/{}", r.owner, r.repo);
-    let hit = cache().lock().get(&key).cloned();
-    if let Some((at, cached)) = hit {
-        if at.elapsed() < RELEASE_TTL {
-            return cached;
-        }
-    }
-    let fresh = latest_release(r).await.ok();
-    cache()
-        .lock()
-        .insert(key, (std::time::Instant::now(), fresh.clone()));
-    fresh
+    ReleaseClient::default().latest_cached(r).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workbench_update_fix1_f2_cache_controls() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let first = MockServer::start().await;
+        let second = MockServer::start().await;
+        for (server, version) in [(&first, "2.0"), (&second, "3.0")] {
+            Mock::given(path("/repos/cache/fixture/releases/latest"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"tag_name":version,"assets":[
+                    {"name":format!("Alpha-{version}.zip"),"browser_download_url":format!("{}/alpha",server.uri())},
+                    {"name":format!("Beta-{version}.zip"),"browser_download_url":format!("{}/beta",server.uri())}
+                ]}))).mount(server).await;
+        }
+        let r = ReleaseRef {
+            owner: "cache".into(),
+            repo: "fixture".into(),
+            tag: "v1.0".into(),
+            asset: "Alpha-1.0.zip".into(),
+        };
+        let a = ReleaseClient::with_api_base(first.uri());
+        let b = ReleaseClient::with_api_base(second.uri());
+        assert_eq!(a.resolve_cached(&r).await.unwrap().version, "2.0");
+        assert_eq!(b.resolve_cached(&r).await.unwrap().version, "3.0");
+        let mut ambiguous = r.clone();
+        ambiguous.asset = "unmatched.zip".into();
+        assert!(
+            a.resolve_cached(&ambiguous).await.is_err(),
+            "never guess among multiple ZIPs"
+        );
+        assert_eq!(
+            a.resolve_cached(&r).await.unwrap().download_url,
+            format!("{}/alpha", first.uri())
+        );
+        assert_eq!(
+            first.received_requests().await.unwrap().len(),
+            1,
+            "selection error must not poison cached release"
+        );
+        let key = format!("{}/cache/fixture", first.uri());
+        cache().lock().get_mut(&key).unwrap().0 = std::time::Instant::now() - RELEASE_TTL;
+        a.resolve_cached(&r).await.unwrap();
+        assert_eq!(
+            first.received_requests().await.unwrap().len(),
+            2,
+            "expired release is fetched again"
+        );
+        Mock::given(path("/repos/cache/fixture/releases/latest"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&first)
+            .await;
+        cache().lock().get_mut(&key).unwrap().0 = std::time::Instant::now() - RELEASE_TTL;
+        assert!(a
+            .resolve_cached(&r)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("GitHub returned an error"));
+        assert!(a.resolve_cached(&r).await.is_err());
+        assert_eq!(
+            first.received_requests().await.unwrap().len(),
+            3,
+            "negative TTL remains effective"
+        );
+        assert_eq!(b.resolve_cached(&r).await.unwrap().version, "3.0");
+    }
 
     #[test]
     fn parses_a_release_download_url() {

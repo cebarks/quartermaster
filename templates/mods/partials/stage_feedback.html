@@ -1,0 +1,7 @@
+{% if user.can("queue.manage") %}
+{% if let Some(message) = &flash %}
+{% if message.message.to_lowercase().contains("staged") && !message.message.contains("no staged work") && message.flash_type.as_str() != "error" %}
+<p class="stage-feedback" role="status">Prepared, not installed. <a href="/quma/mods?tab=staged">View batch</a></p>
+{% endif %}
+{% endif %}
+{% endif %}

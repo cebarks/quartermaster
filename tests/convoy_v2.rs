@@ -521,6 +521,14 @@ async fn v2_reuses_unaffected_objects() {
 async fn v2_rehash_rebaselines_the_published_bytes() {
     let f = Fixture::new(true);
     f.add(PLUGIN, b"abc");
+    let unrelated =
+        f.db.lock()
+            .insert_mod(None, None, "Unrelated", None, "7", "local", None, None)
+            .unwrap();
+    let server_file = "SPT/user/mods/Unrelated/server.dll";
+    write(&f.dirs.spt_server, server_file, b"server payload");
+    f.track(unrelated, server_file, b"server payload");
+    let unrelated_before = f.db.lock().get_files_for_mod(unrelated).unwrap();
     let publisher = f.publisher(64);
     let original = publication::ready(&publisher).await;
     write(&f.dirs.spt_server, PLUGIN, b"new bytes");
@@ -541,6 +549,24 @@ async fn v2_rehash_rebaselines_the_published_bytes() {
         format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"new bytes"))
     );
     assert_eq!(length, 9);
+    assert_eq!(
+        fs::read(f.dirs.spt_server.join(PLUGIN)).unwrap(),
+        b"new bytes",
+        "Rehash publishes existing bytes; it must not deploy a payload"
+    );
+    assert_eq!(f.db.lock().get_mod(f.id).unwrap().unwrap().version, "1");
+    assert_eq!(
+        f.db.lock().get_mod(unrelated).unwrap().unwrap().version,
+        "7"
+    );
+    assert_eq!(
+        fs::read(f.dirs.spt_server.join(server_file)).unwrap(),
+        b"server payload"
+    );
+    let unrelated_after = f.db.lock().get_files_for_mod(unrelated).unwrap();
+    assert_eq!(unrelated_after[0].id, unrelated_before[0].id);
+    assert_eq!(unrelated_after[0].file_hash, unrelated_before[0].file_hash);
+    assert_eq!(unrelated_after[0].file_size, unrelated_before[0].file_size);
 }
 
 #[actix_web::test]

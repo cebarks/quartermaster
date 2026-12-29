@@ -4,12 +4,16 @@
 {% block title %}Setup — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("setup", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>Client Setup</h1>
+<div class="page-heading">
+    <h1>Player setup</h1>
+    <a href="/quma/profiles/{{ user.username }}" class="btn btn-primary">My profile</a>
+</div>
+{% include "partials/play_nav.html" %}
 <p class="text-muted">Connect an existing, owned SPT {{ spt_version }} client to <strong>{{ server_name }}</strong>. Close the game and launcher before applying setup.</p>
 
 {% if external_url_configured %}
 <div class="card" style="margin-bottom: 1.5rem">
-    <h3>Automatic Client Bootstrap</h3>
+    <h2>Automatic Client Bootstrap</h2>
     <p>These scripts install only this server's Convoy client DLLs and add the server to your current SPT launcher, not Fika or the full mod pack. The server must have Convoy installed and enabled with its bootstrap DLLs available, and Convoy delivery configured and published for in-game sync.</p>
     <p>Linux requires Bash and Python 3; Windows requires Windows PowerShell 5.1 or PowerShell 7. Your SPT/BepInEx and game installation must already exist and match this server; Linux Wine/Proton setup is also a prerequisite.</p>
     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem">
@@ -23,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\quma-bootstrap.ps1 -Sp
 </div>
 
 <div class="card" style="margin-bottom: 1.5rem">
-    <h3>Server Connection</h3>
+    <h2>Server Connection</h2>
     <p>If your launcher requires manual server configuration, use this address:</p>
     <code>{{ spt_server_url }}</code>
 </div>

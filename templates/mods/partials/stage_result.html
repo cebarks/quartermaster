@@ -1,0 +1,6 @@
+<section id="stage-results" aria-live="polite">
+    <h1>Staging results</h1>
+    <p>Staging does not change installed mods. Changes require a stopped-server reviewed Apply.</p>
+    <ul>{% for message in messages %}<li>{{ message }}</li>{% endfor %}</ul>
+    <p><a href="/quma/mods">Back to Mods</a>{% if can_review %} · <a href="/quma/mods#queue" onclick="var tab = document.querySelector('.tab-bar .tab[data-tab=queue]'); if (tab) { event.preventDefault(); tab.click(); }">Review staged changes</a>{% endif %}</p>
+</section>

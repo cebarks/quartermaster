@@ -20,6 +20,9 @@ async fn prepare_server_for_startup(
     mgr: Option<&crate::container::ContainerManager>,
 ) -> Result<()> {
     let prepared = crate::web::prepare_mod_files_for_startup(db.clone(), dirs, config, mgr).await?;
+    if crate::server_transition::restore_recovery_pending(dirs) {
+        return Ok(());
+    }
     crate::web::import_modsync_before_consumers(db.clone(), dirs, config, mgr, prepared.clone())
         .await?;
     if !config.auto_start_server {
@@ -77,6 +80,38 @@ mod startup_tests {
         matchers::{method, path_regex},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn startup_does_not_prepare_or_start_under_restore_recovery_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_legacy(root.path().into());
+        let record = dirs
+            .root
+            .join(crate::server_transition::RESTORE_RECOVERY_FILE);
+        std::fs::write(&record, b"fixture inventory").unwrap();
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        db.lock()
+            .insert_pending_update(999, 2, "2", "[]", "[]")
+            .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(path_regex(".*"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let manager = crate::container::tests::manager(&server.uri());
+        let config = Config {
+            auto_start_server: true,
+            server_container: Some("server".into()),
+            ..Config::default()
+        };
+
+        prepare_server_for_startup(db.clone(), &dirs, &config, Some(&manager))
+            .await
+            .unwrap();
+        assert_eq!(db.lock().list_pending_updates().unwrap().len(), 1);
+        assert_eq!(std::fs::read(record).unwrap(), b"fixture inventory");
+    }
 
     #[tokio::test]
     async fn startup_imports_before_consumers() {

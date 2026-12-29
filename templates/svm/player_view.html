@@ -3,6 +3,8 @@
 {% block title %}Server Config — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("svm", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("svm", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Server Configuration — {{ active_preset }}</h1>
 
 <div class="svm-tabs">
@@ -54,4 +56,5 @@
 })();
 </script>
 <script src="/quma/assets/svm-search.js"></script>
+</div>
 {% endblock %}

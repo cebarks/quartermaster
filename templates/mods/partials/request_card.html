@@ -1,8 +1,1 @@
-<tbody id="request-{{ r.request.id }}">
-{% if let Some(msg) = message.as_deref() %}
-<tr><td colspan="4"><div class="toast toast-success" style="margin-bottom:0">{{ msg }}</div></td></tr>
-<tr><td colspan="4" style="padding:0"><script>setTimeout(function(){var el=document.getElementById('request-{{ r.request.id }}');if(el)el.remove()},4500)</script></td></tr>
-{% else %}
-{% include "mods/partials/request_row.html" %}
-{% endif %}
-</tbody>
+<p class="request-result {% if feedback.failed %}text-warning{% endif %}" {% if let Some(id) = feedback.request_id %}data-request-result="{{ id }}"{% endif %} data-result="{% if feedback.failed %}failed{% else %}success{% endif %}">{{ feedback.message }}</p>

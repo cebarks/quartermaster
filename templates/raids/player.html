@@ -3,7 +3,11 @@
 {% block title %}{{ profile_username }} Raids — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("profile", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
-<h1>{{ profile_username }} — Raids</h1>
+<div class="page-heading">
+    <h1>{{ profile_username }} — Raids</h1>
+    <a href="/quma/profiles/{{ profile_username }}" class="btn btn-primary">View profile</a>
+</div>
+{% include "partials/play_nav.html" %}
 
 <div class="stat-card-grid">
     <div class="stat-card">
@@ -23,7 +27,7 @@
     </div>
 </div>
 
-<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:1rem;margin-bottom:1.5rem">
+<div class="play-grid">
     <div class="stat-card">
         <div class="stat-label">Deaths</div>
         <div class="stat-value">{{ stats.total_deaths }}</div>
@@ -38,7 +42,7 @@
     </div>
 </div>
 
-<div class="card">
+<div class="card play-table" tabindex="0" role="region" aria-label="Player raid history table">
     <div class="flex-between" style="margin-bottom:1rem">
         <h2 style="margin:0">Raid History</h2>
         <span class="text-muted text-sm">{{ raids.len() }} shown</span>
@@ -59,8 +63,8 @@
         </thead>
         <tbody>
             {% for raid in raids %}
-            <tr onclick="window.location='/quma/raids/{{ raid.id }}'" style="cursor:pointer">
-                <td>{{ raid.map }}</td>
+            <tr>
+                <td><a href="/quma/raids/{{ raid.id }}">{{ raid.map }}</a></td>
                 <td>{{ raid.player_side }}</td>
                 <td class="text-sm text-muted">{{ raid.started_at|fmt("{:.16}") }}</td>
                 <td>{% if let Some(duration) = raid.play_time_seconds %}{{ (duration / 60)|fmt("{}") }}m{% else %}—{% endif %}</td>

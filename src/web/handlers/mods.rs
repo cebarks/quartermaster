@@ -1,9 +1,18 @@
-use std::sync::Arc;
+mod library;
+mod lifecycle;
+mod update_targets;
+pub use lifecycle::{
+    removal_preview_addon, removal_preview_mod, remove_addon, remove_mod, toggle_addon_disable,
+    toggle_disable,
+};
 
 use actix_session::Session;
+use actix_web::http::header;
 use actix_web::web::{self, Data, Form, Html, Path, Query};
 use actix_web::{HttpRequest, HttpResponse};
 use askama::Template;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::db::addons::InstalledAddon;
 use crate::db::mods::{
@@ -12,13 +21,14 @@ use crate::db::mods::{
 };
 use crate::db::rbac::Permission;
 use crate::db::users::QueueAction;
-use crate::forge::models::{DependencyNode, FikaCompat};
+use crate::forge::models::DependencyNode;
 use crate::health::IntegrityHealth;
 use crate::web::auth::{require_auth, require_permission, SessionUser};
 use crate::web::error::WebError;
 use crate::web::flash::{set_flash, take_flash, FlashMessage, FlashType};
 use crate::web::nav::NavContext;
 use crate::web::state::AppState;
+use crate::web::update_cache::UpdateQuery;
 
 #[allow(unused_imports)] // Used by Askama template macro expansion
 mod filters {
@@ -33,14 +43,6 @@ const INFRASTRUCTURE_FORGE_IDS: &[i64] = &[FIKA_CLIENT_FORGE_ID, FIKA_SERVER_FOR
 
 fn is_infrastructure_mod(forge_mod_id: i64) -> bool {
     INFRASTRUCTURE_FORGE_IDS.contains(&forge_mod_id)
-}
-
-fn open_writer_database(
-    state: &AppState,
-    dirs: &crate::dirs::QumaDirs,
-) -> anyhow::Result<crate::db::Database> {
-    let original = state.db.lock();
-    Ok(original.open_worker_from(&dirs.db_path())?)
 }
 
 fn parse_mod_list_query(query: &ModListQuery) -> ModListFilter {
@@ -104,9 +106,18 @@ struct ModListEntry {
     addon_count: usize,
     has_client_files: bool,
     excluded_from_headless: bool,
+    staged: Vec<String>,
 }
 
 impl ModListEntry {
+    fn has_update_source(&self) -> bool {
+        has_update_source(&self.mod_info)
+    }
+
+    fn update_row_key(&self) -> String {
+        update_row_key(&self.mod_info)
+    }
+
     fn from_db_row(
         row: (InstalledMod, usize, i64),
         addon_counts: &std::collections::HashMap<i64, usize>,
@@ -126,6 +137,7 @@ impl ModListEntry {
             addon_count,
             has_client_files,
             excluded_from_headless,
+            staged: Vec::new(),
         }
     }
 }
@@ -154,11 +166,19 @@ struct ModListTemplate {
     sort_column: String,
     sort_dir: String,
     has_any_mods: bool,
+    active_tab: String,
+    tab_content: String,
+    library_query: String,
+    group_query: String,
+    group: String,
+    groups: Vec<crate::db::mods::ModGroup>,
+    sort_query: String,
 }
 
 #[derive(Template)]
 #[template(path = "mods/detail.html")]
 struct ModDetailTemplate {
+    staged: Vec<String>,
     user: SessionUser,
     mod_info: InstalledMod,
     archive_files: Vec<InstalledFile>,
@@ -187,17 +207,32 @@ struct DependencyTreeTemplate {
     unavailable: bool,
 }
 
-struct UpdateStatusEntry {
-    db_id: i64,
-    installed_version: String,
-    new_version: Option<String>,
-    csrf_token: String,
+fn has_update_source(local: &InstalledMod) -> bool {
+    local.forge_mod_id.is_some() || local.source_url.is_some()
 }
 
-#[derive(Template)]
-#[template(path = "mods/partials/update_status.html")]
-struct UpdateStatusTemplate {
-    entries: Vec<UpdateStatusEntry>,
+// Identifies the installed row, not its display label or offered target.
+fn update_row_key(local: &InstalledMod) -> String {
+    let identity = serde_json::json!([
+        local.id,
+        local.forge_mod_id,
+        local.forge_version_id,
+        local.version,
+        local.source,
+        local.source_url,
+        local.disabled,
+        local.installed_at,
+        local.updated_at
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum UpdateStatus {
+    Available { version: String, target: String },
+    None,
+    Unavailable,
 }
 
 struct UpdatesCarouselEntry {
@@ -206,6 +241,7 @@ struct UpdatesCarouselEntry {
     name: String,
     current_version: String,
     new_version: String,
+    target: String,
     update_reason: String,
     spt_version: Option<String>,
     fika_compat: Option<String>,
@@ -222,6 +258,8 @@ struct UpdatesCarouselTemplate {
     index: usize,
     prev_index: usize,
     next_index: usize,
+    targets: String,
+    resolution_failed: bool,
     csrf_token: String,
 }
 
@@ -233,6 +271,7 @@ pub struct CarouselQuery {
 #[derive(Template)]
 #[template(path = "mods/partials/list_body.html")]
 struct ListBodyTemplate {
+    sort_query: String,
     user: SessionUser,
     mods: Vec<ModListEntry>,
     grand_total_size: i64,
@@ -258,17 +297,25 @@ pub struct ModSearchQuery {
 
 #[derive(serde::Deserialize)]
 pub struct ModListQuery {
+    pub tab: Option<String>,
+    pub request_status: Option<String>,
+    pub group: Option<String>,
     pub q: Option<String>,
     pub status: Option<String>,
     pub sort: Option<String>,
     pub dir: Option<String>,
 }
 
+impl ModListQuery {
+    pub(super) fn library_suffix(&self) -> String {
+        library::query_suffix(self)
+    }
+}
+
 #[derive(Template)]
 #[template(path = "mods/partials/install_search_results.html")]
 struct InstallSearchResultsTemplate {
-    results: Vec<crate::web::handlers::common::ForgeSearchResult>,
-    error: Option<String>,
+    search: super::common::ForgeSearch,
 }
 
 #[derive(Template)]
@@ -282,8 +329,9 @@ struct CompatBadgeTemplate {
 struct VersionListTemplate {
     versions: Vec<crate::forge::models::ForgeVersion>,
     compatible_ids: std::collections::HashSet<i64>,
+    compatibility_known: bool,
+    failed: bool,
     show_all: bool,
-    selected_version_id: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -310,6 +358,8 @@ fn empty_carousel(user: SessionUser, csrf_token: String) -> UpdatesCarouselTempl
         index: 0,
         prev_index: 0,
         next_index: 0,
+        targets: "[]".into(),
+        resolution_failed: false,
         csrf_token,
     }
 }
@@ -332,36 +382,20 @@ async fn get_or_fetch_updates(
     state: &Data<AppState>,
     installed: &[InstalledMod],
 ) -> Option<crate::forge::models::UpdatesResponseData> {
-    if let Some(cached) = state.update_cache.get() {
+    let query = UpdateQuery::new(installed, &state.spt_info.spt_version);
+    if let Some(cached) = state.update_cache.get(&query) {
         return Some(cached);
     }
-    let check_list: Vec<(i64, String)> = installed
-        .iter()
-        .filter_map(|m| m.forge_mod_id.map(|id| (id, m.version.clone())))
-        .collect();
-    match state
-        .forge
-        .check_updates(&check_list, &state.spt_info.spt_version)
-        .await
-    {
+    match query.fetch(&state.forge).await {
         Ok(data) => {
-            state.update_cache.set(data.clone());
+            state.update_cache.set(query, data.clone());
             Some(data)
         }
         Err(_) => None,
     }
 }
 
-/// Check if a mod operation should be queued (server running + queue enabled).
-async fn should_queue_operation(state: &Data<AppState>) -> bool {
-    let config = state.config_cloned();
-    crate::queue::should_queue(&config, false, &state.dirs, state.container_mgr.as_deref())
-        .await
-        .unwrap_or(false)
-}
-
-/// Try to queue a mod operation. Returns Ok(Some(response)) if queued (caller should return),
-/// Ok(None) if not queued (caller should proceed with immediate operation).
+/// Install/update always prepare protected staged work; lifecycle actions use their own confirmation path.
 async fn try_queue_mod_op(
     state: &Data<AppState>,
     session: &Session,
@@ -369,139 +403,98 @@ async fn try_queue_mod_op(
     forge_mod_id: i64,
     version_id: Option<i64>,
     mod_name: &str,
-    redirect_url: &str,
+    actor: &str,
 ) -> Result<Option<HttpResponse>, WebError> {
-    if !should_queue_operation(state).await {
-        return Ok(None);
-    }
-
-    // Check if already queued
-    {
-        let db = state.db.lock();
-        if db.has_pending_op(forge_mod_id, action)? {
-            let action_str = match action {
-                QueueAction::Install => "install",
-                QueueAction::Update => "update",
-                QueueAction::Remove => "removal",
-            };
-            set_flash(
-                session,
-                &format!("This mod is already queued for {action_str}"),
-                FlashType::Warning,
-            );
-            return Ok(Some(
-                HttpResponse::SeeOther()
-                    .insert_header(("Location", redirect_url))
-                    .finish(),
-            ));
-        }
-    }
-
     match action {
-        QueueAction::Remove => {
-            // Remove doesn't need downloading
-            let db = state.db.clone();
-            let mod_name_owned = mod_name.to_string();
-            match web::block(move || {
-                let db = db.lock();
-                db.insert_pending_op(&crate::db::users::InsertPendingOp {
-                    action: QueueAction::Remove,
-                    forge_mod_id: Some(forge_mod_id),
-                    forge_version_id: None,
-                    mod_name: &mod_name_owned,
-                    metadata: None,
-                    queued_by: None,
-                    item_type: "mod",
-                    forge_addon_id: None,
-                    archive_path: None,
-                    source: "forge",
-                    source_url: None,
-                })
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    set_flash(session, "Mod queued for removal", FlashType::Success);
-                }
-                Ok(Err(rusqlite::Error::SqliteFailure(err, _)))
-                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    set_flash(
-                        session,
-                        "This mod removal is already queued",
-                        FlashType::Info,
-                    );
-                }
-                Ok(Err(e)) => return Err(WebError::from(e)),
-                Err(e) => return Err(WebError::from(e)),
-            }
+        QueueAction::Remove | QueueAction::Enable | QueueAction::Disable => {
+            return Err(WebError::BadRequest("use installed-state staging".into()))
         }
-        QueueAction::Install => {
+        QueueAction::Install | QueueAction::Update => {
             let version_id = version_id.ok_or(WebError::BadRequest("missing version_id".into()))?;
-            let result = crate::queue::stage_and_queue_mod(
-                &state.forge,
-                &state.db,
-                &state.dirs,
-                &crate::queue::StageRequest {
+            let result = if action == QueueAction::Install {
+                crate::queue::stage_and_queue_mod(
+                    &state.forge,
+                    &state.db,
+                    &state.dirs,
+                    &crate::queue::StageRequest {
+                        forge_mod_id,
+                        version_id,
+                        mod_name,
+                        slug: None,
+                        queued_by: Some(actor),
+                        metadata: None,
+                    },
+                )
+                .await
+            } else {
+                crate::queue::stage_and_queue_update(
+                    &state.forge,
+                    &state.db,
+                    &state.dirs,
                     forge_mod_id,
                     version_id,
                     mod_name,
-                    slug: None,
-                    queued_by: None,
-                    metadata: None,
-                },
-            )
-            .await
-            .map_err(WebError::from)?;
-
-            if result.dep_count > 0 {
-                set_flash(
-                    session,
-                    &format!(
-                        "Mod queued for install (+ {} dependency/ies)",
-                        result.dep_count
-                    ),
-                    FlashType::Success,
-                );
-            } else {
-                set_flash(session, "Mod queued for install", FlashType::Success);
-            }
-        }
-        QueueAction::Update => {
-            let version_id = version_id.ok_or(WebError::BadRequest("missing version_id".into()))?;
-            let result = crate::queue::stage_and_queue_update(
-                &state.forge,
-                &state.db,
-                &state.dirs,
-                forge_mod_id,
-                version_id,
-                mod_name,
-                None,
-            )
-            .await
-            .map_err(WebError::from)?;
-
-            if result.dep_count > 0 {
-                set_flash(
-                    session,
-                    &format!("Update queued (+ {} new dependency/ies)", result.dep_count),
-                    FlashType::Success,
-                );
-            } else {
-                set_flash(session, "Update queued", FlashType::Success);
-            }
+                    Some(actor),
+                )
+                .await
+            };
+            let (message, kind) = staged_mod_feedback(mod_name, action, result);
+            set_flash(session, &message, kind);
         }
     }
 
     Ok(Some(
         HttpResponse::SeeOther()
-            .insert_header(("Location", redirect_url))
+            .insert_header(("Location", "/quma/mods"))
             .finish(),
     ))
 }
 
-/// Try to queue an addon operation. Returns Ok(Some(response)) if queued,
-/// Ok(None) if not queued.
+fn selected_target(version: &str, id: Option<i64>) -> String {
+    match id {
+        Some(id) => format!("version {version} (ID {id})"),
+        None => format!("version {version}"),
+    }
+}
+
+fn staged_mod_feedback(
+    name: &str,
+    action: QueueAction,
+    result: anyhow::Result<crate::queue::StageResult>,
+) -> (String, FlashType) {
+    match result {
+        Ok(receipt) => {
+            let target = selected_target(&receipt.version, receipt.version_id);
+            let mut message =
+                if receipt.target_state == crate::queue::stage::TargetState::AlreadyInstalled {
+                    format!("{name}: already installed {target}; no staged work or Apply required")
+                } else {
+                    format!(
+                        "{name}: {} {} to {target} (+ {} dependencies); awaiting reviewed Apply",
+                        if receipt.already_staged {
+                            "already staged"
+                        } else {
+                            "staged"
+                        },
+                        action.as_str(),
+                        receipt.dep_count
+                    )
+                };
+            if let Some(warning) = receipt.warning {
+                message.push_str(&format!(". Warning: {warning}"));
+                (message, FlashType::Warning)
+            } else {
+                (message, FlashType::Success)
+            }
+        }
+        Err(error) => (
+            format!("{name}: failed to stage {}: {error}", action.as_str()),
+            FlashType::Error,
+        ),
+    }
+}
+
+/// Add-on install/update always stage. Lifecycle actions use exact installed-state consent.
 #[allow(clippy::too_many_arguments)]
 async fn try_queue_addon_op(
     state: &Data<AppState>,
@@ -514,75 +507,13 @@ async fn try_queue_addon_op(
     parent_forge_mod_id: i64,
     redirect_url: &str,
 ) -> Result<Option<HttpResponse>, WebError> {
-    if !should_queue_operation(state).await {
-        return Ok(None);
-    }
-
-    // Check if already queued
-    {
-        let db = state.db.lock();
-        if db.has_pending_addon_op(forge_addon_id, action)? {
-            let action_str = match action {
-                QueueAction::Install => "install",
-                QueueAction::Update => "update",
-                QueueAction::Remove => "removal",
-            };
-            set_flash(
-                session,
-                &format!("This addon is already queued for {action_str}"),
-                FlashType::Warning,
-            );
-            return Ok(Some(
-                HttpResponse::SeeOther()
-                    .insert_header(("Location", redirect_url))
-                    .finish(),
-            ));
-        }
-    }
-
     match action {
-        QueueAction::Remove => {
-            // No download needed for remove
-            let db = state.db.clone();
-            let addon_name_owned = addon_name.to_string();
-            let username = user.username.clone();
-            match web::block(move || {
-                let db = db.lock();
-                db.insert_pending_op(&crate::db::users::InsertPendingOp {
-                    action: QueueAction::Remove,
-                    forge_mod_id: None,
-                    forge_version_id: None,
-                    mod_name: &addon_name_owned,
-                    metadata: None,
-                    queued_by: Some(&username),
-                    item_type: "addon",
-                    forge_addon_id: Some(forge_addon_id),
-                    archive_path: None,
-                    source: "forge",
-                    source_url: None,
-                })
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    set_flash(session, "Addon queued for removal", FlashType::Success);
-                }
-                Ok(Err(rusqlite::Error::SqliteFailure(err, _)))
-                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    set_flash(
-                        session,
-                        "This addon removal is already queued",
-                        FlashType::Info,
-                    );
-                }
-                Ok(Err(e)) => return Err(WebError::from(e)),
-                Err(e) => return Err(WebError::from(e)),
-            }
+        QueueAction::Remove | QueueAction::Enable | QueueAction::Disable => {
+            return Err(WebError::BadRequest("use installed-state staging".into()))
         }
         QueueAction::Install | QueueAction::Update => {
             let version_id = version_id.ok_or(WebError::BadRequest("missing version_id".into()))?;
-            crate::queue::stage_and_queue_addon(
+            let result = crate::queue::stage_and_queue_addon(
                 &state.forge,
                 &state.db,
                 &state.dirs,
@@ -593,15 +524,28 @@ async fn try_queue_addon_op(
                 parent_forge_mod_id,
                 Some(&user.username),
             )
-            .await
-            .map_err(WebError::from)?;
-
-            let msg = match action {
-                QueueAction::Install => "Addon queued for install",
-                QueueAction::Update => "Addon update queued",
-                _ => unreachable!(),
-            };
-            set_flash(session, msg, FlashType::Success);
+            .await;
+            match result {
+                Ok(receipt) => set_flash(
+                    session,
+                    &format!(
+                        "{addon_name}: {} {} to {}; awaiting reviewed Apply",
+                        if receipt.linked {
+                            "already staged"
+                        } else {
+                            "staged"
+                        },
+                        action.as_str(),
+                        selected_target(&receipt.version, receipt.version_id)
+                    ),
+                    FlashType::Success,
+                ),
+                Err(error) => set_flash(
+                    session,
+                    &format!("{addon_name}: failed to stage {}: {error}", action.as_str()),
+                    FlashType::Error,
+                ),
+            }
         }
     }
 
@@ -630,11 +574,88 @@ pub async fn list_mods(
     let sd = sort_dir_str(filter.sort_dir).to_string();
     let db = state.db.clone();
 
-    let (all_unfiltered, filtered_entries, addon_counts, all_files, excluded_mods) =
+    let active_tab = match query.tab.as_deref() {
+        Some("requests") => "requests",
+        Some("staged") if user.has_permission(Permission::QueueManage) => "staged",
+        _ => "installed",
+    }
+    .to_string();
+    let group = query.group.clone().unwrap_or_default();
+    let library_query = query.library_suffix();
+    let sort_query = library::sort_suffix(&query);
+    let group_query = library::query_suffix(&ModListQuery {
+        group: None,
+        tab: None,
+        request_status: None,
+        q: query.q.clone(),
+        status: query.status.clone(),
+        sort: query.sort.clone(),
+        dir: query.dir.clone(),
+    });
+    let tab_content = match active_tab.as_str() {
+        "requests" => {
+            super::requests::render_requests_tab(
+                &state,
+                user.clone(),
+                &session,
+                query.request_status.as_deref(),
+                &library_query,
+            )
+            .await?
+        }
+        "staged" => super::queue::render_queue_content(&state, user.clone(), &session).await?,
+        _ if group == "edit" => {
+            require_permission(&user, Permission::ConvoyManage)?;
+            render_groups_tab(&state, &csrf_token).await?
+        }
+        _ => String::new(),
+    };
+    if active_tab != "installed" || group == "edit" {
+        return Ok(Html::new(
+            ModListTemplate {
+                user,
+                infrastructure: vec![],
+                nav: NavContext::from_state(&state),
+                mods: vec![],
+                grand_total_size: 0,
+                spt_version: state.spt_info.spt_version.clone(),
+                tarkov_version: state.spt_info.tarkov_version.clone(),
+                flash,
+                csrf_token,
+                filter_q,
+                filter_status,
+                sort_column: sc,
+                sort_dir: sd,
+                has_any_mods: false,
+                active_tab,
+                tab_content,
+                library_query,
+                group,
+                groups: vec![],
+                sort_query,
+                group_query,
+            }
+            .render()
+            .map_err(WebError::from)?,
+        ));
+    }
+    let can_review = user.has_permission(Permission::QueueManage);
+    let can_group = user.has_permission(Permission::ConvoyManage);
+    let selected_group = group.clone();
+    let (all_unfiltered, filtered_entries, addon_counts, all_files, excluded_mods, staged, groups) =
         web::block(move || {
             let db = db.lock();
             let all = db.list_mods_with_file_counts()?;
-            let filtered = db.list_mods_filtered(&filter)?;
+            let mut filtered = db.list_mods_filtered(&filter)?;
+            if can_group {
+                library::filter_group(&db, &mut filtered, Some(&selected_group))?;
+            }
+            let staged = if can_review {
+                library::staged_labels(&db)?
+            } else {
+                Default::default()
+            };
+            let groups = if can_group { db.list_groups()? } else { vec![] };
             let addon_counts = db.count_addons_by_mod()?;
             let files = db.get_all_tracked_files()?;
             // build set of mod IDs excluded from headless
@@ -643,7 +664,7 @@ pub async fn list_mods(
                 .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
                 .filter_map(|(m, _, _)| m.forge_mod_id)
                 .collect();
-            Ok::<_, anyhow::Error>((all, filtered, addon_counts, files, excluded))
+            Ok::<_, anyhow::Error>((all, filtered, addon_counts, files, excluded, staged, groups))
         })
         .await
         .map_err(WebError::from)?
@@ -673,6 +694,11 @@ pub async fn list_mods(
         .filter(|e| !e.mod_info.forge_mod_id.is_some_and(is_infrastructure_mod))
         .collect();
 
+    let mut mods = mods;
+    let mut infrastructure = infrastructure;
+    for entry in mods.iter_mut().chain(infrastructure.iter_mut()) {
+        entry.staged = staged.get(&entry.mod_info.id).cloned().unwrap_or_default();
+    }
     let grand_total_size: i64 = mods.iter().map(|m| m.total_size).sum();
 
     let tmpl = ModListTemplate {
@@ -690,6 +716,13 @@ pub async fn list_mods(
         sort_column: sc,
         sort_dir: sd,
         has_any_mods,
+        active_tab,
+        tab_content,
+        library_query,
+        group,
+        groups,
+        sort_query,
+        group_query,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -706,29 +739,45 @@ pub async fn mod_detail(
     let mod_id = path.into_inner();
     let db = state.db.clone();
 
-    let (mod_info, archive_files, runtime_files, dependencies, addons) = web::block(move || {
-        let db = db.lock();
-        let mod_info = db
-            .get_mod(mod_id)?
-            .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
-        let all_files = db.get_files_for_mod(mod_id)?;
-        let (archive_files, runtime_files): (Vec<_>, Vec<_>) =
-            all_files.into_iter().partition(|f| f.source != "runtime");
-        let deps = db.get_dependencies(mod_id)?;
-        let mut dep_entries = Vec::new();
-        for dep in deps {
-            let dep_mod = match dep.depends_on_mod_id {
-                Some(id) => db.get_mod(id)?,
-                None => None,
+    let can_review = user.has_permission(Permission::QueueManage);
+    let (mod_info, archive_files, runtime_files, dependencies, addons, staged) =
+        web::block(move || {
+            let db = db.lock();
+            let mod_info = db
+                .get_mod(mod_id)?
+                .ok_or_else(|| anyhow::anyhow!("mod not found"))?;
+            let all_files = db.get_files_for_mod(mod_id)?;
+            let (archive_files, runtime_files): (Vec<_>, Vec<_>) =
+                all_files.into_iter().partition(|f| f.source != "runtime");
+            let deps = db.get_dependencies(mod_id)?;
+            let mut dep_entries = Vec::new();
+            for dep in deps {
+                let dep_mod = match dep.depends_on_mod_id {
+                    Some(id) => db.get_mod(id)?,
+                    None => None,
+                };
+                dep_entries.push(DepEntry { dep, dep_mod });
+            }
+            let addons = db.list_addons_for_mod(mod_id)?;
+            let staged = if can_review {
+                library::staged_labels(&db)?
+                    .remove(&mod_id)
+                    .unwrap_or_default()
+            } else {
+                vec![]
             };
-            dep_entries.push(DepEntry { dep, dep_mod });
-        }
-        let addons = db.list_addons_for_mod(mod_id)?;
-        Ok::<_, anyhow::Error>((mod_info, archive_files, runtime_files, dep_entries, addons))
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+            Ok::<_, anyhow::Error>((
+                mod_info,
+                archive_files,
+                runtime_files,
+                dep_entries,
+                addons,
+                staged,
+            ))
+        })
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
 
     let nav = NavContext::from_state(&state);
     let can_disable = user.can("mods.disable");
@@ -757,6 +806,7 @@ pub async fn mod_detail(
         .unwrap_or_default();
 
     let tmpl = ModDetailTemplate {
+        staged,
         user,
         mod_info,
         archive_files,
@@ -832,7 +882,7 @@ pub async fn check_updates_partial(
         // Count GitHub-sourced mods with available updates too.
         let mut github_count = 0;
         for m in &installed {
-            if github_update(m).await.is_some() {
+            if github_update(&state, m).await.is_some() {
                 github_count += 1;
             }
         }
@@ -859,98 +909,27 @@ pub async fn refresh_updates(
 pub async fn update_status_partial(
     state: Data<AppState>,
     req: HttpRequest,
-    session: Session,
-) -> actix_web::Result<Html> {
+) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsUpdate)?;
-    let csrf_token = crate::web::csrf::get_or_create_token(&session);
-
     let installed = list_installed_mods(state.db.clone()).await?;
-    let installed: Vec<InstalledMod> = if state.config_cloned().update_disabled_mods {
-        installed
-    } else {
-        installed.into_iter().filter(|m| !m.disabled).collect()
-    };
-
-    if installed.is_empty() {
-        let tmpl = UpdateStatusTemplate { entries: vec![] };
-        return Ok(Html::new(tmpl.render().map_err(WebError::from)?));
+    let mut offers = update_targets::offers(&state, &installed).await;
+    let mut entries = BTreeMap::new();
+    for local in installed.iter().filter(|m| has_update_source(m)) {
+        let status = match offers.remove(&local.id) {
+            Some(Ok(Some(candidate))) => UpdateStatus::Available {
+                // Preserve i64 identities without decoding numbers in a browser.
+                target: serde_json::to_string(&candidate.target).map_err(WebError::from)?,
+                version: candidate.target.version,
+            },
+            Some(Err(_)) => UpdateStatus::Unavailable,
+            _ => UpdateStatus::None,
+        };
+        entries.insert(update_row_key(local), status);
     }
-
-    let updates_data = match get_or_fetch_updates(&state, &installed).await {
-        Some(data) => data,
-        None => {
-            let entries = installed
-                .iter()
-                .map(|m| UpdateStatusEntry {
-                    db_id: m.id,
-                    installed_version: m.version.clone(),
-                    new_version: None,
-                    csrf_token: csrf_token.clone(),
-                })
-                .collect();
-            let tmpl = UpdateStatusTemplate { entries };
-            return Ok(Html::new(tmpl.render().map_err(WebError::from)?));
-        }
-    };
-
-    let needs_check: Vec<usize> = installed
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            updates_data.updates.iter().any(|u| {
-                m.forge_mod_id == Some(u.current_version.mod_id)
-                    && u.recommended_version.version != m.version
-            })
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    let version_futures = needs_check.iter().filter_map(|&i| {
-        let m = &installed[i];
-        m.forge_mod_id.map(|forge_id| {
-            state
-                .forge
-                .get_versions(forge_id, Some(&state.spt_info.spt_version))
-        })
-    });
-    let version_results = futures_util::future::join_all(version_futures).await;
-
-    let mut version_map: std::collections::HashMap<usize, Option<String>> =
-        std::collections::HashMap::new();
-    for (&idx, result) in needs_check.iter().zip(version_results) {
-        let new_ver = result
-            .ok()
-            .and_then(|versions| {
-                versions
-                    .iter()
-                    .max_by_key(|v| v.id)
-                    .map(|v| v.version.clone())
-            })
-            .filter(|v| v != &installed[idx].version);
-        version_map.insert(idx, new_ver);
-    }
-
-    // GitHub-sourced mods aren't in the Forge response — check their repos too.
-    for (i, m) in installed.iter().enumerate() {
-        if let Some(rel) = github_update(m).await {
-            version_map.insert(i, Some(rel.version));
-        }
-    }
-
-    let entries: Vec<_> = installed
-        .iter()
-        .enumerate()
-        .map(|(i, m)| UpdateStatusEntry {
-            db_id: m.id,
-            installed_version: m.version.clone(),
-            new_version: version_map.get(&i).and_then(|v| v.clone()),
-            csrf_token: csrf_token.clone(),
-        })
-        .collect();
-
-    let tmpl = UpdateStatusTemplate { entries };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(entries))
 }
 
 pub async fn updates_carousel_partial(
@@ -962,150 +941,76 @@ pub async fn updates_carousel_partial(
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsUpdate)?;
     let csrf_token = crate::web::csrf::get_or_create_token(&session);
-    let index = query.index.unwrap_or(0);
-
     let installed = list_installed_mods(state.db.clone()).await?;
-    let installed: Vec<InstalledMod> = if state.config_cloned().update_disabled_mods {
-        installed
-    } else {
-        installed.into_iter().filter(|m| !m.disabled).collect()
-    };
-
-    if installed.is_empty() {
-        let tmpl = empty_carousel(user, csrf_token);
-        return Ok(Html::new(tmpl.render().map_err(WebError::from)?));
-    }
-
-    let updates_data = match get_or_fetch_updates(&state, &installed).await {
-        Some(data) => data,
-        None => {
-            let tmpl = empty_carousel(user, csrf_token);
-            return Ok(Html::new(tmpl.render().map_err(WebError::from)?));
-        }
-    };
-
-    // Match update entries to installed mods, filtering to those with real updates
-    let mut updatable: Vec<(
-        &crate::db::mods::InstalledMod,
-        Option<&crate::forge::models::UpdateEntry>,
-    )> = installed
-        .iter()
-        .filter_map(|m| {
-            updates_data
-                .updates
-                .iter()
-                .find(|u| {
-                    m.forge_mod_id == Some(u.current_version.mod_id)
-                        && u.recommended_version.version != m.version
-                })
-                .map(|u| (m, Some(u)))
+    let mut offers = update_targets::offers(&state, &installed).await;
+    let resolution_failed = offers.values().any(Result::is_err);
+    let mut updatable: Vec<_> = installed
+        .into_iter()
+        .filter_map(|local| {
+            offers
+                .remove(&local.id)
+                .and_then(Result::ok)
+                .flatten()
+                .map(|candidate| (local, candidate))
         })
         .collect();
-
-    // GitHub-sourced mods have no Forge entry — check their repos so they appear here too.
-    for m in &installed {
-        if github_update(m).await.is_some() {
-            updatable.push((m, None));
-        }
-    }
-    updatable.sort_by_key(|a| a.0.name.to_lowercase());
-
+    updatable.sort_by_key(|(local, _)| local.name.to_lowercase());
     let total = updatable.len();
-
     if total == 0 {
-        let tmpl = empty_carousel(user, csrf_token);
-        return Ok(Html::new(tmpl.render().map_err(WebError::from)?));
+        let mut template = empty_carousel(user, csrf_token);
+        template.resolution_failed = resolution_failed;
+        return Ok(Html::new(template.render().map_err(WebError::from)?));
     }
-
-    let clamped_index = index % total;
-    let (m, maybe_u) = updatable[clamped_index];
-
-    let entry = match maybe_u {
-        Some(u) => {
-            let fika_compat = u
-                .recommended_version
-                .fika_compatibility
-                .as_ref()
-                .map(|f| match f {
-                    FikaCompat::Compatible => "compatible".to_string(),
-                    FikaCompat::Incompatible => "incompatible".to_string(),
-                    FikaCompat::Unknown => "unknown".to_string(),
-                });
-
-            let forge_mod_id = m
-                .forge_mod_id
-                .ok_or(WebError::BadRequest("Mod has no Forge ID".to_string()))?;
-
-            let spt_version = match state
-                .forge
-                .get_versions(forge_mod_id, Some(&state.spt_info.spt_version))
-                .await
-            {
-                Ok(versions) => versions
-                    .iter()
-                    .find(|v| v.version == u.recommended_version.version)
-                    .and_then(|v| v.spt_version.clone()),
-                Err(_) => None,
-            };
-
-            UpdatesCarouselEntry {
-                db_id: m.id,
-                source_link: m
-                    .slug
-                    .as_ref()
-                    .map(|slug| format!("https://sp-mod.com/mod/{forge_mod_id}/{slug}")),
-                name: m.name.clone(),
-                current_version: m.version.clone(),
-                new_version: u.recommended_version.version.clone(),
-                update_reason: u.update_reason.clone(),
-                spt_version,
-                fika_compat,
-                download_size: u.recommended_version.content_length.map(|s| s as i64),
-                csrf_token: csrf_token.clone(),
-            }
-        }
-        None => {
-            let rel = github_update(m).await.ok_or(WebError::NotFound)?;
-            UpdatesCarouselEntry {
-                db_id: m.id,
-                source_link: m.source_url.as_deref().and_then(|u| {
-                    crate::github::parse_release_url(u).map(|r| {
-                        format!("https://github.com/{}/{}/releases/latest", r.owner, r.repo)
-                    })
-                }),
-                name: m.name.clone(),
-                current_version: m.version.clone(),
-                new_version: rel.version,
-                update_reason: "newer_release_on_github".to_string(),
-                spt_version: None,
-                fika_compat: None,
-                download_size: None,
-                csrf_token: csrf_token.clone(),
-            }
-        }
-    };
-
-    let prev_index = if clamped_index == 0 {
-        total - 1
+    let targets =
+        serde_json::to_string(&updatable.iter().map(|(_, c)| &c.target).collect::<Vec<_>>())
+            .map_err(WebError::from)?;
+    let index = query.index.unwrap_or(0) % total;
+    let (local, candidate) = &updatable[index];
+    let spt_version = if local.forge_mod_id.is_some() {
+        update_targets::forge_version(&state, local, &candidate.target)
+            .await
+            .ok()
+            .and_then(|v| v.spt_version)
     } else {
-        clamped_index - 1
+        None
     };
-    let next_index = if clamped_index + 1 >= total {
-        0
+    let source_link = if let Some(id) = local.forge_mod_id {
+        local
+            .slug
+            .as_ref()
+            .map(|slug| format!("https://sp-mod.com/mod/{id}/{slug}"))
     } else {
-        clamped_index + 1
+        local
+            .source_url
+            .as_deref()
+            .and_then(crate::github::parse_release_url)
+            .map(|r| format!("https://github.com/{}/{}/releases/latest", r.owner, r.repo))
     };
-
-    let tmpl = UpdatesCarouselTemplate {
+    let entry = UpdatesCarouselEntry {
+        db_id: local.id,
+        source_link,
+        name: local.name.clone(),
+        current_version: local.version.clone(),
+        new_version: candidate.target.version.clone(),
+        target: serde_json::to_string(&candidate.target).map_err(WebError::from)?,
+        update_reason: candidate.reason.clone(),
+        spt_version,
+        fika_compat: candidate.fika.clone(),
+        download_size: candidate.download_size,
+        csrf_token: csrf_token.clone(),
+    };
+    let template = UpdatesCarouselTemplate {
         user,
         entry: Some(entry),
         total,
-        index: clamped_index,
-        prev_index,
-        next_index,
+        index,
+        prev_index: if index == 0 { total - 1 } else { index - 1 },
+        next_index: (index + 1) % total,
+        targets,
+        resolution_failed,
         csrf_token,
     };
-    Ok(Html::new(tmpl.render().map_err(WebError::from)?))
+    Ok(Html::new(template.render().map_err(WebError::from)?))
 }
 
 pub async fn dep_tree_partial(
@@ -1166,8 +1071,8 @@ pub async fn search_mods(
     require_permission(&user, Permission::ModsInstall)?;
     let q = query.q.as_deref().unwrap_or("");
 
-    let (results, error) = crate::web::handlers::common::forge_search(&state.forge, q).await;
-    let tmpl = InstallSearchResultsTemplate { results, error };
+    let search = super::common::forge_search(&state.forge, q).await;
+    let tmpl = InstallSearchResultsTemplate { search };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
 
@@ -1205,30 +1110,28 @@ pub async fn mod_versions(
     let mod_id = path.into_inner();
     let show_all = query.all;
 
-    let compatible = state
-        .forge
-        .get_versions(mod_id, Some(&state.spt_info.spt_version))
-        .await
-        .unwrap_or_default();
-    let compatible_ids: std::collections::HashSet<i64> = compatible.iter().map(|v| v.id).collect();
-
-    let versions = if show_all {
-        state
-            .forge
-            .get_versions(mod_id, None)
-            .await
-            .unwrap_or_default()
-    } else {
-        compatible
+    let fetch = |spt_version| {
+        let request = state.forge.get_versions(mod_id, spt_version);
+        async move {
+            tokio::time::timeout(super::common::FORGE_LOOKUP_BUDGET, request)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
     };
-
-    let selected_version_id = crate::forge::models::latest_version(&versions).map(|v| v.id);
-
+    let spt_version = Some(state.spt_info.spt_version.as_str());
+    let (versions, compatible) = if show_all {
+        tokio::join!(fetch(None), fetch(spt_version))
+    } else {
+        (fetch(spt_version).await, None)
+    };
+    let compatible_ids = compatible.iter().flatten().map(|v| v.id).collect();
     let tmpl = VersionListTemplate {
-        versions,
+        failed: versions.is_none(),
+        versions: versions.unwrap_or_default(),
         compatible_ids,
+        compatibility_known: !show_all || compatible.is_some(),
         show_all,
-        selected_version_id,
     };
     Ok(Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -1237,182 +1140,41 @@ async fn install_mod_from_url(
     url: &str,
     state: &Data<AppState>,
     session: &Session,
+    actor: &str,
 ) -> actix_web::Result<HttpResponse> {
     let mod_name = crate::ops::derive_name_from_url(url);
-
-    // Check name collision
-    {
-        let db = state.db.clone();
-        let name_check = mod_name.clone();
-        let exists = web::block(move || {
-            let db = db.lock();
-            db.get_mod_by_name_or_slug(&name_check)
-        })
-        .await
-        .map_err(WebError::from)?
-        .map_err(WebError::from)?;
-
-        if exists.is_some() {
-            set_flash(
-                session,
-                &format!("A mod named '{mod_name}' is already installed"),
-                FlashType::Error,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
+    let result = crate::queue::stage_url(
+        &state.forge,
+        &state.db,
+        &state.dirs,
+        &crate::queue::UrlStageRequest {
+            url,
+            name: &mod_name,
+            version: "unknown",
+            installed_id: None,
+            queued_by: Some(actor),
+        },
+    )
+    .await;
+    match result {
+        Ok(receipt) => set_flash(
+            session,
+            &format!(
+                "{mod_name}: {} install; awaiting reviewed Apply",
+                if receipt.linked {
+                    "Already staged"
+                } else {
+                    "Staged"
+                }
+            ),
+            FlashType::Success,
+        ),
+        Err(error) => set_flash(
+            session,
+            &format!("{mod_name}: staging failed: {error}"),
+            FlashType::Error,
+        ),
     }
-
-    // Queue if server running
-    if should_queue_operation(state).await {
-        // Check for duplicate URL operation
-        let db_check = state.db.clone();
-        let url_check = url.to_string();
-        let already_queued = web::block(move || {
-            let db = db_check.lock();
-            db.has_pending_url_op(&url_check, crate::db::users::QueueAction::Install)
-        })
-        .await
-        .map_err(WebError::from)?
-        .map_err(WebError::from)?;
-
-        if already_queued {
-            set_flash(
-                session,
-                "This URL is already queued for installation",
-                FlashType::Info,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-
-        let queue_dir = state.dirs.queue_dir();
-        let _ = std::fs::create_dir_all(&queue_dir);
-
-        let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-        let extension = if url.ends_with(".7z") { "7z" } else { "zip" };
-        let dest = queue_dir.join(format!("{timestamp}-{mod_name}.{extension}"));
-
-        // Download eagerly
-        if let Err(e) = state.forge.download_file(url, &dest).await {
-            set_flash(
-                session,
-                &format!("Failed to download: {e}"),
-                FlashType::Error,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-
-        let db = state.db.clone();
-        let mod_name_q = mod_name.clone();
-        let dest_str = dest.to_string_lossy().to_string();
-        let url_owned = url.to_string();
-        match web::block(move || {
-            let db = db.lock();
-            db.insert_pending_op(&crate::db::users::InsertPendingOp {
-                action: crate::db::users::QueueAction::Install,
-                forge_mod_id: None,
-                forge_version_id: None,
-                mod_name: &mod_name_q,
-                metadata: None,
-                queued_by: None,
-                item_type: "mod",
-                forge_addon_id: None,
-                archive_path: Some(&dest_str),
-                source: "url",
-                source_url: Some(&url_owned),
-            })
-        })
-        .await
-        {
-            Ok(Ok(_)) => {
-                set_flash(
-                    session,
-                    "Mod queued for install from URL",
-                    FlashType::Success,
-                );
-            }
-            Ok(Err(rusqlite::Error::SqliteFailure(err, msg)))
-                if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-            {
-                set_flash(
-                    session,
-                    msg.as_deref().unwrap_or("Operation already queued"),
-                    FlashType::Info,
-                );
-            }
-            Ok(Err(e)) => return Err(WebError::from(e).into()),
-            Err(e) => return Err(WebError::from(e).into()),
-        }
-
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", "/quma/mods"))
-            .finish());
-    }
-
-    // Direct install via background task
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let container_mgr = state.container_mgr.clone();
-    let url_owned = url.to_string();
-    let mod_name_task = mod_name.clone();
-    let update_cache = state.update_cache.clone();
-    let state_clone = state.clone();
-
-    // ponytail: use 0 as placeholder forge_mod_id for URL installs
-    let task_id = match state
-        .tasks
-        .start_if_not_running("Installing (URL)", &mod_name, 0)
-    {
-        Some(id) => id,
-        None => {
-            set_flash(session, "An install is already running", FlashType::Warning);
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-    let tasks = state.tasks.clone();
-
-    tokio::spawn(async move {
-        let result = crate::web::install::web_install_from_url(
-            &forge,
-            &db,
-            &dirs,
-            &config,
-            container_mgr.as_deref(),
-            &url_owned,
-            &mod_name_task,
-        )
-        .await;
-
-        match result {
-            Ok(_) => {
-                tracing::info!(url = url_owned, "mod installed from URL successfully");
-                state_clone.refresh_svm();
-                update_cache.invalidate();
-                state_clone.regenerate_convoy();
-                state_clone.clear_fika_items();
-                tasks.complete(task_id, "Mod installed from URL".to_string());
-            }
-            Err(e) => {
-                tracing::error!(url = url_owned, err = %e, "URL install failed");
-                tasks.fail(task_id, format!("Install failed: {e}"));
-            }
-        }
-    });
-
-    set_flash(
-        session,
-        &format!("Installing {mod_name} from URL..."),
-        FlashType::Success,
-    );
     Ok(HttpResponse::SeeOther()
         .insert_header(("Location", "/quma/mods"))
         .finish())
@@ -1438,9 +1200,30 @@ pub async fn install_mod(
             .finish());
     }
 
-    // URL install — skip Forge resolution entirely
+    let requested_version_id = form
+        .version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    WebError::BadRequest(
+                        "Invalid version pin. Choose the mod version again.".into(),
+                    )
+                })
+        })
+        .transpose()?;
+
+    // URL install — skip Forge resolution entirely.
     if mod_ref.starts_with("http://") || mod_ref.starts_with("https://") {
-        return install_mod_from_url(mod_ref, &state, &session).await;
+        if requested_version_id.is_some() {
+            return Err(WebError::BadRequest("An archive URL cannot be used with a Forge version pin. Choose the mod and version again.".into()).into());
+        }
+        return install_mod_from_url(mod_ref, &state, &session, &user.username).await;
     }
 
     let mod_id: i64 = match mod_ref.parse() {
@@ -1498,12 +1281,6 @@ pub async fn install_mod(
                 .finish());
         }
     };
-
-    let requested_version_id: Option<i64> = form
-        .version_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok());
 
     let version: crate::forge::models::ForgeVersion = if let Some(vid) = requested_version_id {
         match versions.iter().find(|v| v.id == vid) {
@@ -1630,7 +1407,7 @@ pub async fn install_mod(
         }
     }
 
-    // Check if the operation should be queued (server running + queue enabled)
+    // Stage installs independently of runtime and the automatic CLI queue setting.
     if let Some(resp) = try_queue_mod_op(
         &state,
         &session,
@@ -1638,117 +1415,27 @@ pub async fn install_mod(
         mod_id,
         Some(version.id),
         &mod_info.name,
-        "/quma/mods#queue",
+        &user.username,
     )
     .await?
     {
         return Ok(resp);
     }
 
-    let task_id = match state
-        .tasks
-        .start_if_not_running("Installing", &mod_info.name, mod_id)
-    {
-        Some(id) => id,
-        None => {
-            set_flash(
-                &session,
-                "This mod is already being installed",
-                FlashType::Warning,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-    let tasks = state.tasks.clone();
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let container_mgr = state.container_mgr.clone();
-    let version = version.clone();
-    let mod_name = mod_info.name.clone();
-    let mod_slug = mod_info.slug.clone();
-    let update_cache = state.update_cache.clone();
-    let integrity_cache = state.integrity_cache.clone();
-    let state_clone = state.clone();
-
-    tokio::spawn(async move {
-        let result = async {
-            tasks.update_message(
-                task_id,
-                format!("Resolving dependencies and downloading {mod_name}…"),
-            );
-
-            crate::web::install::install_forge_mod_batch(
-                &forge,
-                &db,
-                &dirs,
-                &config,
-                container_mgr.as_deref(),
-                mod_id,
-                &mod_name,
-                mod_slug.as_deref(),
-                &version,
-                None,
-            )
-            .await?;
-
-            // Regenerate convoy catalog if enabled
-            state_clone.regenerate_convoy();
-
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        match result {
-            Ok(()) => {
-                tracing::info!(mod_id, "mod installed successfully");
-                update_cache.invalidate();
-                integrity_cache.invalidate();
-                if mod_id == crate::svm::SVM_FORGE_ID {
-                    state_clone.refresh_svm();
-                    tracing::info!("SVM installed — config editor reinitialized");
-                }
-                state_clone.clear_fika_items();
-                tasks.complete(task_id, "Mod installed successfully".to_string());
-            }
-            Err(e) => {
-                tracing::error!(mod_id, err = %e, "mod install failed");
-                tasks.fail(task_id, format!("Install failed: {e}"));
-            }
-        }
-    });
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods"))
-        .finish())
+    Err(WebError::BadRequest("Staging did not produce a response".into()).into())
 }
 
 /// The newer GitHub release for a mod, if there is one.
 ///
 /// `None` covers every "no update to offer" case: not a GitHub release URL,
 /// already current, or GitHub unreachable.
-async fn github_update(installed: &InstalledMod) -> Option<crate::github::LatestRelease> {
+async fn github_update(
+    state: &AppState,
+    installed: &InstalledMod,
+) -> Option<crate::github::LatestRelease> {
     let r = crate::github::parse_release_url(installed.source_url.as_deref()?)?;
-    let rel = crate::github::latest_release_cached(&r).await?;
+    let rel = state.github.latest_cached(&r).await?;
     (rel.version != crate::github::normalize_version(&installed.version)).then_some(rel)
-}
-
-// Caller holds the SVM write lock, shared with overlay transitions.
-fn require_unmounted_overlay(state: &AppState) -> Result<(), WebError> {
-    if state
-        .dirs
-        .spt_overlay()
-        .is_mounted()
-        .map_err(WebError::from)?
-    {
-        return Err(WebError::BadRequest(
-            "Stop the server and unmount its overlay before changing mods".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1818,20 +1505,7 @@ mod runtime_update_tests {
     }
 }
 
-async fn prepare_runtime_update(
-    state: &AppState,
-) -> anyhow::Result<crate::server_transition::PreparedUpdate> {
-    let guard = crate::server_transition::acquire(&state.dirs).await?;
-    crate::server_transition::prepare_update(
-        guard,
-        &state.config_cloned(),
-        &state.dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await
-}
-
+#[cfg(test)]
 fn apply_github_archive_under_svm(
     prepared: &crate::server_transition::PreparedUpdate,
     dirs: &crate::dirs::QumaDirs,
@@ -1843,114 +1517,16 @@ fn apply_github_archive_under_svm(
     apply_archive()
 }
 
-/// Update a mod that was installed from a GitHub release.
-async fn update_mod_from_github(
-    state: &Data<AppState>,
-    session: &Session,
-    installed: &InstalledMod,
-) -> actix_web::Result<HttpResponse> {
-    let mod_db_id = installed.id;
-    let back = format!("/quma/mods/{mod_db_id}");
-    let db_for_claim = state.db.clone();
-    let expected_identity = web::block(move || {
-        let db = db_for_claim.lock();
-        db.read_snapshot(|| {
-            let current = db
-                .get_mod(mod_db_id)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let files = db.get_files_for_mod(mod_db_id)?;
-            Ok(crate::ops::metadata_mod(&current, &files))
-        })
-        .map_err(anyhow::Error::from)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-    let source_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
-        .map_err(WebError::from)?
-        .spt_version;
-    let source_layout =
-        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
-    if expected_identity.id != Some(installed.id)
-        || expected_identity.forge_id != installed.forge_mod_id
-        || expected_identity.version != installed.version
-        || expected_identity.source.as_deref() != Some(installed.source.as_str())
-        || expected_identity.source_url != installed.source_url
-    {
-        return Err(WebError::BadRequest(
-            "stale GitHub update: installed mod changed before download".into(),
-        )
-        .into());
-    }
+#[derive(serde::Deserialize)]
+pub struct UpdateSelectionForm {
+    csrf_token: String,
+    target: Option<String>,
+}
 
-    let Some(rel) = github_update(installed).await else {
-        set_flash(session, "Already up to date", FlashType::Warning);
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", back))
-            .finish());
-    };
-
-    let tmp_dir = tempfile::tempdir().map_err(WebError::from)?;
-    let archive_path = tmp_dir.path().join("mod.zip");
-    state
-        .forge
-        .download_file(&rel.download_url, &archive_path)
-        .await
-        .map_err(WebError::from)?;
-
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let version = rel.version.clone();
-    let url = rel.download_url.clone();
-    let prepared = prepare_runtime_update(state)
-        .await
-        .map_err(WebError::from)?;
-    let state_guard = state.clone();
-    web::block(move || {
-        apply_github_archive_under_svm(&prepared, &dirs, &state_guard.svm, || {
-            let _archive_owner = tmp_dir;
-            let db_owned = open_writer_database(&state_guard, &dirs)?;
-            let current = db_owned
-                .get_mod(mod_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("stale GitHub update: mod was removed"))?;
-            let files = db_owned.get_files_for_mod(mod_db_id)?;
-            anyhow::ensure!(
-                crate::ops::metadata_mod(&current, &files) == expected_identity,
-                "stale GitHub update: mod owner or file claims changed during download"
-            );
-            anyhow::ensure!(
-                crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version
-                    == source_spt_version
-                    && crate::spt::layout::detect_layout(&dirs.spt_server)? == source_layout,
-                "stale GitHub update: SPT version or runtime layout changed during download"
-            );
-            crate::ops::update_mod_from_archive(
-                &prepared,
-                &db_owned,
-                &dirs,
-                &config,
-                mod_db_id,
-                None,
-                &version,
-                &archive_path,
-                Some(&url),
-            )
-        })
-        .map_err(WebError::from)
-    })
-    .await
-    .map_err(WebError::from)??;
-
-    state.refresh_svm();
-    state.integrity_cache.invalidate();
-    set_flash(
-        session,
-        &format!("Updated {} to {}", installed.name, rel.version),
-        FlashType::Success,
-    );
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", back))
-        .finish())
+#[derive(serde::Deserialize)]
+pub struct BulkUpdateSelectionForm {
+    csrf_token: String,
+    targets: Option<String>,
 }
 
 pub async fn update_mod(
@@ -1958,701 +1534,180 @@ pub async fn update_mod(
     path: Path<i64>,
     req: HttpRequest,
     session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
+    form: Form<UpdateSelectionForm>,
 ) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsUpdate)?;
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
-    let mod_db_id = path.into_inner();
+    let id = path.into_inner();
     let db = state.db.clone();
-
-    let installed = web::block(move || {
-        let db = db.lock();
-        db.get_mod(mod_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?
-    .ok_or(WebError::NotFound)?;
-
-    let forge_mod_id = match installed.forge_mod_id {
-        Some(id) => id,
-        None => return update_mod_from_github(&state, &session, &installed).await,
-    };
-
-    let versions = state
-        .forge
-        .get_versions(forge_mod_id, Some(&state.spt_info.spt_version))
+    let installed = web::block(move || db.lock().get_mod(id))
         .await
-        .map_err(WebError::from)?;
-
-    let version = versions
-        .iter()
-        .max_by_key(|v| v.id)
-        .ok_or(WebError::BadRequest(
-            "No compatible update found".to_string(),
-        ))?;
-
-    if version.version == installed.version {
-        set_flash(&session, "Already up to date", FlashType::Warning);
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", format!("/quma/mods/{mod_db_id}")))
-            .finish());
-    }
-
-    // Check if the operation should be queued
-    if let Some(resp) = try_queue_mod_op(
-        &state,
-        &session,
-        QueueAction::Update,
-        forge_mod_id,
-        Some(version.id),
-        &installed.name,
-        "/quma/mods#queue",
-    )
-    .await?
-    {
-        return Ok(resp);
-    }
-
-    let task_id = match state
-        .tasks
-        .start_if_not_running("Updating", &installed.name, forge_mod_id)
-    {
-        Some(id) => id,
-        None => {
-            set_flash(
-                &session,
-                "This mod is already being updated",
-                FlashType::Warning,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", format!("/quma/mods/{mod_db_id}")))
-                .finish());
-        }
-    };
-    let tasks = state.tasks.clone();
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let version = version.clone();
-    let update_cache = state.update_cache.clone();
-    let integrity_cache = state.integrity_cache.clone();
-    let state_clone = state.clone();
-    let parent_identity = {
-        let db = db.lock();
-        db.read_snapshot(|| {
-            let current = db
-                .get_mod(installed.id)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let files = db.get_files_for_mod(installed.id)?;
-            Ok(crate::ops::metadata_mod(&current, &files))
-        })
-        .map_err(anyhow::Error::from)
-    };
-    let initial_identity = parent_identity
-        .as_ref()
-        .map_err(|e| WebError::from(anyhow::anyhow!("failed to capture update owner: {e:#}")))?;
-    if initial_identity.id != Some(installed.id)
-        || initial_identity.forge_id != installed.forge_mod_id
-        || initial_identity.version != installed.version
-        || initial_identity.source.as_deref() != Some(installed.source.as_str())
-        || initial_identity.source_url != installed.source_url
-    {
-        return Err(WebError::BadRequest(
-            "stale update: installed mod changed before download".into(),
-        )
-        .into());
-    }
-    let source_spt_version = crate::spt::detect::read_spt_version(&dirs.spt_server)
         .map_err(WebError::from)?
-        .spt_version;
-    let source_layout =
-        crate::spt::layout::detect_layout(&dirs.spt_server).map_err(WebError::from)?;
-
-    tokio::spawn(async move {
-        let result = async {
-            let parent_identity = parent_identity?;
-            tasks.update_message(task_id, "Downloading dependencies…".to_string());
-            let dependency_plan = crate::ops::prefetch_web_update_dependencies(
-                &forge, &db, &dirs, forge_mod_id, &version,
-            ).await?;
-            let parent_link = version.link.as_deref()
-                .ok_or_else(|| anyhow::anyhow!("version has no download link"));
-            let parent_download = async {
-                let link = parent_link?;
-                let owner = tempfile::tempdir()?;
-                let archive_path = owner.path().join("mod.zip");
-                forge.download_file(link, &archive_path).await?;
-                Ok::<_, anyhow::Error>((owner, archive_path))
-            }.await;
-
-            tasks.update_message(task_id, "Preparing update…".to_string());
-            let prepared = prepare_runtime_update(&state_clone).await?;
-            {
-                let db_guard = db.lock();
-                let current = db_guard.get_mod(mod_db_id)?
-                    .ok_or_else(|| anyhow::anyhow!("stale update: installed mod was removed during download"))?;
-                let files = db_guard.get_files_for_mod(mod_db_id)?;
-                let current_identity = crate::ops::metadata_mod(&current, &files);
-                anyhow::ensure!(current_identity == parent_identity
-                    && current.id == installed.id
-                    && current.forge_mod_id == Some(forge_mod_id)
-                    && current.source == installed.source
-                    && current.source_url == installed.source_url
-                    && version.id > 0 && !version.version.is_empty(),
-                    "stale update: installed mod identity changed during download; retry the update");
-                crate::ops::validate_web_update_dependency_state(&db_guard, &dependency_plan)?;
-            }
-            let current_spt = crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version;
-            let current_layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-            anyhow::ensure!(current_spt == source_spt_version
-                && current_spt == dependency_plan.spt_version
-                && current_layout == source_layout
-                && current_layout == dependency_plan.layout,
-                "stale update: SPT version or runtime layout changed during download; retry the update");
-            let (dep_db_ids, dep_nodes) = crate::ops::apply_prefetched_web_update_dependencies(
-                prepared.clone(), dependency_plan, &db, &dirs, &config,
-            ).await?;
-
-            let parent_result = async {
-                let (tmp_dir, archive_path) = parent_download?;
-                tasks.update_message(task_id, "Extracting update…".to_string());
-
-                // Extract to staging on the same filesystem so rename() works.
-                // Move both owners into the blocking phase; paths alone do not
-                // keep a canceled request's temporary objects alive.
-                let staging = crate::ops::owned_staging_tempdir(&dirs)?;
-                let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-                let (staging, extracted) = actix_web::web::block(move || {
-                    let _archive_owner = tmp_dir;
-                    let extracted = crate::spt::mods::extract_mod_for_layout(
-                        &archive_path,
-                        staging.path(),
-                        layout,
-                    )?;
-                    Ok::<_, anyhow::Error>((staging, extracted))
-                })
-                .await??;
-
-                crate::ops::apply_mod_update_owned_stage(
-                    prepared.clone(),
-                    db.clone(),
-                    dirs.as_ref().clone(),
-                    config.clone(),
-                    staging,
-                    extracted,
-                    mod_db_id,
-                    version.id,
-                    version.version.clone(),
-                )
-                .await?;
-
-                crate::ops::record_dep_edges_from_tree_prepared(
-                    &prepared, &db, &dirs, mod_db_id, &dep_nodes,
-                )?;
-
-                // Regenerate convoy catalog if enabled
-                state_clone.regenerate_convoy();
-
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            parent_result.map_err(|e| {
-                if dep_db_ids.is_empty() {
-                    e
-                } else {
-                    anyhow::anyhow!(
-                        "{e:#}; {} dependency installation(s) completed and were retained",
-                        dep_db_ids.len()
-                    )
-                }
-            })
-        }
-        .await;
-
-        match result {
-            Ok(()) => {
-                state_clone.refresh_svm();
-                tracing::info!(mod_db_id, "mod updated successfully");
-                update_cache.invalidate();
-                integrity_cache.invalidate();
-                state_clone.clear_fika_items();
-                tasks.complete(task_id, "Mod updated successfully".to_string());
-            }
-            Err(e) => {
-                tracing::error!(mod_db_id, err = %e, "mod update failed");
-                tasks.fail(task_id, format!("Update failed: {e}"));
-            }
-        }
-    });
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{mod_db_id}")))
-        .finish())
-}
-
-pub async fn remove_mod(
-    state: Data<AppState>,
-    path: Path<i64>,
-    req: HttpRequest,
-    session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsRemove)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-    let mod_db_id = path.into_inner();
-
-    // Look up the installed mod for queue metadata
-    let db = state.db.clone();
-    let installed = web::block(move || {
-        let db = db.lock();
-        db.get_mod(mod_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?
-    .ok_or(WebError::NotFound)?;
-
-    // Check if the operation should be queued (only for forge mods)
-    if let Some(forge_mod_id) = installed.forge_mod_id {
-        if let Some(resp) = try_queue_mod_op(
-            &state,
-            &session,
-            QueueAction::Remove,
-            forge_mod_id,
-            None,
-            &installed.name,
-            "/quma/mods#queue",
-        )
-        .await?
-        {
-            return Ok(resp);
-        }
-    }
-
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-
-    let transition = crate::server_transition::acquire(&dirs)
-        .await
-        .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &config,
-        &dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await
-    .map_err(WebError::from)?;
-    let state_guard = state.clone();
-    tracing::info!(mod_db_id, mod_name = %installed.name, "removing mod");
-    web::block(move || {
-        prepared.validate(&dirs).map_err(WebError::from)?;
-        let _overlay_guard = state_guard.svm.write();
-        require_unmounted_overlay(&state_guard)?;
-        let db_owned = open_writer_database(&state_guard, &dirs).map_err(WebError::from)?;
-        crate::ops::remove_mod_by_id(&prepared, &db_owned, &dirs, &config, mod_db_id)
-            .map_err(WebError::from)
-    })
-    .await
-    .map_err(WebError::from)??;
-
-    state.update_cache.invalidate();
-    state.integrity_cache.invalidate();
-    state.regenerate_convoy();
-    state.clear_fika_items();
-    state.refresh_svm();
-    set_flash(&session, "Mod removed", FlashType::Success);
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods"))
-        .finish())
-}
-
-pub async fn toggle_disable(
-    state: Data<AppState>,
-    path: Path<i64>,
-    req: HttpRequest,
-    session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsDisable)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-    let mod_db_id = path.into_inner();
-
-    let db = state.db.clone();
-    let installed = web::block(move || {
-        let db = db.lock();
-        db.get_mod(mod_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?
-    .ok_or(WebError::NotFound)?;
-
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let was_disabled = installed.disabled;
-    let mod_name = installed.name.clone();
-    let state_guard = state.clone();
-    let transition = crate::server_transition::acquire(&dirs)
-        .await
-        .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &config,
-        &dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await
-    .map_err(WebError::from)?;
-
-    web::block(move || {
-        prepared.validate(&dirs).map_err(WebError::from)?;
-        let _overlay_guard = state_guard.svm.write();
-        require_unmounted_overlay(&state_guard)?;
-        let db_owned = open_writer_database(&state_guard, &dirs).map_err(WebError::from)?;
-        if was_disabled {
-            crate::ops::enable_mod_under_transition(&prepared, &db_owned, &dirs, &config, mod_db_id)
+        .map_err(WebError::from)?
+        .ok_or(WebError::NotFound)?;
+    let result = async {
+        anyhow::ensure!(
+            update_targets::eligible(&state, &installed),
+            "mod is no longer eligible; refresh selection"
+        );
+        let candidate = if let Some(raw) = &form.target {
+            let offered: update_targets::OfferedTarget = serde_json::from_str(raw)?;
+            let candidate = update_targets::resolve(&state, std::slice::from_ref(&installed))
+                .await
+                .remove(&id)
+                .ok_or_else(|| anyhow::anyhow!("root is no longer eligible; refresh selection"))??
+                .ok_or_else(|| anyhow::anyhow!("update is no longer offered; refresh selection"))?;
+            anyhow::ensure!(
+                offered == candidate.target,
+                "offered target changed; refresh selection"
+            );
+            Some(candidate)
         } else {
-            crate::ops::disable_mod_under_transition(
-                &prepared, &db_owned, &dirs, &config, mod_db_id,
-            )
+            update_targets::direct(&state, &installed).await?
+        };
+        match candidate {
+            Some(candidate) => {
+                update_targets::stage(&state, &installed, &candidate, &user.username).await
+            }
+            None => Ok((
+                format!("{}: no compatible newer update available", installed.name),
+                FlashType::Info,
+                false,
+            )),
         }
-        .map_err(WebError::from)
-    })
-    .await
-    .map_err(WebError::from)??;
-
-    state.integrity_cache.invalidate();
-    state.regenerate_convoy();
-    state.clear_fika_items();
-
-    if was_disabled {
-        set_flash(
-            &session,
-            &format!("{mod_name} has been enabled"),
-            FlashType::Success,
-        );
-    } else {
-        set_flash(
-            &session,
-            &format!("{mod_name} has been disabled"),
-            FlashType::Success,
-        );
     }
+    .await;
+    let (message, kind) = match result {
+        Ok((message, kind, _)) => (message, kind),
+        Err(error) => (
+            format!("{}: failed to stage update: {error:#}", installed.name),
+            FlashType::Error,
+        ),
+    };
+    set_flash(&session, &message, kind);
     Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{mod_db_id}")))
+        .insert_header(("Location", format!("/quma/mods/{id}")))
         .finish())
+}
+
+#[derive(Template)]
+#[template(path = "mods/partials/stage_result.html")]
+struct StageResultsTemplate {
+    messages: Vec<String>,
+    can_review: bool,
+}
+
+#[derive(Template)]
+#[template(path = "mods/stage_result.html")]
+struct StageResultsPage {
+    results_html: String,
 }
 
 pub async fn update_all_mods(
     state: Data<AppState>,
     req: HttpRequest,
     session: Session,
-    form: Form<crate::web::csrf::CsrfForm>,
+    form: Form<BulkUpdateSelectionForm>,
 ) -> actix_web::Result<HttpResponse> {
     let user = require_auth(&req)?;
     require_permission(&user, Permission::ModsUpdate)?;
     if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
         return Err(WebError::Forbidden.into());
     }
+    let selected = update_targets::parse_selection(form.targets.as_deref())
+        .map_err(|error| WebError::BadRequest(error.to_string()))?;
     let installed = list_installed_mods(state.db.clone()).await?;
-    let initial_claims = {
-        let db = state.db.clone();
-        web::block(move || {
-            let db = db.lock();
-            db.read_snapshot(|| {
-                let mut claims = std::collections::HashMap::new();
-                for owner in db.list_mods()? {
-                    let files = db.get_files_for_mod(owner.id)?;
-                    claims.insert(owner.id, crate::ops::metadata_mod(&owner, &files));
-                }
-                Ok(claims)
-            })
-            .map_err(anyhow::Error::from)
-        })
-        .await
-        .map_err(WebError::from)?
-        .map_err(WebError::from)?
-    };
-    let initial_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
-        .map_err(WebError::from)?
-        .spt_version;
-    let initial_layout =
-        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
-    let installed: Vec<InstalledMod> = if state.config_cloned().update_disabled_mods {
-        installed
-    } else {
-        installed.into_iter().filter(|m| !m.disabled).collect()
-    };
-
-    if installed.is_empty() {
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", "/quma/mods"))
-            .finish());
-    }
-
-    let check_list: Vec<(i64, String)> = installed
+    let locals: std::collections::BTreeMap<_, _> = installed.iter().map(|m| (m.id, m)).collect();
+    let eligible: Vec<_> = installed
         .iter()
-        .filter_map(|m| m.forge_mod_id.map(|id| (id, m.version.clone())))
+        .filter(|m| {
+            update_targets::eligible(&state, m)
+                && selected.as_ref().is_none_or(|s| s.contains_key(&m.id))
+        })
+        .cloned()
         .collect();
-
-    let results = state
-        .forge
-        .check_updates(&check_list, &state.spt_info.spt_version)
-        .await
-        .map_err(WebError::from)?;
-
-    // Check if operations should be queued (server running + queue enabled)
-    if should_queue_operation(&state).await {
-        let task_id = match state.tasks.start_if_no_active(
-            "Queueing updates",
-            &format!("{} updates", results.updates.len()),
-            0,
-        ) {
-            Some(id) => id,
-            None => {
-                set_flash(
-                    &session,
-                    "Please wait for current operations",
-                    FlashType::Warning,
-                );
-                return Ok(HttpResponse::SeeOther()
-                    .insert_header(("Location", "/quma/mods"))
-                    .finish());
+    let ids: Vec<_> = selected
+        .as_ref()
+        .map(|s| s.keys().copied().collect())
+        .unwrap_or_else(|| eligible.iter().map(|m| m.id).collect());
+    let mut candidates = update_targets::resolve(&state, &eligible).await;
+    let mut messages = Vec::new();
+    let mut staged = false;
+    for id in ids {
+        let name = locals
+            .get(&id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("Mod #{id}"));
+        let Some(local) = locals
+            .get(&id)
+            .filter(|m| update_targets::eligible(&state, m))
+        else {
+            messages.push(format!(
+                "{name}: root is no longer eligible; refresh selection"
+            ));
+            continue;
+        };
+        let candidate = match candidates.remove(&id) {
+            Some(Ok(Some(candidate))) => candidate,
+            Some(Err(error)) => {
+                messages.push(format!("{name}: failed to resolve update: {error:#}"));
+                continue;
+            }
+            _ => {
+                if selected.is_some() {
+                    messages.push(format!(
+                        "{name}: update is no longer offered; refresh selection"
+                    ));
+                }
+                continue;
             }
         };
-        let tasks = state.tasks.clone();
-        let state_clone = state.clone();
-        let updates = results.updates.clone();
-
-        tokio::spawn(async move {
-            let total = updates.len();
-            let mut queued = 0;
-            for (i, update) in updates.iter().enumerate() {
-                tasks.update_message(
-                    task_id,
-                    format!(
-                        "Downloading {}/{}: {}",
-                        i + 1,
-                        total,
-                        update.current_version.name
-                    ),
-                );
-                match crate::queue::stage_and_queue_update(
-                    &state_clone.forge,
-                    &state_clone.db,
-                    &state_clone.dirs,
-                    update.current_version.mod_id,
-                    update.recommended_version.id,
-                    &update.current_version.name,
-                    None,
-                )
-                .await
-                {
-                    Ok(_) => queued += 1,
-                    Err(e) => {
-                        tracing::error!(
-                            mod_name = %update.current_version.name,
-                            err = %e,
-                            "failed to queue update"
-                        );
-                    }
-                }
+        if selected
+            .as_ref()
+            .and_then(|s| s.get(&id))
+            .is_some_and(|target| *target != candidate.target)
+        {
+            messages.push(format!("{name}: offered target changed; refresh selection"));
+            continue;
+        }
+        match update_targets::stage(&state, local, &candidate, &user.username).await {
+            Ok((message, _, pending)) => {
+                messages.push(message);
+                staged |= pending;
             }
-            tasks.complete(task_id, format!("{queued} update(s) queued"));
-        });
-
-        set_flash(
-            &session,
-            "Downloading and queueing updates...",
-            FlashType::Success,
-        );
-        return Ok(HttpResponse::SeeOther()
-            .insert_header(("Location", "/quma/mods#queue"))
-            .finish());
+            Err(error) => messages.push(format!("{name}: failed to stage update: {error:#}")),
+        }
     }
-
-    let task_id = match state.tasks.start_if_no_active("Updating", "all mods", 0) {
-        Some(id) => id,
-        None => {
-            set_flash(
-                &session,
-                "Please wait for current operations to finish before updating all",
-                FlashType::Warning,
-            );
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-    let tasks = state.tasks.clone();
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let installed = installed.clone();
-    let initial_claims = Arc::new(initial_claims);
-    let update_cache = state.update_cache.clone();
-    let integrity_cache = state.integrity_cache.clone();
-    let state_clone = state.clone();
-
-    tokio::spawn(async move {
-        let total = results.updates.len();
-        let mut success_count = 0;
-
-        for (i, update) in results.updates.iter().enumerate() {
-            tasks.update_message(task_id, format!("Updating mod {} of {}...", i + 1, total));
-
-            let link = match &update.recommended_version.link {
-                Some(l) => l.clone(),
-                None => continue,
-            };
-
-            let mod_db = match installed
-                .iter()
-                .find(|m| m.forge_mod_id == Some(update.current_version.mod_id))
-            {
-                Some(m) => m,
-                None => continue,
-            };
-            let mod_db_id = mod_db.id;
-            let Some(expected_owner) = initial_claims.get(&mod_db_id) else {
-                tracing::error!(mod_db_id, "missing pre-download update claim");
-                continue;
-            };
-            if expected_owner.forge_id != mod_db.forge_mod_id
-                || expected_owner.version != mod_db.version
-                || expected_owner.name != mod_db.name
-                || expected_owner.slug != mod_db.slug
-                || expected_owner.guid != mod_db.guid
-                || expected_owner.disabled != mod_db.disabled
-                || expected_owner.group_id != mod_db.group_id
-                || expected_owner.source.as_deref() != Some(mod_db.source.as_str())
-                || expected_owner.source_url != mod_db.source_url
-            {
-                tracing::error!(
-                    mod_db_id,
-                    "stale update: update result no longer matches installed owner"
-                );
-                continue;
-            }
-
-            let result = async {
-                tasks.update_message(
-                    task_id,
-                    format!("Downloading {} ({}/{})…", mod_db.name, i + 1, total),
-                );
-
-                let tmp_dir = tempfile::tempdir()?;
-                let archive_path = tmp_dir.path().join("mod.zip");
-                forge.download_file(&link, &archive_path).await?;
-
-                tasks.update_message(
-                    task_id,
-                    format!("Extracting {} ({}/{})…", mod_db.name, i + 1, total),
-                );
-
-                let staging = crate::ops::owned_staging_tempdir(&dirs)?;
-                let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-                let (staging, extracted) = actix_web::web::block(move || {
-                    let _archive_owner = tmp_dir;
-                    let extracted = crate::spt::mods::extract_mod_for_layout(
-                        &archive_path,
-                        staging.path(),
-                        layout,
-                    )?;
-                    Ok::<_, anyhow::Error>((staging, extracted))
-                })
-                .await??;
-
-                let prepared = prepare_runtime_update(&state_clone).await?;
-                let db_check = db.clone();
-                let expected = initial_claims
-                    .get(&mod_db_id)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("missing pre-download owner claim"))?;
-                actix_web::web::block(move || {
-                    let db = db_check.lock();
-                    let current = db.get_mod(mod_db_id)?.ok_or_else(|| {
-                        anyhow::anyhow!("stale update: mod was removed during download")
-                    })?;
-                    let files = db.get_files_for_mod(mod_db_id)?;
-                    anyhow::ensure!(
-                        crate::ops::metadata_mod(&current, &files) == expected,
-                        "stale update: mod owner or file claims changed during download"
-                    );
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await??;
-                let current_spt =
-                    crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version;
-                let current_layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-                anyhow::ensure!(
-                    current_spt == initial_spt_version && current_layout == initial_layout,
-                    "stale update: SPT version or runtime layout changed during download"
-                );
-                crate::ops::apply_mod_update_owned_stage(
-                    prepared,
-                    db.clone(),
-                    dirs.as_ref().clone(),
-                    config.clone(),
-                    staging,
-                    extracted,
-                    mod_db_id,
-                    update.recommended_version.id,
-                    update.recommended_version.version.clone(),
-                )
-                .await?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-
-            match result {
-                Ok(()) => {
-                    // Refresh before the next download yields: the SVM editor must
-                    // never retain the pre-update preset during a long bulk update.
-                    state_clone.refresh_svm();
-                    success_count += 1;
-                }
-                Err(e) => tracing::error!(mod_db_id, err = %e, "update failed during update-all"),
-            }
-        }
-        // Regenerate convoy catalog after all updates
-        state_clone.regenerate_convoy();
-
-        update_cache.invalidate();
-        integrity_cache.invalidate();
-
-        if success_count == total {
-            state_clone.clear_fika_items();
-            tasks.complete(task_id, format!("All {total} mods updated successfully"));
-        } else if success_count > 0 {
-            state_clone.clear_fika_items();
-            tasks.complete(
-                task_id,
-                format!("{success_count}/{total} mods updated (some failed — check logs)"),
-            );
-        } else {
-            tasks.fail(task_id, format!("All {total} updates failed"));
-        }
-    });
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", "/quma/mods"))
-        .finish())
+    if messages.is_empty() {
+        messages.push("No compatible updates available".into());
+    }
+    let results_html = StageResultsTemplate {
+        messages,
+        can_review: staged && user.has_permission(Permission::QueueManage),
+    }
+    .render()
+    .map_err(WebError::from)?;
+    if req
+        .headers()
+        .get("HX-Request")
+        .is_some_and(|value| value == "true")
+    {
+        return Ok(HttpResponse::Ok()
+            .content_type("text/html; charset=utf-8")
+            .insert_header(("HX-Retarget", "#mods-tab-content"))
+            .insert_header(("HX-Reswap", "innerHTML"))
+            .body(results_html));
+    }
+    Ok(HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(
+            StageResultsPage { results_html }
+                .render()
+                .map_err(WebError::from)?,
+        ))
 }
 
 pub async fn list_body_partial(
@@ -2668,23 +1723,34 @@ pub async fn list_body_partial(
     let sd = sort_dir_str(filter.sort_dir).to_string();
     let db = state.db.clone();
 
-    let (filtered_entries, addon_counts, all_files, excluded_mods) = web::block(move || {
-        let db = db.lock();
-        let filtered = db.list_mods_filtered(&filter)?;
-        let addon_counts = db.count_addons_by_mod()?;
-        let files = db.get_all_tracked_files()?;
-        let mods = db.list_mods_with_file_counts()?;
-        // build set of mod IDs excluded from headless
-        let excluded: std::collections::HashSet<i64> = mods
-            .iter()
-            .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
-            .filter_map(|(m, _, _)| m.forge_mod_id)
-            .collect();
-        Ok::<_, anyhow::Error>((filtered, addon_counts, files, excluded))
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    let can_review = user.has_permission(Permission::QueueManage);
+    let can_group = user.has_permission(Permission::ConvoyManage);
+    let selected_group = query.group.clone();
+    let (filtered_entries, addon_counts, all_files, excluded_mods, staged) =
+        web::block(move || {
+            let db = db.lock();
+            let mut filtered = db.list_mods_filtered(&filter)?;
+            if can_group {
+                library::filter_group(&db, &mut filtered, selected_group.as_deref())?;
+            }
+            let staged = if can_review {
+                library::staged_labels(&db)?
+            } else {
+                Default::default()
+            };
+            let addon_counts = db.count_addons_by_mod()?;
+            let files = db.get_all_tracked_files()?;
+            // Only displayed rows need exclusion badges; do not reload the full library.
+            let excluded: std::collections::HashSet<i64> = filtered
+                .iter()
+                .filter(|(m, _, _)| crate::ops::is_excluded_from_headless(&db, m.id))
+                .filter_map(|(m, _, _)| m.forge_mod_id)
+                .collect();
+            Ok::<_, anyhow::Error>((filtered, addon_counts, files, excluded, staged))
+        })
+        .await
+        .map_err(WebError::from)?
+        .map_err(WebError::from)?;
 
     let client_file_mods: std::collections::HashSet<i64> = all_files
         .into_iter()
@@ -2698,9 +1764,14 @@ pub async fn list_body_partial(
         .filter(|e| !e.mod_info.forge_mod_id.is_some_and(is_infrastructure_mod))
         .collect();
 
+    let mut mods = mods;
+    for entry in &mut mods {
+        entry.staged = staged.get(&entry.mod_info.id).cloned().unwrap_or_default();
+    }
     let grand_total_size: i64 = mods.iter().map(|m| m.total_size).sum();
 
     let tmpl = ListBodyTemplate {
+        sort_query: library::sort_suffix(&query),
         user,
         mods,
         grand_total_size,
@@ -3112,102 +2183,14 @@ pub async fn install_addon(
         Some(version.id),
         &addon_info.name,
         parent_forge_mod_id,
-        &format!("/quma/mods/{}#queue", parent_mod_db_id),
+        &format!("/quma/mods/{}", parent_mod_db_id),
     )
     .await?
     {
         return Ok(resp);
     }
 
-    // Install immediately
-    let task_id =
-        match state
-            .tasks
-            .start_if_not_running("Installing addon", &addon_info.name, addon_forge_id)
-        {
-            Some(id) => id,
-            None => {
-                set_flash(
-                    &session,
-                    "This addon is already being installed",
-                    FlashType::Warning,
-                );
-                return Ok(HttpResponse::SeeOther()
-                    .insert_header(("Location", format!("/quma/mods/{}", parent_mod_db_id)))
-                    .finish());
-            }
-        };
-
-    let tasks = state.tasks.clone();
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let version = version.clone();
-    let addon_name = addon_info.name.clone();
-    let addon_slug = addon_info.slug.clone();
-    let integrity_cache = state.integrity_cache.clone();
-    let state_clone = state.clone();
-
-    tokio::spawn(async move {
-        let result = async {
-            tasks.update_message(task_id, format!("Downloading {addon_name}…"));
-
-            let link = version
-                .link
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("version has no download link"))?;
-            let tmp_dir = tempfile::tempdir()?;
-            let archive_path = tmp_dir.path().join("addon.zip");
-            forge.download_file(link, &archive_path).await?;
-
-            tasks.update_message(task_id, format!("Extracting {addon_name}…"));
-
-            let prepared = prepare_runtime_update(&state_clone).await?;
-            let worker_state = state_clone.clone();
-            web::block(move || {
-                let _archive_owner = tmp_dir;
-                let db_owned = open_writer_database(&worker_state, &dirs)?;
-                let req = crate::ops::InstallAddonRequest {
-                    db: &db_owned,
-                    dirs: &dirs,
-                    config: &config,
-                    forge_addon_id: Some(addon_forge_id),
-                    parent_mod_id: parent_mod_db_id,
-                    version_id: Some(version.id),
-                    name: &addon_name,
-                    slug: addon_slug.as_deref(),
-                    version: &version.version,
-                    mod_version_constraint: version.mod_version_constraint.as_deref(),
-                    archive_path: &archive_path,
-                    source: crate::ops::ModSource::Forge,
-                    source_url: None,
-                };
-
-                crate::ops::install_addon_from_archive_prepared(&prepared, &req)
-            })
-            .await??;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        match result {
-            Ok(_) => {
-                state_clone.clear_fika_items();
-                tasks.complete(task_id, "Addon installed successfully".to_string());
-                integrity_cache.invalidate();
-                state_clone.regenerate_convoy();
-            }
-            Err(e) => {
-                tracing::error!(task_id, err = %e, "addon install failed");
-                tasks.fail(task_id, format!("Install failed: {e}"));
-            }
-        }
-    });
-
-    set_flash(&session, "Addon installation started", FlashType::Success);
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", parent_mod_db_id)))
-        .finish())
+    Err(WebError::BadRequest("Staging did not produce a response".into()).into())
 }
 
 #[derive(serde::Deserialize)]
@@ -3355,7 +2338,40 @@ pub async fn update_addon(
             .finish());
     }
 
-    // Check if the operation should be queued
+    let db = state.db.clone();
+    let same_owners = web::block(move || {
+        let db = db.lock();
+        let current = db
+            .get_addon(addon_db_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let parent = db
+            .get_mod(current.parent_mod_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Ok::<_, rusqlite::Error>(
+            crate::ops::metadata_addon(&current, &db.get_files_for_addon(addon_db_id)?)
+                == addon_identity
+                && crate::ops::metadata_mod(&parent, &db.get_files_for_mod(parent.id)?)
+                    == parent_identity,
+        )
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    if !same_owners
+        || crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+            .map_err(WebError::from)?
+            .spt_version
+            != source_spt_version
+        || crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?
+            != source_layout
+    {
+        return Err(WebError::BadRequest(
+            "stale addon update: source or owner changed during version lookup".into(),
+        )
+        .into());
+    }
+
+    // Preparation captures these owners again and revalidates after archive download.
     if let Some(resp) = try_queue_addon_op(
         &state,
         &session,
@@ -3373,338 +2389,7 @@ pub async fn update_addon(
     }
 
     // Update immediately
-    let task_id =
-        match state
-            .tasks
-            .start_if_not_running("Updating addon", &addon.name, addon.forge_addon_id)
-        {
-            Some(id) => id,
-            None => {
-                set_flash(
-                    &session,
-                    "This addon is already being updated",
-                    FlashType::Warning,
-                );
-                return Ok(HttpResponse::SeeOther()
-                    .insert_header(("Location", format!("/quma/mods/{}", addon.parent_mod_id)))
-                    .finish());
-            }
-        };
-
-    let tasks = state.tasks.clone();
-    let forge = state.forge.clone();
-    let dirs = Arc::clone(&state.dirs);
-    let db = state.db.clone();
-    let config = state.config_cloned();
-    let version = latest_version.clone();
-    let addon_name = addon.name.clone();
-    let parent_mod_id = addon.parent_mod_id;
-    let integrity_cache = state.integrity_cache.clone();
-    let state_clone = state.clone();
-
-    tokio::spawn(async move {
-        let result = async {
-            tasks.update_message(task_id, format!("Downloading {addon_name} update…"));
-
-            let link = version
-                .link
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("version has no download link"))?;
-            let tmp_dir = tempfile::tempdir()?;
-            let archive_path = tmp_dir.path().join("addon.zip");
-            forge.download_file(link, &archive_path).await?;
-
-            tasks.update_message(task_id, format!("Extracting {addon_name} update…"));
-
-            let staging = crate::ops::owned_staging_tempdir(&dirs)?;
-            let layout = crate::spt::layout::detect_layout(&dirs.spt_server)?;
-            let (staging, extracted) = actix_web::web::block(move || {
-                let _archive_owner = tmp_dir;
-                let extracted = crate::spt::mods::extract_mod_for_layout(
-                    &archive_path,
-                    staging.path(),
-                    layout,
-                )?;
-                Ok::<_, anyhow::Error>((staging, extracted))
-            })
-            .await??;
-
-            let prepared = prepare_runtime_update(&state_clone).await?;
-            let db_check = db.clone();
-            let expected_addon = addon_identity.clone();
-            let expected_parent = parent_identity.clone();
-            actix_web::web::block(move || {
-                let db = db_check.lock();
-                let current_addon = db.get_addon(addon_db_id)?.ok_or_else(|| {
-                    anyhow::anyhow!("stale addon update: addon was removed during download")
-                })?;
-                let addon_files = db.get_files_for_addon(addon_db_id)?;
-                let current_parent = db.get_mod(current_addon.parent_mod_id)?.ok_or_else(|| {
-                    anyhow::anyhow!("stale addon update: parent was removed during download")
-                })?;
-                let parent_files = db.get_files_for_mod(current_parent.id)?;
-                anyhow::ensure!(
-                    crate::ops::metadata_addon(&current_addon, &addon_files) == expected_addon
-                        && crate::ops::metadata_mod(&current_parent, &parent_files) == expected_parent,
-                    "stale addon update: addon, parent, constraint, or file claims changed during download"
-                );
-                Ok::<_, anyhow::Error>(())
-            })
-            .await??;
-            anyhow::ensure!(
-                crate::spt::detect::read_spt_version(&dirs.spt_server)?.spt_version == source_spt_version
-                    && crate::spt::layout::detect_layout(&dirs.spt_server)? == source_layout,
-                "stale addon update: SPT version or runtime layout changed during download"
-            );
-            crate::ops::apply_addon_update_owned_stage(
-                prepared,
-                db,
-                dirs.as_ref().clone(),
-                config,
-                staging,
-                extracted,
-                addon_db_id,
-                version.id,
-                version.version.clone(),
-                version.mod_version_constraint.clone(),
-                addon.forge_addon_id,
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        match result {
-            Ok(_) => {
-                state_clone.clear_fika_items();
-                tasks.complete(task_id, "Addon updated successfully".to_string());
-                integrity_cache.invalidate();
-                state_clone.regenerate_convoy();
-            }
-            Err(e) => {
-                tracing::error!(task_id, addon = %addon_name, parent_mod_id, err = %e, "addon update failed");
-                tasks.fail(task_id, format!("Update failed: {e}"));
-            }
-        }
-    });
-
-    set_flash(&session, "Addon update started", FlashType::Success);
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", addon.parent_mod_id)))
-        .finish())
-}
-
-pub async fn remove_addon(
-    form: Form<AddonActionForm>,
-    state: Data<AppState>,
-    req: HttpRequest,
-    session: Session,
-    path: Path<i64>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsRemove)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-
-    let addon_db_id = path.into_inner();
-
-    // Get addon info
-    let db = state.db.clone();
-    let addon = web::block(move || {
-        let db = db.lock();
-        db.get_addon(addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let addon = match addon {
-        Some(a) => a,
-        None => {
-            set_flash(&session, "Addon not found", FlashType::Error);
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-
-    let parent_mod_id = addon.parent_mod_id;
-
-    // Check if the operation should be queued
-    let parent_forge_mod_id_opt = {
-        let db = state.db.lock();
-        db.get_mod(parent_mod_id)
-            .ok()
-            .flatten()
-            .and_then(|m| m.forge_mod_id)
-    };
-    if let Some(parent_forge_mod_id) = parent_forge_mod_id_opt {
-        if let Some(resp) = try_queue_addon_op(
-            &state,
-            &session,
-            &user,
-            QueueAction::Remove,
-            addon.forge_addon_id,
-            None,
-            &addon.name,
-            parent_forge_mod_id,
-            &format!("/quma/mods/{}#queue", parent_mod_id),
-        )
-        .await?
-        {
-            return Ok(resp);
-        }
-    }
-
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-
-    let transition = crate::server_transition::acquire(&dirs)
-        .await
-        .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &config,
-        &dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await
-    .map_err(WebError::from)?;
-    let state_guard = state.clone();
-    let result = web::block(move || {
-        prepared.validate(&dirs)?;
-        let db = open_writer_database(&state_guard, &dirs)?;
-        crate::ops::remove_addon_by_id(&prepared, &db, &dirs, &config, addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?;
-
-    match result {
-        Ok(_) => {
-            set_flash(&session, "Addon removed successfully", FlashType::Success);
-            state.integrity_cache.invalidate();
-            state.regenerate_convoy();
-            state.clear_fika_items();
-        }
-        Err(e) => {
-            tracing::error!(addon_db_id, err = %e, "addon removal failed");
-            set_flash(
-                &session,
-                &format!("Failed to remove addon: {e}"),
-                FlashType::Error,
-            );
-        }
-    }
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", parent_mod_id)))
-        .finish())
-}
-
-pub async fn toggle_addon_disable(
-    form: Form<AddonActionForm>,
-    state: Data<AppState>,
-    req: HttpRequest,
-    session: Session,
-    path: Path<i64>,
-) -> actix_web::Result<HttpResponse> {
-    let user = require_auth(&req)?;
-    require_permission(&user, Permission::ModsDisable)?;
-    if !crate::web::csrf::validate_token(&session, &form.csrf_token) {
-        return Err(WebError::Forbidden.into());
-    }
-
-    let addon_db_id = path.into_inner();
-
-    // Get addon info
-    let db = state.db.clone();
-    let addon = web::block(move || {
-        let db = db.lock();
-        db.get_addon(addon_db_id)
-    })
-    .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
-
-    let addon = match addon {
-        Some(a) => a,
-        None => {
-            set_flash(&session, "Addon not found", FlashType::Error);
-            return Ok(HttpResponse::SeeOther()
-                .insert_header(("Location", "/quma/mods"))
-                .finish());
-        }
-    };
-
-    let parent_mod_id = addon.parent_mod_id;
-    let is_disabled = addon.disabled;
-    let dirs = Arc::clone(&state.dirs);
-    let config = state.config_cloned();
-    let transition = crate::server_transition::acquire(&dirs)
-        .await
-        .map_err(WebError::from)?;
-    let prepared = crate::server_transition::prepare_update(
-        transition,
-        &config,
-        &dirs,
-        state.container_mgr.as_deref(),
-        Some(state.svm.clone()),
-    )
-    .await
-    .map_err(WebError::from)?;
-    let state_guard = state.clone();
-
-    let result = if is_disabled {
-        web::block(move || -> std::result::Result<(), WebError> {
-            prepared.validate(&dirs).map_err(WebError::from)?;
-            let _overlay_guard = state_guard.svm.write();
-            require_unmounted_overlay(&state_guard)?;
-            let db = open_writer_database(&state_guard, &dirs)?;
-            crate::ops::enable_addon_under_transition(&prepared, &db, &dirs, &config, addon_db_id)
-                .map_err(WebError::from)
-        })
-        .await
-        .map_err(WebError::from)?
-    } else {
-        web::block(move || -> std::result::Result<(), WebError> {
-            prepared.validate(&dirs).map_err(WebError::from)?;
-            let _overlay_guard = state_guard.svm.write();
-            require_unmounted_overlay(&state_guard)?;
-            let db = open_writer_database(&state_guard, &dirs)?;
-            crate::ops::disable_addon_under_transition(&prepared, &db, &dirs, &config, addon_db_id)
-                .map_err(WebError::from)
-        })
-        .await
-        .map_err(WebError::from)?
-    };
-
-    match result {
-        Ok(_) => {
-            let msg = if is_disabled {
-                "Addon enabled successfully"
-            } else {
-                "Addon disabled successfully"
-            };
-            set_flash(&session, msg, FlashType::Success);
-            state.integrity_cache.invalidate();
-            state.regenerate_convoy();
-            state.clear_fika_items();
-        }
-        Err(e) => {
-            tracing::error!(addon_db_id, err = %e, "addon toggle failed");
-            set_flash(
-                &session,
-                &format!("Failed to toggle addon: {e}"),
-                FlashType::Error,
-            );
-        }
-    }
-
-    Ok(HttpResponse::SeeOther()
-        .insert_header(("Location", format!("/quma/mods/{}", parent_mod_id)))
-        .finish())
+    Err(WebError::BadRequest("Staging did not produce a response".into()).into())
 }
 
 pub async fn integrity_json(

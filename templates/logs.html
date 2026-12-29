@@ -3,6 +3,8 @@
 {% block title %}Logs — Quartermaster{% endblock %}
 {% block nav %}{% call nav::nav("logs", user, csrf_token, nav) %}{% endcall %}{% endblock %}
 {% block content %}
+{% call nav::section("logs", user, nav) %}{% endcall %}
+<div class="management-content">
 <h1>Logs</h1>
 
 <div class="tab-bar">
@@ -81,7 +83,7 @@
 </div>
 
 <script>
-(function() {
+document.addEventListener('DOMContentLoaded', function() {
     const MAX_LOG_ENTRIES = 2000;
     let serverLogsLoaded = false;
     let headlessLoaded = false;
@@ -477,30 +479,6 @@
         });
     });
 
-    // Deep-link support: ?tab=headless&container=fika-headless-1
-    const initialContainer = new URLSearchParams(window.location.search).get('container');
-    if (initialContainer) {
-        // Special case: deep-link to a specific headless container
-        const tabBtn = document.querySelector('.tab-bar .tab[data-tab="headless"]');
-        if (tabBtn) {
-            headlessLoaded = true;
-            tabSwitch(tabBtn, {toggle: '.tab-panel', query: true});
-            loadHeadlessContainers().then(() => {
-                if (headlessSelect.querySelector('option[value="' + initialContainer + '"]')) {
-                    headlessSelect.value = initialContainer;
-                    loadHeadlessLogs();
-                }
-            });
-        }
-    } else {
-        tabRestore('tab');
-    }
-
-    // Initialize — connect SSE only after initial load finishes
-    // to prevent the SSE firehose from starving the main thread
-    loadInitialLogs().then(() => { if (liveMode) connectSSE(); });
-    fetchCounts();
-
     // --- Server Logs (unchanged) ---
     const serverContainer = document.getElementById('server-log-container');
     const serverFollowBtn = document.getElementById('server-follow-btn');
@@ -810,6 +788,27 @@
             // Server follow does not auto-reconnect — user must click Follow again
         }
     });
-})();
+    // Restore only after all panels and their event handlers are initialized.
+    const initialContainer = new URLSearchParams(window.location.search).get('container');
+    if (initialContainer) {
+        const tabBtn = document.querySelector('.tab-bar .tab[data-tab="headless"]');
+        if (tabBtn) {
+            headlessLoaded = true;
+            tabSwitch(tabBtn, {toggle: '.tab-panel', query: true});
+            loadHeadlessContainers().then(() => {
+                if (headlessSelect.querySelector('option[value="' + initialContainer + '"]')) {
+                    headlessSelect.value = initialContainer;
+                    loadHeadlessLogs();
+                }
+            });
+        }
+    } else {
+        tabRestore('tab');
+    }
+    // Initial load precedes SSE so a live stream cannot starve initial rendering.
+    loadInitialLogs().then(() => { if (liveMode) connectSSE(); });
+    fetchCounts();
+});
 </script>
+</div>
 {% endblock %}

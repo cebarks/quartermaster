@@ -121,6 +121,7 @@ impl TaskTracker {
         Self::prune_old(&mut inner);
     }
 
+    #[allow(dead_code)] // Retained task tracker API, exercised by regression tests.
     pub fn update_message(&self, id: u64, message: String) {
         let mut inner = self.inner.lock();
         if let Some(task) = inner.tasks.get_mut(&id) {
@@ -152,6 +153,7 @@ impl TaskTracker {
     /// Atomically check whether any task is running for `forge_mod_id` and, if
     /// not, start a new one.  Returns `Some(task_id)` on success, `None` if a
     /// task for that mod is already in progress.
+    #[allow(dead_code)] // Retained task tracker API, exercised by regression tests.
     pub fn start_if_not_running(
         &self,
         action: &str,
@@ -184,6 +186,7 @@ impl TaskTracker {
     /// start a new one.  Returns `Some(task_id)` on success, `None` if any
     /// task is active.  Intended for bulk operations (e.g. "update all",
     /// "apply queue") that must not overlap with other work.
+    #[allow(dead_code)] // Retained task tracker API, exercised by regression tests.
     pub fn start_if_no_active(
         &self,
         action: &str,

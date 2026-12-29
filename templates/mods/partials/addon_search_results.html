@@ -20,7 +20,7 @@
                 <form method="post" action="/quma/mods/{{ parent_mod_db_id }}/install-addon" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="addon_id" value="{{ result.id }}">
-                    <button type="submit" class="btn btn-sm btn-success">Install</button>
+                    <button type="submit" class="btn btn-sm btn-success">Stage install</button>
                 </form>
             </td>
         </tr>

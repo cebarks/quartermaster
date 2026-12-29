@@ -75,4 +75,10 @@ Current responses group dependency arrays by the requested pair, for example:
 {"success":true,"data":{"2357:2.4.2":[]}}
 ```
 
-Quartermaster flattens these groups while preserving each node's nested dependency tree, and still accepts the legacy flat-array response. A live SAIN 4.5.1 request with `spt_version=4.1.6` returned Waypoints and BigBrain dependency nodes; the compatible-version object may omit its SPT constraint.
+Quartermaster retains the exact requested `id:version` association for grouped mod queries; missing, unexpected or ambiguous groups are errors, not empty dependency trees. The single-root compatibility helper flattens only after association is validated. Add-on queries select their exact requested groups and reject omitted groups. Legacy flat arrays are accepted only for one queried target, where ownership is unambiguous. Traversal preserves nested prerequisites even through already-installed intermediates, and selected version labels must match the resolved version records.
+
+A live SAIN 4.5.1 request with `spt_version=4.1.6` returned Waypoints and BigBrain dependency nodes; the compatible-version object may omit its SPT constraint.
+
+## Offered update targets
+
+The recommended version in `GET /mods/updates` is not interchangeable with the greatest ID in the compatible-version listing. Offered web actions retain that recommendation's ID/label and revalidate the selected root and target before preparation. Bulk consumers intersect responses with their eligible installed roots, deduplicate identical recommendations, reject conflicting recommendations, and use local identity/name rather than treating returned entries as authorization to stage extra roots.

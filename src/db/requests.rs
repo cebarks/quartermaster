@@ -73,6 +73,10 @@ pub struct ModRequest {
     pub resolve_comment: Option<String>,
     pub created_at: String,
     pub forge_cached_at: String,
+    pub target_version_id: Option<i64>,
+    pub target_version: Option<String>,
+    pub stage_failed: bool,
+    pub stage_failure_kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +100,7 @@ pub struct ModRequestView {
     pub comment_count: i64,
     pub current_user_vote: Option<bool>,
     pub resolver_username: Option<String>,
+    pub outcome_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +147,8 @@ impl Database {
                 COALESCE(SUM(CASE WHEN v.upvote = 0 THEN 1 ELSE 0 END), 0) AS downvote_count,
                 COALESCE(SUM(CASE WHEN v.comment IS NOT NULL AND v.comment != '' THEN 1 ELSE 0 END), 0) AS comment_count,
                 cv.upvote AS current_user_vote,
-                ru.username AS resolver_username
+                ru.username AS resolver_username,
+                r.target_version_id, r.target_version, r.stage_failed, r.stage_failure_kind
             FROM mod_requests r
             JOIN users u ON r.user_id = u.id
             LEFT JOIN mod_request_votes v ON r.id = v.request_id
@@ -181,7 +187,32 @@ impl Database {
             stmt.query_map(params![current_user_id], row_to_request_view)?
         };
 
-        rows.collect()
+        let mut views = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for view in &mut views {
+            view.outcome_label = self.request_outcome_label(&view.request)?;
+        }
+        Ok(views)
+    }
+
+    /// Bounded own-account summary; reuse the request projection without exposing batch data.
+    pub fn recent_own_request_progress(
+        &self,
+        user_id: i64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM mod_requests WHERE user_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 5",
+        )?;
+        let ids = stmt
+            .query_map([user_id], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut progress = Vec::new();
+        for id in ids {
+            if let Some(request) = self.get_mod_request(id)? {
+                let outcome = self.request_outcome_label(&request)?;
+                progress.push((request.mod_name, outcome));
+            }
+        }
+        Ok(progress)
     }
 
     pub fn get_mod_request(&self, id: i64) -> rusqlite::Result<Option<ModRequest>> {
@@ -189,7 +220,7 @@ impl Database {
             .query_row(
                 "SELECT id, user_id, forge_mod_id, mod_name, mod_slug, mod_description,
                         fika_compatible, reason, status, resolved_by, resolved_at,
-                        resolve_comment, created_at, forge_cached_at
+                        resolve_comment, created_at, forge_cached_at, target_version_id, target_version, stage_failed, stage_failure_kind
                  FROM mod_requests WHERE id = ?1",
                 params![id],
                 row_to_request,
@@ -200,7 +231,8 @@ impl Database {
     pub fn has_active_request_for_mod(&self, forge_mod_id: i64) -> rusqlite::Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM mod_requests WHERE forge_mod_id = ?1
-             AND status IN ('pending', 'approved', 'queued', 'installed')",
+             AND (status IN ('pending', 'approved', 'queued') OR (status='installed'
+                 AND EXISTS (SELECT 1 FROM installed_mods m WHERE m.forge_mod_id=mod_requests.forge_mod_id)))",
             params![forge_mod_id],
             |row| row.get(0),
         )?;
@@ -221,10 +253,15 @@ impl Database {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
 
-        // Read old status for audit log (inside transaction for consistency)
-        let old_status: Option<String> = tx
+        // Also usable inside the admission/finalization writer transaction.
+        let old_status: Option<String> = self
+            .conn
             .query_row(
                 &format!(
                     "SELECT status FROM mod_requests WHERE id = ?1 AND status IN ({placeholders})"
@@ -238,66 +275,174 @@ impl Database {
             .optional()?;
 
         let Some(old_status) = old_status else {
-            tx.commit()?;
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
             return Ok(false);
         };
 
-        tx.execute(
-            "UPDATE mod_requests SET status = ?1 WHERE id = ?2",
-            params![new_status.as_str(), request_id],
+        let changed = self.conn.execute(
+            "UPDATE mod_requests SET status = ?1 WHERE id = ?2 AND status = ?3",
+            params![new_status.as_str(), request_id, old_status],
         )?;
-        tx.execute(
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if new_status == RequestStatus::Pending {
+            self.conn.execute("UPDATE mod_requests SET resolved_by=NULL,resolved_at=NULL,resolve_comment=NULL WHERE id=?1", [request_id])?;
+        }
+        self.conn.execute(
             "INSERT INTO request_status_log (request_id, from_status, to_status, changed_by, comment)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![request_id, old_status, new_status.as_str(), changed_by, comment],
         )?;
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(true)
     }
 
-    pub fn transition_request_by_forge_mod_id(
+    /// Per-request projection: never includes batch names, paths, digests or raw errors.
+    fn request_outcome_label(&self, request: &ModRequest) -> rusqlite::Result<String> {
+        if request.stage_failed && matches!(request.status.as_str(), "pending" | "approved") {
+            return Ok(match request.stage_failure_kind.as_deref() {
+                Some("installed_mismatch") => "Not staged · another version is installed; an explicit update is required",
+                Some("fetch") => "Staging failed · could not fetch a compatible target; retry later",
+                Some("prepare") => "Staging failed · could not fetch or verify the target; retry staging",
+                Some("conflict") => "Not staged · conflicting work or a changed request; ask a queue manager to review before retrying",
+                _ => "Staging failed · retry needed",
+            }.to_owned());
+        }
+        Ok(match request.status.as_str() {
+            "pending" => "Pending · needs review",
+            "approved" => "Approved · awaiting staging",
+            "rejected" => "Rejected",
+            "installed" => {
+                let installed = self.get_mod_by_forge_id(request.forge_mod_id)?;
+                match installed {
+                    None => "Previously fulfilled · no longer installed",
+                    Some(_) if request.target_version_id.is_none() => "Previously fulfilled · original version unknown",
+                    Some(m) if m.forge_version_id == request.target_version_id
+                        && request.target_version.as_deref().is_none_or(|pin| pin == m.version) => "Installed",
+                    Some(_) => "Previously fulfilled · a different version is installed",
+                }
+            }
+            "queued" => {
+                let claim: Option<String> = self.conn.query_row(
+                    "SELECT c.status FROM request_queue_links l JOIN queue_claims c ON c.row_id=l.operation_id WHERE l.request_id=?1 ORDER BY c.attempt_id DESC LIMIT 1",
+                    [request.id], |r| r.get(0)).optional()?;
+                match claim.as_deref() {
+                    Some("claimed" | "started") => "Applying",
+                    Some("uncertain") => "Installation needs reconciliation",
+                    Some("failed" | "blocked") => "Installation failed · retry needed",
+                    _ => {
+                        let linked: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM request_queue_links WHERE request_id=?1 AND operation_id IS NOT NULL)", [request.id], |r| r.get(0))?;
+                        if linked { "Approved · awaiting installation" } else { "Staging state unknown · needs review" }
+                    },
+                }
+            }
+            _ => "Needs review",
+        }.to_owned())
+    }
+
+    pub fn linked_request_ids(&self, operation: i64) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id FROM request_queue_links WHERE operation_id=?1 ORDER BY request_id",
+        )?;
+        let rows = stmt.query_map([operation], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Check every current recipient before claiming work or publishing success.
+    pub(crate) fn linked_requests_match_target(
         &self,
-        forge_mod_id: i64,
-        from_statuses: &[RequestStatus],
-        new_status: RequestStatus,
-        changed_by: Option<i64>,
-        comment: Option<&str>,
-    ) -> rusqlite::Result<usize> {
-        let from_strs: Vec<&str> = from_statuses.iter().map(|s| s.as_str()).collect();
+        operation: i64,
+        forge_id: Option<i64>,
+        version: Option<i64>,
+        version_text: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        for id in self.linked_request_ids(operation)? {
+            let Some(request) = self.get_mod_request(id)? else {
+                return Ok(false);
+            };
+            if Some(request.forge_mod_id) != forge_id
+                || version.is_none()
+                || version_text.is_none()
+                || request.target_version_id != version
+                || request
+                    .target_version
+                    .as_deref()
+                    .is_some_and(|text| Some(text) != version_text)
+                || !matches!(request.status.as_str(), "queued" | "approved")
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 
-        let ids: Vec<(i64, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, status FROM mod_requests WHERE forge_mod_id = ?1")?;
-            let rows = stmt.query_map(params![forge_mod_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+    /// Caller owns the target/edge completion transaction. Only recipients of
+    /// this operation with the full proven target may be fulfilled.
+    pub(crate) fn fulfill_linked_requests(
+        &self,
+        operation: i64,
+        forge_id: i64,
+        version: i64,
+        version_text: &str,
+    ) -> rusqlite::Result<()> {
+        if !self.linked_requests_match_target(
+            operation,
+            Some(forge_id),
+            Some(version),
+            Some(version_text),
+        )? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        for id in self.linked_request_ids(operation)? {
+            if !self.transition_request_status(
+                id,
+                &[RequestStatus::Queued, RequestStatus::Approved],
+                RequestStatus::Installed,
+                None,
+                Some("Requested target installed"),
+            )? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct/automatic installs may fulfill explicitly pinned, unlinked approvals.
+    /// An old unversioned approval is not evidence for an arbitrary current target.
+    pub fn fulfill_unlinked_requests(
+        &self,
+        forge_id: i64,
+        version: Option<i64>,
+        version_text: &str,
+    ) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM mod_requests r WHERE forge_mod_id=?1 AND target_version_id=?2 AND (target_version IS NULL OR target_version=?3) AND status='approved' AND NOT EXISTS (SELECT 1 FROM request_queue_links l WHERE l.request_id=r.id)")?;
+            let rows = stmt.query_map(params![forge_id, version, version_text], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
         };
-
-        let matching: Vec<_> = ids
-            .iter()
-            .filter(|(_, status)| from_strs.contains(&status.as_str()))
-            .collect();
-
-        if matching.is_empty() {
-            return Ok(0);
-        }
-
-        let tx = self.conn.unchecked_transaction()?;
-        for (id, current_status) in &matching {
-            tx.execute(
-                "UPDATE mod_requests SET status = ?1 WHERE id = ?2",
-                params![new_status.as_str(), id],
-            )?;
-            tx.execute(
-                "INSERT INTO request_status_log (request_id, from_status, to_status, changed_by, comment)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, current_status, new_status.as_str(), changed_by, comment],
+        for id in ids {
+            self.transition_request_status(
+                id,
+                &[RequestStatus::Approved],
+                RequestStatus::Installed,
+                None,
+                Some("Requested target installed"),
             )?;
         }
-        tx.commit()?;
-        Ok(matching.len())
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     pub fn get_request_status_log(
@@ -334,11 +479,13 @@ impl Database {
         comment: Option<&str>,
     ) -> rusqlite::Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE mod_requests SET resolved_by = ?1, resolved_at = ?2, resolve_comment = ?3
-             WHERE id = ?4 AND resolved_by IS NULL",
+        let changed = self.conn.execute(
+            "UPDATE mod_requests SET resolved_by = ?1, resolved_at = ?2, resolve_comment = ?3 WHERE id = ?4",
             params![resolved_by, now, comment, request_id],
         )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -449,6 +596,10 @@ fn row_to_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModRequest> {
         resolve_comment: row.get(11)?,
         created_at: row.get(12)?,
         forge_cached_at: row.get(13)?,
+        target_version_id: row.get(14)?,
+        target_version: row.get(15)?,
+        stage_failed: row.get(16)?,
+        stage_failure_kind: row.get(17)?,
     })
 }
 
@@ -468,6 +619,10 @@ fn row_to_request_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModRequestVi
         resolve_comment: row.get(11)?,
         created_at: row.get(12)?,
         forge_cached_at: row.get(13)?,
+        target_version_id: row.get(20)?,
+        target_version: row.get(21)?,
+        stage_failed: row.get(22)?,
+        stage_failure_kind: row.get(23)?,
     };
     let upvote_count: i64 = row.get(15)?;
     let downvote_count: i64 = row.get(16)?;
@@ -480,5 +635,6 @@ fn row_to_request_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModRequestVi
         comment_count: row.get(17)?,
         current_user_vote: row.get::<_, Option<i32>>(18)?.map(|v| v != 0),
         resolver_username: row.get(19)?,
+        outcome_label: String::new(),
     })
 }

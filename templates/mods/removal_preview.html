@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% import "partials/nav.html" as nav %}
+{% block title %}Review removal — Quartermaster{% endblock %}
+{% block head %}<link rel="stylesheet" href="/quma/assets/workbench-controls.css">{% endblock %}
+{% block nav %}{% call nav::nav("mods", user, csrf_token, nav) %}{% endcall %}{% endblock %}
+{% block content %}
+<h1>Review full removal</h1>
+<p>Confirm the entire affected set below, in dependent-first order. This only stages the removal; no files or installed state change until a queue manager explicitly reviews and applies it while the managed server is verified stopped.</p>
+<ol aria-label="Full removal impact">
+{% for target in preview.targets %}
+<li data-removal-name="{{ target.name }}"><strong>{{ target.name }}</strong> — {{ target.state.version }} ({{ target.identity.kind() }}, installed ID {{ target.identity.id() }})</li>
+{% endfor %}
+</ol>
+<form method="post" action="{{ action }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="digest" value="{{ preview.digest }}">
+<button type="submit" class="btn btn-danger">Confirm entire set · Stage removal</button>
+<a href="/quma/mods" class="btn">Cancel</a>
+</form>
+{% endblock %}

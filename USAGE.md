@@ -218,6 +218,20 @@ quma restore -f <backup-id>   # skip confirmation
 
 Full profile backups and profile reads use the visible runtime/mod/base union even when the server overlay is unmounted, preserving overrides, whiteouts, and opaque-directory semantics. Reads do not mount the server or materialize a copy of every profile. Symlinked profile directories (including symlinked ancestors inside an installation layer) are rejected explicitly rather than risking a partial backup; confined individual profile-file aliases remain readable. Profile writes use the writable merged view or runtime upper, rather than the immutable base, with relative and mount-table-escaped installation paths supported. Profile restoration uses a scoped writable profile directory: escaping destination aliases are rejected without overwriting their targets, while leaf aliases confined to that directory are retained. Registration discovery and raid-start snapshots use the same layered profile reader.
 
+### Restore recovery
+
+Restore prepares the replacement files and a private copy of each affected original before publishing changes. If publication or the database transaction fails and rollback can be verified, Quartermaster puts the original files back and removes files and directories newly created by the attempt. The SPT server must already be stopped and any runtime mount removed before Restore.
+
+Restore also reserves the headless source-publication intent before changing live files. After a successful Restore database commit, it retires the Restore recovery marker and seals the publication. If that last seal fails, the Restore has **committed**: do not retry it as though files were rolled back. The unresolved publication blocks further managed activity; keep the server stopped and use the evidence-preserving publication verification/reconciliation procedure in [headless generation guidance](docs/headless-immutable-generations.md). A known failed Restore that successfully reverses its files can seal the verified original state instead. Neither case bypasses an unresolved Restore recovery marker.
+
+If Restore was interrupted or its outcome could not be verified, leave `.quma-restore-recovery.json` and the `.quma-restore-files-*` workspaces it lists intact. Quartermaster refuses guarded installation changes (including Apply, Restore, SPT updates, and layout migration) and its managed SPT starts while the recovery record exists, even if it is unreadable. An explicit server Stop remains available and skips preparation or queue drain. Startup does not resume or undo Restore automatically. Keep external writers and direct Podman starts offline as well; they do not honor this hold.
+
+1. Stop the managed SPT server and shut down Quartermaster and other installation writers before recovery. Preserve a private copy of the entire affected installation, including the database and any WAL, the recovery record, and every listed workspace.
+2. Compare the committed database records with the file inventory in the recovery record. Paths in that inventory are relative to the installation root. When reverting to the pre-Restore database state, restore the corresponding original file (the displaced original inode if intact, otherwise the saved original copy), and remove files listed as originally absent. An originally absent directory should only be removed when empty. If the database committed, verify the whole restored state against the replacement digests and records instead. Do not guess based on the existence of a file or the backup timestamp alone.
+3. Archive the record and workspaces out of the installation only after you have verified a matching database and filesystem state. If the inventory is incomplete, the database outcome is unclear, or files can't be matched, keep the installation offline and recover a matched offline backup instead. Restart with matching CLI and daemon versions after reconciliation, then obtain fresh review before applying queued changes.
+
+The recovery record protects one Restore attempt; it is not a full database/WAL snapshot or a replacement for the [upgrade rollback checklist](README.md#upgrade-recovery-and-rollback-checklist).
+
 ## Migration
 
 Migrate from the legacy flat directory layout to the new structured layout:
@@ -241,9 +255,9 @@ quma serve --bind 127.0.0.1    # bind to localhost only
 
 The web UI provides:
 
-- **Dashboard** — server status, mod list, update notifications
-- **Mod management** — install, update, remove, enable/disable mods via browser
-- **Mod requests** — players request mods, admins review with a voting system
+- **Overview** — role-aware runtime status, own progress and links to permitted work
+- **Mods** — Installed opens directly to the library; **Discover & stage** opens the install form for authorized installers. Search results and version choices are keyboard-operable; the form shows whether the target is pinned or uses the latest compatible release. In manager-only **Staged Changes**, review installed → target, blockers, prerequisites and removal order before applying a scope to a stopped managed server. Expand **Technical details** for source and artifact information. If Apply is refused, follow **Review staged changes** and check the current scope and recent outcomes before confirming again. Changing a Request search clears the selected mod, but keeps the rationale for the next explicit choice.
+- **Mod requests** — players request and vote; **Approve & stage** requires both `requests.resolve` and `mods.install`, without immediately installing. Legacy approvals appear under **Needs staging**, queued requests under **Awaiting installation**, and rejected or fulfilled requests under **History**.
 - **Player profiles** — quest, trader, and hideout progress, stash viewer
 - **Raid statistics** — per-raid stats with leaderboard
 - **Server controls** — start/stop/restart the SPT container
@@ -251,7 +265,12 @@ The web UI provides:
 - **SVM configuration** — browse and edit Server Value Modifier settings
 - **Convoy** — built-in client mod syncing (replaces NarcoNet/modsync)
 - **Log viewer** — real-time log streaming via SSE
-- **Admin tools** — user management, invite codes, server settings, notes
+- **Users & invites** — accounts, roles and invites (`users.manage`); Fika Give Items separately requires `items.give`
+- **Settings** — Quartermaster configuration (`settings.manage`), separate from the `server.logs`-gated log stream
+
+Management links are grouped into Server, Configuration, Users & invites and Settings, with the same authorized destinations in section-local navigation. Single-capability operators retain useful direct URLs. Mod config readers and SVM readers do not need administrative edit permissions. Optional integrations are shown only when available; configured Headless pages require `settings.manage`, while headless actions retain `headless.manage`. Public join/setup/bootstrap and game/proxy routes are unchanged.
+
+Backup Restore is a separate confirmed action, not a library staging shortcut. Convoy Rehash updates hash/size and publication records, not deployed bytes or versions. Changing a watched installed target requires fresh queue review. See the [Workbench permission map](README.md#role-aware-workbench-destinations) and [coordinated upgrade/recovery/rollback checklist](README.md#upgrade-recovery-and-rollback-checklist) before running a new binary against an existing installation. A binary downgrade alone cannot restore a migrated database.
 
 ### Authentication
 
@@ -295,8 +314,8 @@ on_exit = "nothing"            # nothing | stop | remove — what to do with the
 container_stop_timeout = 10    # seconds to wait for container stop (default)
 
 # Mod operations
-queue_changes = true           # queue changes while server is running (default)
-auto_drain_on_lifecycle = false # auto-apply queue on server stop
+queue_changes = true           # CLI queue admission while running; web changes always stage
+auto_drain_on_lifecycle = false # eligible CLI automatic work only; never protected web/legacy rows
 update_check_interval = 300    # seconds between update checks (default: 5 min)
 update_disabled_mods = false   # include disabled mods in update checks (default: false)
 forge_cache_ttl = 86400        # Forge response cache TTL in seconds (default: 24h)

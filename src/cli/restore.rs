@@ -46,6 +46,7 @@ pub async fn run(
         return Ok(());
     }
 
+    // Preparation rechecks stopped state under the already-held transition guard.
     let guard = crate::server_transition::acquire(&ctx.dirs).await?;
     let prepared = crate::server_transition::prepare_update(
         guard,

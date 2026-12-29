@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/queue_inspection.rs"]
+mod queue_inspection;
 use spt_quartermaster::{config::Config, db::Database, dirs::QumaDirs, ops};
 use std::io::{Read, Write};
 use std::sync::{
@@ -716,7 +718,7 @@ async fn queued_context() -> (
     let dirs = QumaDirs::from_legacy(root.path().into());
     std::fs::create_dir_all(root.path().join("SPT")).unwrap();
     std::fs::write(root.path().join("SPT/SPT.Server.exe"), b"").unwrap();
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open(&dirs.db_path()).unwrap();
     let old = archive(b"old");
     let config = Config {
         server_port: Some(1),
@@ -740,6 +742,8 @@ async fn queued_context() -> (
     .unwrap();
     let new = archive(b"new");
     db.insert_pending_op(&InsertPendingOp {
+        origin: "cli",
+        review_policy: spt_quartermaster::db::queue_review::ReviewPolicy::CliAutomatic,
         action: QueueAction::Update,
         forge_mod_id: Some(100),
         forge_version_id: Some(201),
@@ -775,7 +779,7 @@ async fn restart_drain_reuses_transition_without_deadlock() {
     let guard = TransitionGuard::try_acquire(&ctx.dirs).unwrap();
     let applied = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        apply::drain_all_under_transition(&ctx, guard.clone()),
+        apply::drain_automatic_under_transition(&ctx, guard.clone()),
     )
     .await
     .unwrap()
@@ -916,7 +920,7 @@ async fn cli_forge_update_rejects_owner_drift_during_archive_download() {
 async fn runtime_update_missing_queue_archive_is_not_consumed() {
     let (_root, archive, ctx) = queued_context().await;
     std::fs::remove_file(archive.path()).unwrap();
-    let result = spt_quartermaster::cli::apply::drain_all(&ctx).await;
+    let result = spt_quartermaster::cli::apply::drain_automatic(&ctx).await;
     assert!(
         result.is_err(),
         "an invalid queued update must not report success"
@@ -932,7 +936,7 @@ async fn runtime_update_missing_queue_archive_is_not_consumed() {
 async fn runtime_update_failed_queue_preparation_retains_archive_and_metadata() {
     let (_root, archive, mut ctx) = queued_context().await;
     ctx.config.server_container = Some("unavailable".into());
-    assert!(spt_quartermaster::cli::apply::drain_all(&ctx)
+    assert!(spt_quartermaster::cli::apply::drain_automatic(&ctx)
         .await
         .is_err());
     assert!(archive.path().exists());
@@ -963,6 +967,9 @@ async fn dependency_update_app(
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let parent_link = format!("{}/parent.zip", server.uri());
+    for id in [100, 101] {
+        Mock::given(method("GET")).and(path(format!("/mod/{id}"))).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{"id":id,"name":if id==100 {"TestMod"} else {"Dep"},"slug":format!("mod-{id}")}}))).mount(&server).await;
+    }
     Mock::given(method("GET")).and(path("/mods/updates"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {
             "spt_version":"3.10.0", "blocked_updates":[], "up_to_date":[], "incompatible_with_spt":[],
@@ -1017,12 +1024,15 @@ async fn dependency_update_app(
         .mount(&server)
         .await;
     let parent = archive(b"new");
-    let parent_bytes = std::fs::read(parent.path()).unwrap();
+    let parent_bytes = if fail_parent {
+        b"invalid reviewed parent archive".to_vec()
+    } else {
+        std::fs::read(parent.path()).unwrap()
+    };
     let db_witness = Arc::new(parking_lot::Mutex::new(
         None::<Arc<parking_lot::Mutex<spt_quartermaster::db::Database>>>,
     ));
     let observed_db = db_witness.clone();
-    let response = if fail_parent { 500 } else { 200 };
     Mock::given(method("GET"))
         .and(path("/parent.zip"))
         .respond_with(move |_: &wiremock::Request| {
@@ -1033,13 +1043,14 @@ async fn dependency_update_app(
                 db.update_mod(installed.id, 999, "changed-during-download")
                     .unwrap();
             }
-            ResponseTemplate::new(response).set_body_bytes(parent_bytes.clone())
+            ResponseTemplate::new(200).set_body_bytes(parent_bytes.clone())
         })
         .mount(&server)
         .await;
     let app = common::TestAppBuilder::new()
         .with_user("admin", "pass", "admin")
         .with_mod(100, "TestMod", "1")
+        .with_managed_container("stopped")
         .with_mock_server(server)
         .build()
         .await;
@@ -1058,164 +1069,278 @@ async fn run_web_update(app: &mut common::TestApp) -> String {
     app.login_as("admin", "pass").await;
     let id = app.db.lock().get_mod_by_forge_id(100).unwrap().unwrap().id;
     let csrf = app.csrf_token_from(&format!("/quma/mods/{id}")).await;
-    let mut events = app.app_state.events.subscribe();
-    let resp = app
+    let response = app
         .post_form(
             &format!("/quma/mods/{id}/update"),
             &format!("csrf_token={csrf}"),
         )
         .await;
-    if resp.status() != actix_web::http::StatusCode::SEE_OTHER {
-        let status = resp.status();
-        let body = actix_web::test::read_body(resp).await;
-        panic!(
-            "update admission {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(task) = app.app_state.tasks.task_views().first() {
-                if !task.is_running {
-                    return task.message.clone();
-                }
-            }
-            events.recv().await.unwrap();
-        }
-    })
-    .await
-    .unwrap()
-}
 
-#[actix_web::test]
-async fn runtime_update_bulk_reports_completed_and_failed_items() {
-    let mut app = dependency_update_app(false, true, false).await;
-    app.db
-        .lock()
-        .insert_mod(
-            Some(102),
-            Some(400),
-            "FailMod",
-            None,
-            "1",
-            "forge",
-            None,
-            None,
-        )
-        .unwrap();
-    app.login_as("admin", "pass").await;
-    let csrf = app.csrf_token_from("/quma/mods").await;
-    let mut events = app.app_state.events.subscribe();
-    let response = app
-        .post_form("/quma/mods/update-all", &format!("csrf_token={csrf}"))
-        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::SEE_OTHER);
-    let message = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(task) = app.app_state.tasks.task_views().first() {
-                if !task.is_running {
-                    return task.message.clone();
-                }
-            }
-            events.recv().await.unwrap();
-        }
-    })
-    .await
+    let response = app.get("/quma/mods").await;
+    let bytes = actix_web::test::read_body(response).await;
+    let html = String::from_utf8_lossy(&bytes);
+    html.split('<')
+        .filter_map(|part| part.split_once('>').map(|(_, text)| text))
+        .find(|text| text.contains("TestMod:"))
+        .unwrap_or("missing staging feedback")
+        .to_owned()
+}
+
+async fn reviewed_apply(app: &mut common::TestApp) -> actix_web::http::StatusCode {
+    let csrf = app.csrf_token_from("/quma/mods").await;
+    let batch = spt_quartermaster::queue::review::review(
+        &app.db.lock(),
+        spt_quartermaster::queue::review::ReviewScope::Protected,
+    )
     .unwrap();
-    assert!(message.contains("1/2"), "{message}");
-    assert_eq!(
-        app.db
-            .lock()
-            .get_mod_by_forge_id(100)
-            .unwrap()
-            .unwrap()
-            .version,
-        "2"
-    );
-    assert_eq!(
-        app.db
-            .lock()
-            .get_mod_by_forge_id(102)
-            .unwrap()
-            .unwrap()
-            .version,
-        "1"
-    );
-    assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
-    assert_eq!(
-        std::fs::read(
-            app.dirs()
-                .mod_overlay()
-                .join("SPT/user/mods/TestMod/package.json")
-        )
-        .unwrap(),
-        b"new"
+    app.post_form(
+        "/quma/queue/apply",
+        &format!("csrf_token={csrf}&scope=protected&digest={}", batch.digest),
+    )
+    .await
+    .status()
+}
+
+#[test]
+fn runtime_update_bulk_reports_completed_and_failed_items() {
+    queue_inspection::inspected(
+        "runtime_update_bulk_reports_completed_and_failed_items",
+        || {
+            actix_web::rt::System::new().block_on(async {
+                let mut app = dependency_update_app(false, true, false).await;
+                app.db
+                    .lock()
+                    .insert_mod(
+                        Some(102),
+                        Some(400),
+                        "FailMod",
+                        None,
+                        "1",
+                        "forge",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                app.login_as("admin", "pass").await;
+                let csrf = app.csrf_token_from("/quma/mods").await;
+                let response = app
+                    .post_form("/quma/mods/update-all", &format!("csrf_token={csrf}"))
+                    .await;
+                assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+                let bytes = actix_web::test::read_body(response).await;
+                let html = String::from_utf8_lossy(&bytes);
+                assert!(html.contains("TestMod: staged"));
+                assert!(html.contains("FailMod: failed"));
+                assert_eq!(
+                    app.db
+                        .lock()
+                        .get_mod_by_forge_id(100)
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    "1"
+                );
+                assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+                assert_eq!(
+                    reviewed_apply(&mut app).await,
+                    actix_web::http::StatusCode::SEE_OTHER
+                );
+                assert_eq!(
+                    app.db
+                        .lock()
+                        .get_mod_by_forge_id(100)
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    "2"
+                );
+                assert_eq!(
+                    app.db
+                        .lock()
+                        .get_mod_by_forge_id(102)
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    "1"
+                );
+                assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
+                assert_eq!(
+                    std::fs::read(
+                        app.dirs()
+                            .mod_overlay()
+                            .join("SPT/user/mods/TestMod/package.json")
+                    )
+                    .unwrap(),
+                    b"new"
+                );
+            });
+        },
     );
 }
 
-#[actix_web::test]
-async fn failed_preparation_installs_no_dependencies() {
-    let mut app = dependency_update_app(false, true, false).await;
-    app.app_state.config.write().server_container = Some("unavailable-test-container".into());
-    let message = run_web_update(&mut app).await;
-    assert!(message.contains("Podman socket"), "{message}");
-    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
-    assert!(!app.dirs().mod_overlay().join("SPT/user/mods/Dep").exists());
-    assert_eq!(
-        app.db
-            .lock()
-            .get_mod_by_forge_id(100)
-            .unwrap()
-            .unwrap()
-            .version,
-        "1"
-    );
-    assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
+#[test]
+fn failed_preparation_installs_no_dependencies() {
+    queue_inspection::inspected("failed_preparation_installs_no_dependencies", || {
+        actix_web::rt::System::new().block_on(async {
+            let mut app = dependency_update_app(false, true, false).await;
+            app.app_state.config.write().server_container = Some("failed".into());
+            assert!(run_web_update(&mut app).await.contains("staged"));
+            assert_eq!(
+                reviewed_apply(&mut app).await,
+                actix_web::http::StatusCode::CONFLICT
+            );
+            assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+            assert!(!app.dirs().mod_overlay().join("SPT/user/mods/Dep").exists());
+            assert_eq!(
+                app.db
+                    .lock()
+                    .get_mod_by_forge_id(100)
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "1"
+            );
+            assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 2);
+            assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
+        });
+    });
 }
 
 #[actix_web::test]
 async fn dependency_install_prepares_before_first_write() {
-    let mut app = dependency_update_app(false, false, false).await;
+    let mut app = dependency_update_app(false, true, false).await;
+    assert!(run_web_update(&mut app).await.contains("staged"));
+
     let guard =
         spt_quartermaster::server_transition::TransitionGuard::try_acquire(app.dirs()).unwrap();
-    let message = run_web_update(&mut app).await;
-    assert!(message.contains("busy"), "{message}");
+    assert_eq!(
+        reviewed_apply(&mut app).await,
+        actix_web::http::StatusCode::CONFLICT
+    );
     assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+    assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 2);
     drop(guard);
 }
 
-#[actix_web::test]
-async fn runtime_update_dependency_success_survives_later_parent_failure() {
-    let mut app = dependency_update_app(true, true, false).await;
-    let message = run_web_update(&mut app).await;
-    assert!(message.contains("retained"), "{message}");
-    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_some());
-    assert_eq!(
-        std::fs::read(
-            app.dirs()
-                .mod_overlay()
-                .join("SPT/user/mods/Dep/package.json")
-        )
-        .unwrap(),
-        b"dependency"
+#[test]
+fn runtime_update_dependency_success_survives_later_parent_failure() {
+    queue_inspection::inspected(
+        "runtime_update_dependency_success_survives_later_parent_failure",
+        || {
+            actix_web::rt::System::new().block_on(async {
+                let mut app = dependency_update_app(true, true, false).await;
+                assert!(run_web_update(&mut app).await.contains("staged"));
+                assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+                assert_eq!(
+                    reviewed_apply(&mut app).await,
+                    actix_web::http::StatusCode::SEE_OTHER
+                );
+                assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_some());
+                assert_eq!(
+                    std::fs::read(
+                        app.dirs()
+                            .mod_overlay()
+                            .join("SPT/user/mods/Dep/package.json")
+                    )
+                    .unwrap(),
+                    b"dependency"
+                );
+                assert_eq!(
+                    app.db
+                        .lock()
+                        .get_mod_by_forge_id(100)
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    "1"
+                );
+                assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 1);
+            });
+        },
     );
-    assert_eq!(
-        app.db
-            .lock()
-            .get_mod_by_forge_id(100)
-            .unwrap()
-            .unwrap()
-            .version,
-        "1"
-    );
+}
+
+#[test]
+fn start_is_excluded_through_dependency_install() {
+    queue_inspection::inspected("start_is_excluded_through_dependency_install", || {
+        actix_web::rt::System::new().block_on(async {
+            let mut app = dependency_update_app(false, true, false).await;
+            assert!(run_web_update(&mut app).await.contains("staged"));
+            let csrf = app.csrf_token_from("/quma/mods").await;
+            let batch = spt_quartermaster::queue::review::review(
+                &app.db.lock(),
+                spt_quartermaster::queue::review::ReviewScope::Protected,
+            )
+            .unwrap();
+            let state = app.app_state.clone();
+            let inspection_log =
+                std::path::PathBuf::from(std::env::var_os("QUMA_OPERATOR_REQUEST_LOG").unwrap());
+            let previous_size = std::fs::metadata(&inspection_log).map_or(0, |m| m.len());
+            let (ready, held) = std::sync::mpsc::channel();
+            let witness = std::thread::spawn(move || {
+                let _svm = state.svm.write();
+                ready.send(()).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if std::fs::metadata(&inspection_log).is_ok_and(|m| m.len() > previous_size) {
+                        return spt_quartermaster::server_transition::TransitionGuard::try_acquire(
+                            &state.dirs,
+                        )
+                        .is_err();
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            });
+            held.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let response = app
+                .post_form(
+                    "/quma/queue/apply",
+                    &format!("csrf_token={csrf}&scope=protected&digest={}", batch.digest),
+                )
+                .await;
+            assert!(
+                witness.join().unwrap(),
+                "Apply must own transition exclusion before acquiring SVM for writes"
+            );
+            assert_eq!(response.status(), actix_web::http::StatusCode::SEE_OTHER);
+            assert!(app.app_state.svm.try_write().is_some());
+            assert_eq!(
+                app.db
+                    .lock()
+                    .get_mod_by_forge_id(100)
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "2"
+            );
+            assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_some());
+            assert_eq!(
+                std::fs::read(
+                    app.dirs()
+                        .mod_overlay()
+                        .join("SPT/user/mods/TestMod/package.json")
+                )
+                .unwrap(),
+                b"new"
+            );
+        });
+    });
 }
 
 #[actix_web::test]
 async fn stale_parent_during_download_refuses_dependency_and_parent_effects() {
     let mut app = dependency_update_app(false, true, true).await;
     let message = run_web_update(&mut app).await;
-    assert!(message.contains("stale update"), "{message}");
-    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_none());
+    assert!(
+        message.contains(
+            "TestMod: failed to stage update: installed update target changed during preparation"
+        ),
+        "{message}"
+    );
+    assert!(app.db.lock().list_pending_ops().unwrap().is_empty());
     assert!(app.db.lock().list_pending_updates().unwrap().is_empty());
     assert!(app.db.lock().list_all_backups().unwrap().is_empty());
     assert_eq!(
@@ -1241,13 +1366,41 @@ async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
+    // Only the compatible per-mod version record can supply the selected archive.
+    let offer_url = format!("{}/offer-only.zip", server.uri());
     let download_url = format!("{}/parent.zip", server.uri());
     Mock::given(method("GET"))
         .and(path("/mods/updates"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {
             "spt_version":"3.10.0", "blocked_updates":[], "up_to_date":[], "incompatible_with_spt":[],
-            "updates":[{"current_version":{"id":200,"mod_id":100,"guid":null,"name":"TestMod","slug":null,"version":"1"},"recommended_version":{"id":201,"version":"2","link":download_url},"update_reason":"new_version"}]
+            "updates":[{"current_version":{"id":1,"mod_id":100,"guid":null,"name":"TestMod","slug":null,"version":"1"},"recommended_version":{"id":201,"version":"2","link":offer_url},"update_reason":"new_version"}]
         }})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mod/100/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"data":[{"id":201,"version":"2","link":download_url}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/offer-only.zip"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mod/100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"data":{"id":100,"name":"TestMod","slug":"test-mod"}}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mods/dependencies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[]})))
         .mount(&server)
         .await;
     let new = archive(b"new");
@@ -1266,6 +1419,7 @@ async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
                 .unwrap();
             ResponseTemplate::new(200).set_body_bytes(bytes.clone())
         })
+        .expect(1)
         .mount(&server)
         .await;
     let mut app = common::TestAppBuilder::new()
@@ -1305,24 +1459,18 @@ async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
 
     app.login_as("admin", "pass").await;
     let csrf = app.csrf_token_from("/quma/mods").await;
-    let mut events = app.app_state.events.subscribe();
     let response = app
         .post_form("/quma/mods/update-all", &format!("csrf_token={csrf}"))
         .await;
-    assert_eq!(response.status(), actix_web::http::StatusCode::SEE_OTHER);
-    let message = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(task) = app.app_state.tasks.task_views().first() {
-                if !task.is_running {
-                    return task.message.clone();
-                }
-            }
-            events.recv().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert!(message.contains("All 1 updates failed"), "{message}");
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let message = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+    assert!(
+        message.contains(
+            "TestMod: failed to stage update: installed update target changed during preparation"
+        ),
+        "{message}"
+    );
+    assert!(app.db.lock().list_pending_ops().unwrap().is_empty());
     let db = app.db.lock();
     let current = db.get_mod_by_forge_id(100).unwrap().unwrap();
     assert_eq!(current.version, "changed-during-download");
@@ -1331,36 +1479,6 @@ async fn runtime_bulk_stale_owner_during_download_has_no_update_effects() {
     assert!(db.list_all_backups().unwrap().is_empty());
     drop(db);
     assert_eq!(std::fs::read(old_file).unwrap(), b"old");
-}
-
-#[actix_web::test]
-async fn start_is_excluded_through_dependency_install() {
-    let mut app = dependency_update_app(false, true, false).await;
-    let message = run_web_update(&mut app).await;
-    assert!(message.contains("successfully"), "{message}");
-    assert!(
-        app.app_state.svm.try_write().is_some(),
-        "refresh completed outside SVM write ownership"
-    );
-    assert_eq!(
-        app.db
-            .lock()
-            .get_mod_by_forge_id(100)
-            .unwrap()
-            .unwrap()
-            .version,
-        "2"
-    );
-    assert!(app.db.lock().get_mod_by_forge_id(101).unwrap().is_some());
-    assert_eq!(
-        std::fs::read(
-            app.dirs()
-                .mod_overlay()
-                .join("SPT/user/mods/TestMod/package.json")
-        )
-        .unwrap(),
-        b"new"
-    );
 }
 
 // Missing authoritative inspection must fail before backup, replacement or metadata.

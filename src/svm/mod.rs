@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub use config::SvmConfig;
 
+#[allow(dead_code)] // Public identity retained for integrations and SVM regression fixtures.
 pub const SVM_FORGE_ID: i64 = 236;
 const LOADER_FILE: &str = "Loader/loader.json";
 const PRESETS_DIR: &str = "Presets";

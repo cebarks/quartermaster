@@ -5,16 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Quartermaster{% endblock %}</title>
     <link rel="stylesheet" href="/quma/assets/style.css">
+    {% block head %}{% endblock %}
     <script src="/quma/assets/htmx.min.js"></script>
     <script src="/quma/assets/sse.js"></script>
+    <script src="/quma/assets/request-workbench.js" defer></script>
 </head>
 <body>
-    <nav>
-        <span class="brand">Quartermaster</span>
-        {% block nav %}{% endblock %}
-    </nav>
+    {% block nav %}<header class="public-header"><span class="brand">Quartermaster</span></header>{% endblock %}
     <div id="sse-source" hx-ext="sse" sse-connect="/quma/api/events">
-    <main>
+    <main id="main-content" tabindex="-1">
         {% block flash %}
         {% if let Some(flash) = flash %}
         <div class="toast toast-{{ flash.flash_type }}">{{ flash.message }}</div>

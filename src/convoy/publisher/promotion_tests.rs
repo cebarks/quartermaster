@@ -32,6 +32,7 @@ fn app_state(
     }
     web::Data::new(AppState {
         db: f.db.clone(),
+        github: crate::github::ReleaseClient::default(),
         forge: ForgeClient::with_base_url("http://127.0.0.1:1".into())
             .expect("create unused fixture Forge client"),
         config: f.config.clone(),

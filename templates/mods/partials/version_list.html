@@ -1,40 +1,40 @@
-<div class="version-list" id="install-version-list">
+{% if failed %}
+<p class="text-muted text-sm" role="status">Could not load versions.</p>
+<button type="button" class="btn btn-sm btn-outline" data-retry-versions>Retry versions</button>
+{% else %}
+<div class="version-list" id="install-version-list" role="group" aria-label="Versions to pin">
+{% if show_all && !compatibility_known %}
+    <p class="text-muted text-sm" role="status">SPT compatibility unknown. Review the declared SPT versions or retry.</p>
+    <button type="button" class="btn btn-sm btn-outline" data-retry-versions>Retry compatibility check</button>
+{% endif %}
 {% for v in &versions %}
-    <div class="version-card{% if let Some(selected_id) = selected_version_id %}{% if *selected_id == v.id %} selected{% endif %}{% endif %}{% if show_all && !compatible_ids.contains(&v.id) %} incompatible{% endif %}"
-         data-version-id="{{ v.id }}"
-         onclick="selectVersion(this, {{ v.id }})">
-        <div style="display:flex;justify-content:space-between;align-items:center">
+    <button type="button" class="version-card workbench-choice{% if show_all && compatibility_known && !compatible_ids.contains(&v.id) %} incompatible{% elif show_all && !compatibility_known %} compatibility-unknown{% endif %}"
+            data-version-id="{{ v.id }}" data-version-label="{{ v.version }}" aria-pressed="false">
+        <span class="flex-between">
             <strong>v{{ v.version }}</strong>
             <span class="text-muted text-sm">{{ v.published_at|format_date_short }}</span>
-        </div>
-        <div style="margin-top:0.25rem;display:flex;gap:0.5rem;align-items:center">
+        </span>
+        <span class="workbench-actions">
             {% if let Some(spt) = v.spt_version.as_deref() %}
             <span class="badge badge-muted">SPT {{ spt }}</span>
             {% endif %}
             {% match &v.fika_compatibility %}
                 {% when Some with (crate::forge::models::FikaCompat::Compatible) %}
-                    <span class="badge badge-success">Fika ✓</span>
+                    <span class="badge badge-success">Fika compatible</span>
                 {% when Some with (crate::forge::models::FikaCompat::Incompatible) %}
-                    <span class="badge badge-danger">Fika ✗</span>
+                    <span class="badge badge-danger">Fika incompatible</span>
                 {% when Some with (crate::forge::models::FikaCompat::Unknown) %}
-                    <span class="badge badge-muted">Fika ?</span>
+                    <span class="badge badge-muted">Fika compatibility unknown</span>
                 {% when None %}
             {% endmatch %}
-            {% if show_all && !compatible_ids.contains(&v.id) %}
+            {% if show_all && compatibility_known && !compatible_ids.contains(&v.id) %}
                 <span class="badge badge-warning">Incompatible</span>
             {% endif %}
-        </div>
-    </div>
+        </span>
+    </button>
 {% endfor %}
 {% if versions.is_empty() %}
-    <p class="text-muted text-sm">No versions available{% if !show_all %} for this SPT version{% endif %}</p>
+    <p class="text-muted text-sm" role="status">No versions available{% if !show_all %} for this SPT version. Try Show all versions{% endif %}.</p>
 {% endif %}
 </div>
-<script>
-function selectVersion(el, versionId) {
-    document.querySelectorAll('.version-card').forEach(function(c) { c.classList.remove('selected'); });
-    el.classList.add('selected');
-    var input = document.getElementById('install-version-id');
-    if (input) input.value = versionId;
-}
-</script>
+{% endif %}

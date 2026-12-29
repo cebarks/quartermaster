@@ -1,3 +1,5 @@
+mod direct;
+
 use anyhow::{bail, Context, Result};
 
 use crate::config::Config;
@@ -81,26 +83,56 @@ pub async fn run(
             forge_version_id: Option<i64>,
             mod_name: String,
             metadata: String,
-            archive_path: std::path::PathBuf,
+            archive_path: crate::queue::QueueArchive,
             source_url: String,
         }
         let mut staged: Vec<StagedCliOp> = Vec::new();
-        let mut existing_dependency_ops = Vec::new();
-        let mut downloaded: Vec<std::path::PathBuf> = Vec::new();
+        let mut downloaded: Vec<crate::queue::QueueArchive> = Vec::new();
+        let mut reused = Vec::new();
+        let pins = crate::queue::pins::capture(forge_mod.id, selected_version.id, &dep_nodes)?;
+        let main_metadata = crate::queue::pins::metadata(
+            &crate::queue::build_metadata(&selected_version.version, None),
+            forge_mod.id,
+            &pins,
+        )?;
+        let retained_root = ctx
+            .db
+            .get_pending_op_by_forge_id(forge_mod.id, crate::db::users::QueueAction::Install)?
+            .map(|op| {
+                crate::queue::stage::PreparedReuse::capture(
+                    op,
+                    selected_version.id,
+                    &selected_version.version,
+                    &main_metadata,
+                )
+            })
+            .transpose()?;
 
         let stage_result: anyhow::Result<()> = async {
-            // Download deps first
+            // The response may include the root node; it is staged once below.
+            let mut visited = std::collections::HashSet::from([forge_mod.id]);
             for dep in &to_install {
-                if ctx
-                    .db
-                    .has_pending_op(dep.mod_id, crate::db::users::QueueAction::Install)?
-                {
-                    if let Some(existing) = ctx.db.get_pending_op_by_forge_id(
-                        dep.mod_id,
-                        crate::db::users::QueueAction::Install,
-                    )? {
-                        existing_dependency_ops.push(existing);
-                    }
+                if !visited.insert(dep.mod_id) {
+                    continue;
+                }
+                if ctx.db.pending_for_policy(
+                    &format!("mod:forge:{}", dep.mod_id),
+                    crate::db::users::QueueAction::Install,
+                    crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                )? {
+                    let op = ctx
+                        .db
+                        .get_pending_op_by_forge_id(
+                            dep.mod_id,
+                            crate::db::users::QueueAction::Install,
+                        )?
+                        .context("queued dependency disappeared")?;
+                    reused.push(crate::queue::stage::PreparedReuse::capture(
+                        op,
+                        dep.version_id,
+                        &dep.version,
+                        &crate::queue::pins::metadata("{}", dep.mod_id, &pins)?,
+                    )?);
                     continue;
                 }
                 let dep_versions = ctx.forge.get_versions(dep.mod_id, None).await?;
@@ -117,12 +149,18 @@ pub async fn run(
                 let dep_mod = ctx.forge.get_mod(dep.mod_id, false).await?;
                 let dep_slug = dep_mod.slug.as_deref().unwrap_or(&dep.name);
                 let ext = crate::queue::archive_extension(dep_url);
-                let dest = queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}"));
+                let dest = crate::queue::reserve_queue_archive(
+                    &queue_dir.join(format!("{timestamp}-{dep_slug}.{ext}")),
+                )?;
                 println!("  Downloading dependency: {} v{}", dep.name, dep.version);
                 ctx.forge.download_file(dep_url, &dest).await?;
                 downloaded.push(dest.clone());
 
-                let dep_metadata = crate::queue::build_dep_metadata(&dep.version, forge_mod.id);
+                let dep_metadata = crate::queue::pins::metadata(
+                    &crate::queue::build_dep_metadata(&dep.version, forge_mod.id),
+                    dep.mod_id,
+                    &pins,
+                )?;
                 staged.push(StagedCliOp {
                     forge_mod_id: Some(dep.mod_id),
                     forge_version_id: Some(dep.version_id),
@@ -144,7 +182,9 @@ pub async fn run(
             let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
             let slug = forge_mod.slug.as_deref().unwrap_or("mod");
             let ext = crate::queue::archive_extension(download_url);
-            let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+            let dest = crate::queue::reserve_queue_archive(
+                &queue_dir.join(format!("{timestamp}-{slug}.{ext}")),
+            )?;
             println!(
                 "  Downloading {} v{}...",
                 forge_mod.name, selected_version.version
@@ -152,14 +192,6 @@ pub async fn run(
             ctx.forge.download_file(download_url, &dest).await?;
             downloaded.push(dest.clone());
 
-            let planned_dependencies =
-                crate::queue::planned_dependency_versions(&dep_nodes, forge_mod.id, &ctx.db)?;
-            let main_metadata = crate::queue::build_metadata_with_dependencies(
-                &selected_version.version,
-                None,
-                forge_mod.id,
-                &planned_dependencies,
-            );
             staged.push(StagedCliOp {
                 forge_mod_id: Some(forge_mod.id),
                 forge_version_id: Some(selected_version.id),
@@ -182,28 +214,67 @@ pub async fn run(
 
         // All downloads succeeded — batch-insert in a single transaction
         let dep_count = staged.len().saturating_sub(1);
-        let tx = ctx.db.conn().unchecked_transaction()?;
-        for existing in &existing_dependency_ops {
-            let updated = crate::queue::add_queued_for(existing.metadata.as_deref(), forge_mod.id)?;
-            ctx.db.update_pending_op_metadata(existing.id, &updated)?;
+        let admitted: anyhow::Result<()> = async {
+            let artifacts = staged
+                .iter()
+                .map(|op| op.archive_path.capture_artifact())
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let _guard = crate::server_transition::acquire(&ctx.dirs).await?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                ctx.db.conn(),
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            for (op, artifact) in staged.iter().zip(&artifacts) {
+                ctx.db.admit_forge_install_captured(
+                    &crate::db::users::InsertPendingOp {
+                        origin: "cli",
+                        review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                        action: crate::db::users::QueueAction::Install,
+                        forge_mod_id: op.forge_mod_id,
+                        forge_version_id: op.forge_version_id,
+                        mod_name: &op.mod_name,
+                        metadata: Some(&op.metadata),
+                        queued_by: None,
+                        item_type: "mod",
+                        forge_addon_id: None,
+                        archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
+                        source: "forge",
+                        source_url: Some(&op.source_url),
+                    },
+                    artifact,
+                    retained_root
+                        .as_ref()
+                        .filter(|retained| retained.op.forge_mod_id == op.forge_mod_id),
+                )?;
+            }
+            for reused in &reused {
+                reused.validate(&ctx.db)?;
+                ctx.db.link_pending_dependency(
+                    reused.op.forge_mod_id.context("missing reused identity")?,
+                    reused.op.forge_version_id.context("missing reused pin")?,
+                    forge_mod.id,
+                    crate::db::queue_review::ReviewPolicy::CliAutomatic,
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         }
-        for op in &staged {
-            ctx.db
-                .insert_pending_op(&crate::db::users::InsertPendingOp {
-                    action: crate::db::users::QueueAction::Install,
-                    forge_mod_id: op.forge_mod_id,
-                    forge_version_id: op.forge_version_id,
-                    mod_name: &op.mod_name,
-                    metadata: Some(&op.metadata),
-                    queued_by: None,
-                    item_type: "mod",
-                    forge_addon_id: None,
-                    archive_path: Some(op.archive_path.to_str().expect("valid UTF-8 path")),
-                    source: "forge",
-                    source_url: Some(&op.source_url),
-                })?;
+        .await;
+        if let Err(error) = admitted {
+            for path in &downloaded {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
         }
-        tx.commit()?;
+        let pending = ctx.db.list_pending_ops()?;
+        for path in &downloaded {
+            if !pending
+                .iter()
+                .any(|op| op.archive_path.as_deref() == path.to_str())
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
 
         if dep_count > 0 {
             println!(
@@ -220,7 +291,7 @@ pub async fn run(
 
     super::common::warn_if_forcing_while_running(force, ctx).await?;
 
-    install_forge_batch(ctx, &forge_mod, &selected_version, &to_install, &dep_nodes).await?;
+    direct::install_graph(ctx, &forge_mod, &selected_version, &to_install, &dep_nodes).await?;
 
     println!(
         "\n{} v{} installed successfully.",
@@ -263,6 +334,7 @@ fn collect_dependency_ids(nodes: &[DependencyNode], ids: &mut Vec<i64>) {
     }
 }
 
+#[allow(dead_code)] // Retained published batch path; CLI graph captures all identities before exclusion.
 async fn install_forge_batch(
     ctx: &CliContext,
     forge_mod: &crate::forge::models::ForgeMod,
@@ -500,7 +572,9 @@ async fn run_addon_install(
         let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
         let slug = forge_addon.slug.as_deref().unwrap_or("addon");
         let ext = crate::queue::archive_extension(download_url);
-        let dest = queue_dir.join(format!("{timestamp}-{slug}.{ext}"));
+        let dest = crate::queue::reserve_queue_archive(
+            &queue_dir.join(format!("{timestamp}-{slug}.{ext}")),
+        )?;
         println!(
             "  Downloading {} v{}...",
             forge_addon.name, selected_version.version
@@ -514,8 +588,12 @@ async fn run_addon_install(
         })
         .to_string();
 
-        ctx.db
-            .insert_pending_op(&crate::db::users::InsertPendingOp {
+        let artifact = dest.capture_artifact()?;
+        let _guard = crate::server_transition::acquire(&ctx.dirs).await?;
+        ctx.db.insert_pending_op_captured(
+            &crate::db::users::InsertPendingOp {
+                origin: "cli",
+                review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
                 action: crate::db::users::QueueAction::Install,
                 forge_mod_id: None,
                 forge_version_id: Some(selected_version.id),
@@ -527,7 +605,9 @@ async fn run_addon_install(
                 archive_path: Some(dest.to_str().expect("valid UTF-8 path")),
                 source: "forge",
                 source_url: Some(download_url),
-            })?;
+            },
+            Some(&artifact),
+        )?;
         println!(
             "Server is running — operation queued. It will be applied on next server restart."
         );
@@ -778,6 +858,15 @@ fn display_install_plan(
 /// Walk the full Forge `DependencyNode` tree and record all edges, including
 /// deps that were already installed before this batch. Stores forge_id and name
 /// for every edge, even if the dep mod isn't installed locally.
+/// The caller owns the transaction for unprepared graph publication.
+pub fn record_dependency_edges_from_tree(
+    db: &crate::db::Database,
+    main_mod_db_id: i64,
+    dep_nodes: &[crate::forge::models::DependencyNode],
+) -> Result<()> {
+    record_dependency_edges_inner(db, main_mod_db_id, dep_nodes)
+}
+
 pub fn record_dependency_edges_from_tree_prepared(
     prepared: &crate::server_transition::PreparedUpdate,
     db: &crate::db::Database,
@@ -805,13 +894,15 @@ fn record_dependency_edges_inner(
         let dep_mod = db.get_mod_by_forge_id(node.id)?;
         let depends_on_mod_id = dep_mod.as_ref().map(|m| m.id);
 
-        db.insert_dependency(
-            main_mod_db_id,
-            depends_on_mod_id,
-            Some(node.id),
-            Some(&node.name),
-            None,
-        )?;
+        if depends_on_mod_id != Some(main_mod_db_id) {
+            db.insert_dependency(
+                main_mod_db_id,
+                depends_on_mod_id,
+                Some(node.id),
+                Some(&node.name),
+                None,
+            )?;
+        }
 
         // Recurse into transitive dependencies — record them as deps of
         // the *child* node (not the root), preserving the tree structure
@@ -835,8 +926,8 @@ pub struct ModInstallParams<'a> {
 
 /// Download a mod archive from Forge, extract it, and record it in the database.
 ///
-/// This is the shared core of mod installation used by both the CLI `install`
-/// command and the setup wizard. It handles:
+/// Retained single-mod primitive for standalone callers. Direct CLI graph installs
+/// instead prepare all subjects before acquiring one mutation owner. This handles:
 /// 1. Downloading the archive to a temp directory
 /// 2. Detecting mod type and warning on ambiguous archives
 /// 3. Extracting via `ops::install_mod_from_archive`
@@ -1046,6 +1137,7 @@ pub(crate) async fn install_owned_archive_then(
             let original = worker_db.lock();
             original.open_worker_from(&dirs.db_path())?
         };
+        db.check_direct_mod(Some(forge_mod_id), None, None, &worker_name)?;
         let request = crate::ops::InstallRequest {
             db: &db,
             dirs: &dirs,
@@ -1075,6 +1167,7 @@ pub(crate) async fn install_owned_archive_then(
 
 /// Download, extract, and record a single mod in the database.
 /// Skips installation if the mod is already present.
+#[allow(dead_code)] // Preserve the public single-mod entry point; CLI graphs use prepared batches.
 pub async fn install_single_mod(ctx: &CliContext, params: &ModInstallParams<'_>) -> Result<i64> {
     if let Some(existing) = ctx.db.get_mod_by_forge_id(params.forge_mod_id)? {
         println!(
@@ -1142,15 +1235,11 @@ pub(crate) fn collect_deps_to_install(
             continue;
         }
 
-        if db.get_mod_by_forge_id(node.id)?.is_some() {
-            continue;
-        }
-        if out.iter().any(|p| p.mod_id == node.id) {
-            continue;
-        }
-
-        // Recurse into children first so deps install before their parents
+        // Installed intermediates still carry requirements for their descendants.
         collect_deps_to_install(&node.dependencies, db, out, skipped_conflicts)?;
+        if db.get_mod_by_forge_id(node.id)?.is_some() || out.iter().any(|p| p.mod_id == node.id) {
+            continue;
+        }
 
         // Extract version_id and version string from latest_compatible_version
         let (version_id, version) = match &node.latest_compatible_version {
@@ -1847,25 +1936,34 @@ async fn queue_url_install(ctx: &CliContext, url: &str, mod_name: &str) -> Resul
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let filename = crate::ops::derive_name_from_url(url);
     let extension = if url.ends_with(".7z") { "7z" } else { "zip" };
-    let dest = queue_dir.join(format!("{timestamp}-{filename}.{extension}"));
+    let dest = crate::queue::reserve_queue_archive(
+        &queue_dir.join(format!("{timestamp}-{filename}.{extension}")),
+    )?;
 
     println!("Downloading archive for queue...");
     ctx.forge.download_file(url, &dest).await?;
-
-    ctx.db
-        .insert_pending_op(&crate::db::users::InsertPendingOp {
+    let metadata = serde_json::json!({"version":"unknown","dependencies":[],"project_source":crate::queue::sources::project_source(url)?}).to_string();
+    let artifact = dest.capture_artifact()?;
+    let _guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    ctx.db.check_direct_mod(None, None, Some(url), mod_name)?;
+    ctx.db.insert_pending_op_captured(
+        &crate::db::users::InsertPendingOp {
+            origin: "cli",
+            review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
             action: crate::db::users::QueueAction::Install,
             forge_mod_id: None,
             forge_version_id: None,
             mod_name,
-            metadata: None,
+            metadata: Some(&metadata),
             queued_by: None,
             item_type: "mod",
             forge_addon_id: None,
             archive_path: Some(dest.to_str().expect("valid UTF-8 path")),
             source: "url",
             source_url: Some(url),
-        })?;
+        },
+        Some(&artifact),
+    )?;
 
     println!("Server is running — operation queued. It will be applied on next server restart.");
     Ok(())
@@ -1884,12 +1982,16 @@ async fn queue_file_install(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("mod.zip");
-    let dest = queue_dir.join(format!("{timestamp}-{filename}"));
+    let dest =
+        crate::queue::reserve_queue_archive(&queue_dir.join(format!("{timestamp}-{filename}")))?;
 
     std::fs::copy(archive_path, &dest).context("failed to copy archive to queue dir")?;
-
-    ctx.db
-        .insert_pending_op(&crate::db::users::InsertPendingOp {
+    let artifact = dest.capture_artifact()?;
+    let _guard = crate::server_transition::acquire(&ctx.dirs).await?;
+    ctx.db.insert_pending_op_captured(
+        &crate::db::users::InsertPendingOp {
+            origin: "cli",
+            review_policy: crate::db::queue_review::ReviewPolicy::CliAutomatic,
             action: crate::db::users::QueueAction::Install,
             forge_mod_id: None,
             forge_version_id: None,
@@ -1901,7 +2003,9 @@ async fn queue_file_install(
             archive_path: Some(dest.to_str().expect("valid UTF-8 path")),
             source: "file",
             source_url: None,
-        })?;
+        },
+        Some(&artifact),
+    )?;
 
     println!("Server is running — operation queued. It will be applied on next server restart.");
     Ok(())

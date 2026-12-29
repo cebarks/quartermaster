@@ -10,12 +10,12 @@
                     hx-swap="beforeend">
                 + Add Group
             </button>
-            <button type="button" id="save-groups-btn" class="btn btn-sm btn-primary">Save Groups</button>
+            <button type="button" id="save-groups-btn" class="btn btn-sm btn-primary">Save membership</button>
         </div>
     </div>
 
     <p class="text-muted text-sm" style="margin-bottom: 1rem">
-        Groups organize mods by tier and headless exclusion. Required groups are always downloaded; optional groups let clients choose.
+        Save membership edits organization and Convoy distribution grouping only; it does not stage, apply, install, remove or toggle mods. Required groups are always downloaded; optional groups let clients choose.
     </p>
 
     <div id="groups-container">
@@ -75,20 +75,20 @@
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
                 if (data.ok && data.redirect) {
-                    if (new URL(data.redirect, window.location.href).href === window.location.href) {
+                    if (new URL(data.redirect, window.location.href).pathname === window.location.pathname) {
                         window.location.reload();
                     } else {
                         window.location.href = data.redirect;
                     }
                 } else {
                     saveBtn.disabled = false;
-                    saveBtn.textContent = 'Save Groups';
+                    saveBtn.textContent = 'Save membership';
                     alert(data.error || 'Save failed');
                 }
             })
             .catch(function(err) {
                 saveBtn.disabled = false;
-                saveBtn.textContent = 'Save Groups';
+                saveBtn.textContent = 'Save membership';
                 alert('Network error: ' + err.message);
             });
         });

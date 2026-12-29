@@ -1,44 +1,34 @@
-<a href="/quma/mods" class="card" style="display: block; border-left: 3px solid {% if report.updates_available > 0 || !report.incompatible_mods.is_empty() || !report.load_failures.is_empty() %}var(--warning){% else %}var(--success){% endif %}; text-decoration: none; color: inherit;">
-    <h3>Mods</h3>
-    <table>
-        <tr><th style="width:140px">Installed</th><td><strong>{{ report.installed_count }}</strong></td></tr>
-        {% if let Some(loaded) = report.loaded_count %}
-        <tr><th>Loaded</th><td>{{ loaded }}</td></tr>
+{% if pending_count.is_some() || decisions_count.is_some() %}
+<section class="card overview-review" id="overview-review-work" aria-labelledby="overview-review-heading">
+    <h2 id="overview-review-heading">Review work</h2>
+    <div class="workbench-actions">
+        {% if let Some(pending_count) = pending_count %}
+        <a id="overview-staged-changes" href="/quma/mods?tab=staged" class="btn btn-outline">Staged changes: <strong>{{ pending_count }}</strong></a>
         {% endif %}
-        {% if !report.load_failures.is_empty() %}
-        <tr><th>Load Failures</th><td>
-            {% for name in &report.load_failures %}
-            <span class="badge badge-danger">{{ name }}</span>
-            {% endfor %}
-        </td></tr>
+        {% if let Some(decisions_count) = decisions_count %}
+        <a id="overview-request-decisions" href="/quma/mods?tab=requests" class="btn btn-outline">Requests to review: <strong>{{ decisions_count }}</strong></a>
         {% endif %}
-        {% if !report.untracked_loaded.is_empty() %}
-        <tr><th>Untracked</th><td>
-            {% for name in &report.untracked_loaded %}
-            <span class="badge badge-warning">{{ name }}</span>
-            {% endfor %}
-        </td></tr>
-        {% endif %}
-        <tr><th>Updates</th><td>
-            {% if report.updates_available > 0 %}
-            <span class="badge badge-warning">{{ report.updates_available }} available</span>
-            {% else %}
-            <span class="text-muted">All up to date</span>
-            {% endif %}
-        </td></tr>
-        {% if !report.incompatible_mods.is_empty() %}
-        <tr><th>Incompatible</th><td>
-            {% for name in &report.incompatible_mods %}
-            <span class="badge badge-danger">{{ name }}</span>
-            {% endfor %}
-        </td></tr>
-        {% endif %}
-        <tr><th>Queue</th><td>
-            {% if pending_count > 0 %}
-            <span class="badge badge-warning">{{ pending_count }} pending</span>
-            {% else %}
-            <span class="text-muted">Empty</span>
-            {% endif %}
-        </td></tr>
-    </table>
-</a>
+    </div>
+</section>
+{% endif %}
+
+<section class="card overview-request-summary" aria-labelledby="overview-mods-heading">
+    <div class="page-heading">
+        <h2 id="overview-mods-heading">My requests</h2>
+        <a id="overview-view-requests" href="/quma/mods?tab=requests">View requests</a>
+    </div>
+    {% if requests.is_empty() %}
+    <p class="text-muted">No requests yet.</p>
+    {% else %}
+    <ul class="overview-requests">
+        {% for (name, outcome) in requests %}
+        <li><strong>{{ name }}</strong> <span>{{ outcome }}</span></li>
+        {% endfor %}
+    </ul>
+    <p class="text-muted text-sm">Your five most recent requests. Fulfillment history is distinct from what is installed now.</p>
+    {% endif %}
+    <div class="workbench-actions overview-library-summary">
+        <span class="text-muted">{{ installed_count }} installed</span>
+        <a id="overview-open-library" href="/quma/mods">Open library</a>
+    </div>
+</section>
