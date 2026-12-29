@@ -28,6 +28,7 @@ All notable changes to Quartermaster will be documented in this file.
 
 ### Fixed
 
+- Update the HTML sanitization dependency `ammonia` to patched 4.2.8 for RUSTSEC-2026-0716, with a minimum supported dependency version of 4.2.7. Keep existing audit exceptions and informational warnings unchanged.
 - Clear a request's selected mod when its Forge search changes without clearing the rationale. Distinguish no matches from a failed lookup, offer a retry, and reject an invalid explicit install pin instead of staging the latest version.
 - Keep the selected Requests phase in the URL across reloads and history. A slow stage shows its result and refreshes the chosen phase without discarding the user's newer phase selection or draft. Give vote controls accessible names and keep the sidebar's Log out action current after HTMX request actions.
 - Keep exact Installed update offers in sync after filtering or server refresh, without replacing installed versions or reviving an old target. No update action is enabled until a current offer is known.

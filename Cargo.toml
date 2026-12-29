@@ -82,7 +82,7 @@ askama = "0.16"
 
 # Markdown rendering
 pulldown-cmark = "0.13.6"
-ammonia = "4.2.5"
+ammonia = "4.2.7"
 
 # Static asset embedding
 rust-embed = "8"
