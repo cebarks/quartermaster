@@ -306,6 +306,17 @@ pub async fn apply_queue(
             );
         }
     };
+    let db = state.db.clone();
+    let clean =
+        web::block(move || crate::server_transition::preflight_clean_publication(&db.lock()))
+            .await
+            .map_err(WebError::from)?;
+    if let Err(error) = clean {
+        return apply_conflict(
+            &req,
+            &format!("Apply unavailable: {error:#}. Resolve publication before confirming."),
+        );
+    }
     let config = state.config.read().clone();
     let ctx = ApplyContext {
         config: &config,

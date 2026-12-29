@@ -386,7 +386,6 @@ async fn workbench_mixed_legacy_url_conflict() {
 #[actix_web::test]
 async fn workbench_mixed_direct_install_exclusion() {
     use spt_quartermaster::{
-        config::Config,
         db::{
             queue_review::ReviewPolicy,
             users::{InsertPendingOp, QueueAction},
@@ -418,22 +417,37 @@ async fn workbench_mixed_direct_install_exclusion() {
         .unwrap();
     let direct = app.dirs().root.join("direct.zip");
     std::fs::write(&direct, archive(20, b"unreviewed")).unwrap();
-    let config = Config::default();
+    let config = app.app_state.config.read().clone();
+    let guard = spt_quartermaster::server_transition::acquire(app.dirs())
+        .await
+        .unwrap();
+    let prepared = spt_quartermaster::server_transition::prepare_update(
+        guard,
+        &config,
+        app.dirs(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let db = app.db.lock();
-    let result = spt_quartermaster::ops::install_mod_from_archive(&InstallRequest {
-        db: &db,
-        dirs: app.dirs(),
-        config: &config,
-        forge_mod_id: Some(20),
-        version_id: Some(200),
-        name: "Direct dependency",
-        slug: None,
-        version: "2.0",
-        archive_path: &direct,
-        source: ModSource::Forge,
-        source_url: None,
-        guid: None,
-    });
+    let result = spt_quartermaster::ops::install_mod_from_archive_prepared(
+        &prepared,
+        &InstallRequest {
+            db: &db,
+            dirs: app.dirs(),
+            config: &config,
+            forge_mod_id: Some(20),
+            version_id: Some(200),
+            name: "Direct dependency",
+            slug: None,
+            version: "2.0",
+            archive_path: &direct,
+            source: ModSource::Forge,
+            source_url: None,
+            guid: None,
+        },
+    );
     assert!(
         result.is_err(),
         "direct mutation of an indirect protected subject must fail"
@@ -604,10 +618,18 @@ fn workbench_update_forge_stage_then_reviewed_apply() {
                         .with_mock_server(forge_fixture().await).build().await;
                     app.app_state.config.write().queue_changes = queue_changes;
                     std::fs::write(app.dirs().spt_server.join("SPT/SPT.Server.deps.json"), r#"{"libraries":{"SPT.Server/3.10.0":{}}}"#).unwrap();
-                    let live = app.dirs().mod_overlay().join("SPT/user/mods/mod-42/payload");
+                    let relative = "SPT/user/mods/mod-42/payload";
+                    let live = app.dirs().mod_overlay().join(relative);
                     std::fs::create_dir_all(live.parent().unwrap()).unwrap();
-                    std::fs::write(&live, b"old bytes").unwrap();
-                    let installed = app.db.lock().get_mod_by_forge_id(42).unwrap().unwrap();
+                    let old_bytes = b"old bytes";
+                    std::fs::write(&live, old_bytes).unwrap();
+                    let installed = {
+                        let db = app.db.lock();
+                        let installed = db.get_mod_by_forge_id(42).unwrap().unwrap();
+                        let hash = spt_quartermaster::spt::mods::compute_hash_public(old_bytes);
+                        db.insert_file(installed.id, relative, Some(&hash), Some(old_bytes.len() as i64)).unwrap();
+                        installed
+                    };
                     app.login_as("admin", "password").await;
                     let csrf = app.csrf_token_from("/quma/mods").await;
                     let body = format!("csrf_token={csrf}");
@@ -626,10 +648,18 @@ fn workbench_update_forge_stage_then_reviewed_apply() {
                     app.app_state.config.write().server_container = Some("stopped".into());
                     let response = app.post_form("/quma/queue/apply", &format!("csrf_token={csrf}&scope=protected&digest={}", batch.digest)).await;
                     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-                    assert_eq!(app.db.lock().get_mod(installed.id).unwrap().unwrap().forge_version_id, Some(420));
+                    let db = app.db.lock();
+                    let outcomes = db.recent_queue_outcomes().unwrap();
+                    assert!(
+                        batch.items.iter().all(|item| outcomes.iter().any(|outcome| {
+                            outcome.row_id == item.row_id && outcome.status == "applied"
+                        })),
+                        "reviewed Apply did not complete (running={running}, queue={queue_changes}): {outcomes:#?}"
+                    );
+                    assert_eq!(db.get_mod(installed.id).unwrap().unwrap().forge_version_id, Some(420));
                     assert_eq!(std::fs::read(&live).unwrap(), b"reviewed 42");
-                    assert_eq!(app.db.lock().get_mod_by_forge_id(20).unwrap().unwrap().forge_version_id, Some(200));
-                    assert!(app.db.lock().list_pending_ops().unwrap().is_empty());
+                    assert_eq!(db.get_mod_by_forge_id(20).unwrap().unwrap().forge_version_id, Some(200));
+                    assert!(db.list_pending_ops().unwrap().is_empty());
                 }
             }
         });

@@ -2233,6 +2233,45 @@ pub async fn update_addon(
         }
     };
 
+    let claim_db = state.db.clone();
+    let (addon_identity, parent_identity) = web::block(move || {
+        let db = claim_db.lock();
+        db.read_snapshot(|| {
+            let current_addon = db
+                .get_addon(addon_db_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let addon_files = db.get_files_for_addon(addon_db_id)?;
+            let parent = db
+                .get_mod(current_addon.parent_mod_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let parent_files = db.get_files_for_mod(parent.id)?;
+            Ok((
+                crate::ops::metadata_addon(&current_addon, &addon_files),
+                crate::ops::metadata_mod(&parent, &parent_files),
+            ))
+        })
+        .map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    let source_spt_version = crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+        .map_err(WebError::from)?
+        .spt_version;
+    let source_layout =
+        crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?;
+    if addon_identity.id != Some(addon.id)
+        || addon_identity.forge_id != Some(addon.forge_addon_id)
+        || addon_identity.version != addon.version
+        || addon_identity.parent_mod_id != Some(addon.parent_mod_id)
+        || addon_identity.mod_version_constraint != addon.mod_version_constraint
+    {
+        return Err(WebError::BadRequest(
+            "stale addon update: owner changed before version lookup".into(),
+        )
+        .into());
+    }
+
     // Look up parent mod's forge_mod_id for staging
     let parent_mod_db_id = addon.parent_mod_id;
     let parent_forge_mod_id_opt = {
@@ -2255,6 +2294,12 @@ pub async fn update_addon(
                 .finish());
         }
     };
+    if parent_identity.forge_id != Some(parent_forge_mod_id) {
+        return Err(WebError::BadRequest(
+            "stale addon update: parent identity changed before version lookup".into(),
+        )
+        .into());
+    }
 
     // Fetch latest version
     let versions = match state.forge.get_addon_versions(addon.forge_addon_id).await {
@@ -2293,7 +2338,40 @@ pub async fn update_addon(
             .finish());
     }
 
-    // Check if the operation should be queued
+    let db = state.db.clone();
+    let same_owners = web::block(move || {
+        let db = db.lock();
+        let current = db
+            .get_addon(addon_db_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let parent = db
+            .get_mod(current.parent_mod_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Ok::<_, rusqlite::Error>(
+            crate::ops::metadata_addon(&current, &db.get_files_for_addon(addon_db_id)?)
+                == addon_identity
+                && crate::ops::metadata_mod(&parent, &db.get_files_for_mod(parent.id)?)
+                    == parent_identity,
+        )
+    })
+    .await
+    .map_err(WebError::from)?
+    .map_err(WebError::from)?;
+    if !same_owners
+        || crate::spt::detect::read_spt_version(&state.dirs.spt_server)
+            .map_err(WebError::from)?
+            .spt_version
+            != source_spt_version
+        || crate::spt::layout::detect_layout(&state.dirs.spt_server).map_err(WebError::from)?
+            != source_layout
+    {
+        return Err(WebError::BadRequest(
+            "stale addon update: source or owner changed during version lookup".into(),
+        )
+        .into());
+    }
+
+    // Preparation captures these owners again and revalidates after archive download.
     if let Some(resp) = try_queue_addon_op(
         &state,
         &session,
@@ -2628,61 +2706,81 @@ pub async fn save_groups(
         return Err(WebError::Forbidden.into());
     }
 
-    let all_mods = fetch_mods_with_client_files(&state).await?;
-    let client_mod_ids: std::collections::HashSet<i64> = all_mods
-        .iter()
-        .filter(|(_, _, has_client)| *has_client)
-        .map(|(id, _, _)| *id)
-        .collect();
+    let groups = body.into_inner().groups;
+    let transition = crate::server_transition::acquire(&state.dirs)
+        .await
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("server operation busy") {
+                WebError::UnprocessableEntity(format!("installation transition is busy: {message}"))
+            } else {
+                WebError::from(error)
+            }
+        })?;
 
-    let mut processed_groups: Vec<(String, String, String, bool, Vec<i64>)> = Vec::new();
-
-    for g in &body.groups {
-        let name = g.name.trim();
-        if name.is_empty() {
-            continue;
+    let db = state.db.clone();
+    let dirs = state.dirs.clone();
+    let group_count = web::block(move || {
+        transition.validate(&dirs).map_err(WebError::from)?;
+        let db = db.lock();
+        if db
+            .certification_dirty_reason()
+            .map_err(WebError::from)?
+            .is_some()
+        {
+            return Err(WebError::UnprocessableEntity(
+                "headless source publication is unresolved; group changes are blocked".into(),
+            ));
         }
 
-        let slug = if g.slug.trim().is_empty() {
-            crate::config::slugify(name)
-        } else {
-            g.slug.trim().to_string()
-        };
-
-        let tier = if g.tier == "optional" {
-            "optional".to_string()
-        } else {
-            "required".to_string()
-        };
-
-        let members: Vec<i64> = g
-            .members
-            .iter()
-            .copied()
-            .filter(|id| client_mod_ids.contains(id))
+        let client_mod_ids: std::collections::HashSet<i64> = mods_with_client_files(&db)?
+            .into_iter()
+            .filter(|(_, _, has_client)| *has_client)
+            .map(|(id, _, _)| id)
             .collect();
+        let mut processed_groups: Vec<(String, String, String, bool, Vec<i64>)> = Vec::new();
+        for group in &groups {
+            let name = group.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let slug = if group.slug.trim().is_empty() {
+                crate::config::slugify(name)
+            } else {
+                group.slug.trim().to_string()
+            };
+            let tier = if group.tier == "optional" {
+                "optional".to_string()
+            } else {
+                "required".to_string()
+            };
+            let members = group
+                .members
+                .iter()
+                .copied()
+                .filter(|id| client_mod_ids.contains(id))
+                .collect();
+            processed_groups.push((
+                name.to_string(),
+                slug,
+                tier,
+                group.exclude_headless,
+                members,
+            ));
+        }
 
-        processed_groups.push((name.to_string(), slug, tier, g.exclude_headless, members));
-    }
-
-    // Dedup members
-    {
-        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, _, _, _, members) in &mut processed_groups {
             members.retain(|id| seen.insert(*id));
         }
-    }
 
-    let group_count = processed_groups.len();
-
-    let db = state.db.clone();
-    web::block(move || {
-        let db = db.lock();
+        let group_count = processed_groups.len();
         db.save_groups_atomic(&processed_groups)
+            .map_err(WebError::from)?;
+        Ok::<_, WebError>(group_count)
     })
     .await
-    .map_err(WebError::from)?
-    .map_err(WebError::from)?;
+    .map_err(WebError::from)??;
 
     tracing::info!(
         user = %user.username,

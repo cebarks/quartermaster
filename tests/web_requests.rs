@@ -1152,8 +1152,15 @@ fn workbench_request_shared_dep_partial_failure() {
     });
 }
 
-#[actix_web::test]
-async fn workbench_request_direct_install_matches_only_explicit_unlinked_pin() {
+#[test]
+fn workbench_request_direct_install_matches_only_explicit_unlinked_pin() {
+    queue_inspection::inspected(
+        "workbench_request_direct_install_matches_only_explicit_unlinked_pin",
+        || actix_web::rt::System::new().block_on(assert_direct_install_matches_only_explicit_pin()),
+    );
+}
+
+async fn assert_direct_install_matches_only_explicit_pin() {
     use spt_quartermaster::{
         db::requests::RequestStatus,
         ops::{InstallRequest, ModSource},
@@ -1172,6 +1179,19 @@ async fn workbench_request_direct_install_matches_only_explicit_unlinked_pin() {
     .unwrap();
     zip.write_all(b"direct payload").unwrap();
     zip.finish().unwrap();
+    let config = app.app_state.config_cloned();
+    let guard = spt_quartermaster::server_transition::acquire(app.dirs())
+        .await
+        .unwrap();
+    let prepared = spt_quartermaster::server_transition::prepare_update(
+        guard,
+        &config,
+        app.dirs(),
+        app.app_state.container_mgr.as_deref(),
+        None,
+    )
+    .await
+    .unwrap();
     let db = app.db.lock();
     for (id, pin) in [
         (matched, Some(420)),
@@ -1200,20 +1220,23 @@ async fn workbench_request_direct_install_matches_only_explicit_unlinked_pin() {
             [wrong_text],
         )
         .unwrap();
-    spt_quartermaster::ops::install_mod_from_archive(&InstallRequest {
-        db: &db,
-        dirs: app.dirs(),
-        config: &Default::default(),
-        forge_mod_id: Some(42),
-        version_id: Some(420),
-        name: "Direct",
-        slug: None,
-        version: "1.0",
-        archive_path: &archive,
-        source: ModSource::Forge,
-        source_url: None,
-        guid: None,
-    })
+    spt_quartermaster::ops::install_mod_from_archive_prepared(
+        &prepared,
+        &InstallRequest {
+            db: &db,
+            dirs: app.dirs(),
+            config: &config,
+            forge_mod_id: Some(42),
+            version_id: Some(420),
+            name: "Direct",
+            slug: None,
+            version: "1.0",
+            archive_path: &archive,
+            source: ModSource::Forge,
+            source_url: None,
+            guid: None,
+        },
+    )
     .unwrap();
     assert_eq!(
         db.get_mod_request(matched).unwrap().unwrap().status,
@@ -2587,8 +2610,14 @@ async fn check_bulk_outcomes(enhanced: bool) {
     );
 }
 
-#[actix_web::test]
-async fn workbench_request_fulfilled_history() {
+#[test]
+fn workbench_request_fulfilled_history() {
+    queue_inspection::inspected("workbench_request_fulfilled_history", || {
+        actix_web::rt::System::new().block_on(assert_fulfilled_request_history());
+    });
+}
+
+async fn assert_fulfilled_request_history() {
     let mut app = fixture(200).await;
     let id = request(&app);
     let mod_id = app
@@ -2610,10 +2639,24 @@ async fn workbench_request_fulfilled_history() {
         app.db.lock().get_mod_request(id).unwrap().unwrap().status,
         "installed"
     );
+    let config = app.app_state.config_cloned();
+    let guard = spt_quartermaster::server_transition::acquire(app.dirs())
+        .await
+        .unwrap();
+    let prepared = spt_quartermaster::server_transition::prepare_update(
+        guard,
+        &config,
+        app.dirs(),
+        app.app_state.container_mgr.as_deref(),
+        None,
+    )
+    .await
+    .unwrap();
     spt_quartermaster::ops::remove_mod_by_id(
+        &prepared,
         &app.db.lock(),
         app.dirs(),
-        &spt_quartermaster::config::Config::default(),
+        &config,
         mod_id,
     )
     .unwrap();

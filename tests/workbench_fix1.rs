@@ -345,14 +345,16 @@ fn workbench_install_fix1_f7_owner() {
     queue_inspection::inspected_with_input("workbench_install_fix1_f7_owner", "y\n", || {
         actix_web::rt::System::new().block_on(async {
         let server=provider(serde_json::json!({"42:2.0":[dep(20,vec![])]})).await;
-        let app=TestAppBuilder::new().with_managed_container("running").with_mock_server(server).build().await;version_file(&app);
+        // Force selects the direct producer, but PreparedUpdate still requires a stopped runtime.
+        // The existing ops trace fires inside install_mod_staged, after that fence and before writes.
+        let app=TestAppBuilder::new().with_managed_container("stopped").with_mock_server(server).build().await;version_file(&app);
         let mut ctx=context(&app);ctx.config.queue_changes=true;
         for id in [20,42] {
             let dirs=app.dirs().clone();
             Mock::given(method("GET")).and(path(format!("/archive/{id}"))).respond_with(move |_:&wiremock::Request| {
                 let _guard=spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).expect("downloads must precede exclusion");
                 ResponseTemplate::new(200).set_body_bytes(archive(id))
-            }).with_priority(1).mount(&app._mock_server).await;
+            }).with_priority(1).expect(1).mount(&app._mock_server).await;
         }
         let (signal,blocked)=std::sync::mpsc::channel();let (resume,released)=std::sync::mpsc::channel();let (ready,locked)=std::sync::mpsc::channel();
         *F7_BUSY.lock().unwrap()=Some((signal,released));

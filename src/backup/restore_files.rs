@@ -253,18 +253,43 @@ impl RestoreFiles {
         Ok(())
     }
 
-    pub(super) fn publish_and_commit(self, dirs: &QumaDirs, tx: Transaction<'_>) -> Result<()> {
-        self.publish_with(dirs, tx, |_| Ok(()))
+    /// `reversed` is true only when SQL explicitly rolled back, file undo
+    /// succeeded, and the operator hold was retired. A caller may reconcile
+    /// the publication to its verified prior state only in that case.
+    pub(super) fn publish_and_commit(
+        self,
+        dirs: &QumaDirs,
+        tx: Transaction<'_>,
+        committed: &mut bool,
+        reversed: &mut bool,
+    ) -> Result<()> {
+        self.publish_with_status(dirs, tx, committed, reversed, |_| Ok(()))
     }
 
+    #[cfg(test)]
     fn publish_with(
+        self,
+        dirs: &QumaDirs,
+        tx: Transaction<'_>,
+        checkpoint: impl FnMut(Checkpoint) -> Result<()>,
+    ) -> Result<()> {
+        let mut committed = false;
+        let mut reversed = false;
+        self.publish_with_status(dirs, tx, &mut committed, &mut reversed, checkpoint)
+    }
+
+    fn publish_with_status(
         mut self,
         dirs: &QumaDirs,
         tx: Transaction<'_>,
+        committed: &mut bool,
+        reversed: &mut bool,
         mut checkpoint: impl FnMut(Checkpoint) -> Result<()>,
     ) -> Result<()> {
         if self.entries.is_empty() {
-            return Ok(tx.commit()?);
+            tx.commit()?;
+            *committed = true;
+            return Ok(());
         }
         let synchronous: i64 = tx.pragma_query_value(None, "synchronous", |row| row.get(0))?;
         ensure!(
@@ -288,6 +313,7 @@ impl RestoreFiles {
         let error = match live {
             Ok(()) => match tx.execute_batch("COMMIT") {
                 Ok(()) => {
+                    *committed = true;
                     self.prune_retired_directories();
                     return self
                         .disarm(workspaces)
@@ -307,6 +333,7 @@ impl RestoreFiles {
             .with_context(|| format!("{}; initial failure: {error:#}", recovery()))?;
         self.disarm(workspaces)
             .context("Restore rolled back; could not retire recovery inventory")?;
+        *reversed = true;
         Err(error)
     }
 

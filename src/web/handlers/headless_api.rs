@@ -1,9 +1,11 @@
 use actix_web::web::Bytes;
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::db::rbac::Permission;
 use crate::headless::service::LifecycleAction;
+use crate::web::auth::{require_auth, require_permission};
 use crate::web::state::AppState;
 
 // Request body types
@@ -77,10 +79,31 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+fn add_sync_status(
+    mut client: serde_json::Value,
+    sync: crate::headless::b1::status::SyncStatus,
+) -> serde_json::Value {
+    if let Some(object) = client.as_object_mut() {
+        object.insert(
+            "sync".to_owned(),
+            serde_json::to_value(sync).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    client
+}
+
 // Handler: GET /quma/api/headless/status
 pub async fn api_headless_status(state: web::Data<AppState>) -> actix_web::Result<HttpResponse> {
     let service = state.headless_service()?;
     let states = service.status().await;
+    let states = states
+        .into_iter()
+        .map(|client| {
+            let sync = crate::headless::b1::status::SyncStatus::read(&state.dirs, client.index);
+            let value = serde_json::to_value(client).unwrap_or(serde_json::Value::Null);
+            add_sync_status(value, sync)
+        })
+        .collect::<Vec<_>>();
     Ok(HttpResponse::Ok().json(states))
 }
 
@@ -217,10 +240,13 @@ pub async fn api_client_set_image(
 
 // Handler: POST /quma/api/headless/{n}/start-raid
 pub async fn api_client_start_raid(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<u32>,
     body: web::Json<StartRaidRequest>,
 ) -> actix_web::Result<HttpResponse> {
+    let user = require_auth(&req)?;
+    require_permission(&user, Permission::HeadlessManage)?;
     let service = state.headless_service()?;
     service
         .start_raid(
@@ -263,5 +289,25 @@ pub async fn api_operation_status(
         None => Ok(HttpResponse::NotFound().json(ErrorResponse {
             error: "operation_not_found".to_string(),
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b1_status_api_adds_sync_without_changing_existing_fields() {
+        let existing = serde_json::json!({"index": 3, "health": "healthy"});
+        let sync = crate::headless::b1::status::SyncStatus {
+            state: "pending".to_owned(),
+            desired_generation: Some("a1b2c3d4".to_owned()),
+            ..Default::default()
+        };
+        let response = add_sync_status(existing, sync);
+        assert_eq!(response["index"], 3);
+        assert_eq!(response["health"], "healthy");
+        assert_eq!(response["sync"]["state"], "pending");
+        assert_eq!(response["sync"]["desired_generation"], "a1b2c3d4");
     }
 }

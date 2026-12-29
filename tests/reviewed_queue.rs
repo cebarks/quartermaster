@@ -251,8 +251,19 @@ fn workbench_removal_consent_does_not_authorize_direct_or_automatic() {
         "stager",
     )
     .unwrap();
-    assert!(spt_quartermaster::ops::remove_mod_by_id(&db, &dirs, &Config::default(), a).is_err());
-    assert!(spt_quartermaster::ops::remove_mod_by_id(&db, &dirs, &Config::default(), b).is_err());
+    let config = Config {
+        server_port: Some(1),
+        ..Config::default()
+    };
+    let guard = spt_quartermaster::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+    let prepared = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(spt_quartermaster::server_transition::prepare_update(
+            guard, &config, &dirs, None, None,
+        ))
+        .unwrap();
+    assert!(spt_quartermaster::ops::remove_mod_by_id(&prepared, &db, &dirs, &config, a).is_err());
+    assert!(spt_quartermaster::ops::remove_mod_by_id(&prepared, &db, &dirs, &config, b).is_err());
     assert!(db
         .insert_pending_op(&InsertPendingOp {
             action: QueueAction::Remove,

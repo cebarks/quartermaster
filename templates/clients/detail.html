@@ -47,7 +47,7 @@
             <button type="submit" class="btn btn-sm btn-danger">{% call icons::stop() %}{% endcall %} Stop</button>
         </form>
         <form method="post" action="/quma/headless/{{ client.state.index }}/delete" style="display:inline"
-              onsubmit="return confirm('Delete headless client {{ client.state.index }}? This will stop and remove the container.')">
+              onsubmit="return confirm('{{ delete_warning }}')">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm btn-danger">{% call icons::trash() %}{% endcall %} Delete</button>
         </form>
@@ -74,6 +74,17 @@
             <tr>
                 <th>Fika Status</th>
                 <td>{% call badges::fika_status(client.state.fika_status) %}{% endcall %}</td>
+            </tr>
+            <tr>
+                <th>Sync</th>
+                <td>
+                    <span class="badge">{{ client.sync.state }}</span>
+                    {% if let Some(retry) = client.sync.retry_secs %}<small class="text-muted">Retry in {{ retry }}s</small>{% endif %}
+                    {% if let Some(true) = client.sync.fika_update_staged %}<small class="text-muted">Fika update staged</small>{% endif %}
+                    {% if let Some(reason) = client.sync.reason %}<span class="text-muted">{{ reason }}</span>{% endif %}
+                    {% if let Some(generation) = client.sync.generation %}<span class="text-muted">Selected {{ generation }}</span>{% endif %}
+                    {% if let Some(generation) = client.sync.desired_generation %}<span class="text-muted">Desired {{ generation }}</span>{% endif %}
+                </td>
             </tr>
             {% if client.state.manually_stopped %}
             <tr>

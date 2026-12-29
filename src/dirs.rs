@@ -121,6 +121,10 @@ impl QumaDirs {
         }
     }
 
+    pub fn headless_policy_publication_dir(&self) -> PathBuf {
+        self.root.join("headless-policy/publication")
+    }
+
     #[allow(dead_code)] // Convoy v2 mounts only in the ephemeral service for now.
     pub fn convoy_store_dir(&self) -> PathBuf {
         self.staging_dir().with_file_name(".convoy-objects")

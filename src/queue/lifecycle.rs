@@ -333,7 +333,7 @@ pub(crate) fn execute(
     )?;
     let result = (|| {
         if let Some(reservation) = reservation {
-            reservation.execute(db, dirs, config)?;
+            reservation.execute(prepared, db, dirs, config)?;
         } else {
             let old = claim
                 .item
@@ -343,10 +343,18 @@ pub(crate) fn execute(
             let disable = claim.item.action == "disable";
             if old.disabled != disable {
                 match (claim.item.item_type.as_str(), disable) {
-                    ("mod", true) => crate::ops::disable_mod(db, dirs, config, old.local_id)?,
-                    ("mod", false) => crate::ops::enable_mod(db, dirs, config, old.local_id)?,
-                    ("addon", true) => crate::ops::disable_addon(db, dirs, config, old.local_id)?,
-                    ("addon", false) => crate::ops::enable_addon(db, dirs, config, old.local_id)?,
+                    ("mod", true) => {
+                        crate::ops::disable_mod(prepared, db, dirs, config, old.local_id)?
+                    }
+                    ("mod", false) => {
+                        crate::ops::enable_mod(prepared, db, dirs, config, old.local_id)?
+                    }
+                    ("addon", true) => {
+                        crate::ops::disable_addon(prepared, db, dirs, config, old.local_id)?
+                    }
+                    ("addon", false) => {
+                        crate::ops::enable_addon(prepared, db, dirs, config, old.local_id)?
+                    }
                     _ => bail!("unknown lifecycle kind"),
                 }
             }

@@ -190,6 +190,8 @@ quma headless graceful-restart 1  # graceful restart via Fika API
 quma headless rename 1         # rename a headless client (sets Fika alias)
 quma headless rebuild          # tear down and recreate all client containers and overlays
 quma headless logs 1           # stream client logs
+quma headless prepare 1 --check  # inspect a running/stopped client's preparation needs
+quma headless prepare 1 --full   # fully check/place files for a stopped client
 quma headless reconcile-exclusions 1 --check  # inspect policy for an already stopped client
 quma headless reconcile-exclusions 1          # apply policy without starting the client
 ```
@@ -219,6 +221,8 @@ Full profile backups and profile reads use the visible runtime/mod/base union ev
 ### Restore recovery
 
 Restore prepares the replacement files and a private copy of each affected original before publishing changes. If publication or the database transaction fails and rollback can be verified, Quartermaster puts the original files back and removes files and directories newly created by the attempt. The SPT server must already be stopped and any runtime mount removed before Restore.
+
+Restore also reserves the headless source-publication intent before changing live files. After a successful Restore database commit, it retires the Restore recovery marker and seals the publication. If that last seal fails, the Restore has **committed**: do not retry it as though files were rolled back. The unresolved publication blocks further managed activity; keep the server stopped and use the evidence-preserving publication verification/reconciliation procedure in [headless generation guidance](docs/headless-immutable-generations.md). A known failed Restore that successfully reverses its files can seal the verified original state instead. Neither case bypasses an unresolved Restore recovery marker.
 
 If Restore was interrupted or its outcome could not be verified, leave `.quma-restore-recovery.json` and the `.quma-restore-files-*` workspaces it lists intact. Quartermaster refuses guarded installation changes (including Apply, Restore, SPT updates, and layout migration) and its managed SPT starts while the recovery record exists, even if it is unreadable. An explicit server Stop remains available and skips preparation or queue drain. Startup does not resume or undo Restore automatically. Keep external writers and direct Podman starts offline as well; they do not honor this hold.
 
@@ -372,6 +376,36 @@ exclusions = ["**/*.nosync"]   # glob patterns to exclude from sync
 ```
 
 ### Headless Clients
+
+In the authenticated Headless Clients settings page, the headless data location is
+displayed from Quartermaster's data directory; it is not an editable install path.
+Saving the form updates the shown settings without deleting an existing `[headless]`
+definition, client selections, or options not present in the form. A legacy form
+submission with an empty or omitted `install_dir` is accepted but does not disable
+headless management or change the saved legacy path. Saving settings does not
+start or stop clients; use the separate lifecycle controls for that. A new
+definition can be saved without entering a placeholder path.
+
+Before starting a new or stopped managed client, Quartermaster validates the complete
+published plugin/patcher/config inventory, tracked direct `EscapeFromTarkov_Data/Managed/*.dll`
+dependencies, and SPT bundle inventory, then additively prepares the private upper.
+Existing per-client configuration is preserved; missing defaults are copied from the
+effective installation layers. Managed DLLs require recorded canonical hash/size
+evidence matching current bytes; pending, stale, malformed, or mismatched evidence
+blocks startup. A conflicting private file or missing/invalid bundle also blocks
+start without overwriting it. An ordinary preparation failure can be retried
+after diagnosing and fixing the publication or conflict. Failed fresh-client creation is different: automatic
+container removal is conditional, and refusal or cancellation may leave state
+requiring inspection before further action. Preserve both the initiating error
+and any rollback diagnostic; never delete an uncertain container or policy
+evidence just to retry. Running clients are not rewritten merely because the
+supervisor observes them. Current `SPT_Runtime/` and legacy `SPT/` server layouts
+are supported. For a stopped, originally managed client, `headless prepare N --check`
+reports pending/conflicting work without creating state; `headless prepare N --full`
+checks each existing destination's bytes as it proceeds and places missing files
+incrementally. Earlier missing files may be placed before a later conflict stops
+preparation; conflicting existing bytes are never overwritten. See [headless
+preparation](docs/headless-exclusions.md).
 
 ```toml
 [headless]

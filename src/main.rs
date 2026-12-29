@@ -1,37 +1,10 @@
 #![deny(clippy::unwrap_used)]
 
-mod backup;
-mod cli;
-mod client;
-mod config;
-mod config_mgmt;
-mod container;
-mod convoy;
-mod db;
-mod dirs;
-mod fika;
-mod forge;
-mod github;
-mod headless;
-mod health;
-mod invite;
-mod logging;
-mod notify;
-mod numa;
-mod ops;
-mod overlay;
-mod queue;
-mod server_detect;
-mod server_transition;
-mod spt;
-mod svm;
-mod tls;
-mod web;
-
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use spt_quartermaster::{cli, config, dirs, logging};
 
 use cli::{Cli, Command};
 
@@ -167,7 +140,7 @@ async fn main() -> Result<()> {
         Command::Headless { action } => {
             init_early_logging(&cli, &reload_handles);
             let dirs = dirs::QumaDirs::detect(cli.effective_quma_dir(), None)?;
-            cli::headless::run(action, &dirs).await
+            cli::headless::run(action, &dirs, cli.config.as_deref()).await
         }
         Command::Spt { action } => {
             let ctx = init_context(&cli, &reload_handles)?;

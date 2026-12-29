@@ -5,7 +5,12 @@ use std::{collections::BTreeSet, sync::Arc};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Transaction, TransactionBehavior};
 
-use crate::{config::Config, db::Database, dirs::QumaDirs, server_transition::TransitionGuard};
+use crate::{
+    config::Config,
+    db::Database,
+    dirs::QumaDirs,
+    server_transition::{PreparedUpdate, TransitionGuard},
+};
 
 pub enum RemovalRequest {
     TargetMod(i64),
@@ -92,6 +97,7 @@ pub fn reserve(
             bail!("removal blocked: protected work or unresolved claim/reservation for {subject}");
         }
     }
+    require_clean_publication(db)?;
     db.conn().execute(
         "INSERT INTO queue_removals(row_id,status) VALUES (?1,'reserved')",
         [row_id],
@@ -129,6 +135,7 @@ pub(crate) fn reserve_reviewed(
     let metadata: serde_json::Value = serde_json::from_str(&claim.item.metadata)?;
     let preview: super::lifecycle::RemovalPreview =
         serde_json::from_value(metadata["removal_preview"].clone())?;
+    require_clean_publication(db)?;
     db.conn().execute(
         "INSERT INTO queue_removals(row_id,status) VALUES (?1,'reserved')",
         [claim.item.row_id],
@@ -149,6 +156,16 @@ pub(crate) fn reserve_reviewed(
         exact: Some(preview),
         guard,
     })
+}
+
+// Refuse before inserting a reservation: no removal was attempted, so there is
+// no second operation to mark uncertain while the first publication is dirty.
+fn require_clean_publication(db: &Database) -> Result<()> {
+    anyhow::ensure!(
+        !db.publication_work_needed()?,
+        "removal blocked: publication already has an unresolved write intent"
+    );
+    Ok(())
 }
 
 fn footprint(
@@ -250,9 +267,16 @@ fn validate_graph(db: &Database, affected: &BTreeSet<i64>) -> Result<()> {
 }
 
 impl RemovalReservation {
-    pub fn execute(self, db: &Database, dirs: &QumaDirs, config: &Config) -> Result<()> {
+    pub fn execute(
+        self,
+        prepared: &PreparedUpdate,
+        db: &Database,
+        dirs: &QumaDirs,
+        config: &Config,
+    ) -> Result<()> {
+        prepared.validate(dirs)?;
         self.guard.validate(dirs)?;
-        let result = self.execute_owned(db, dirs, config);
+        let result = self.execute_owned(prepared, db, dirs, config);
         if let Err(error) = &result {
             db.conn().execute("UPDATE queue_removals SET status='uncertain',reason=?2 WHERE id=?1 AND status='reserved'",
                 params![self.id,format!("removal may be partial; manual reconciliation required: {error:#}")])?;
@@ -260,7 +284,13 @@ impl RemovalReservation {
         result
     }
 
-    fn execute_owned(&self, db: &Database, dirs: &QumaDirs, config: &Config) -> Result<()> {
+    fn execute_owned(
+        &self,
+        prepared: &PreparedUpdate,
+        db: &Database,
+        dirs: &QumaDirs,
+        config: &Config,
+    ) -> Result<()> {
         let owned:bool=db.conn().query_row("SELECT EXISTS(SELECT 1 FROM queue_removals WHERE id=?1 AND status='reserved' AND row_id IS ?2)",params![self.id,self.row_id],|r|r.get(0))?;
         if !owned {
             bail!("removal ownership is uncertain; manual reconciliation required");
@@ -278,19 +308,19 @@ impl RemovalReservation {
                             !incoming,
                             "new or unordered dependent blocks leaf removal"
                         );
-                        crate::ops::remove_mod_leaf(db, dirs, config, id)?;
+                        crate::ops::remove_mod_leaf(prepared, db, dirs, config, id)?;
                     }
                     super::lifecycle::RemovalRoot::Addon(id) => {
-                        crate::ops::remove_addon_reserved(db, dirs, config, id)?;
+                        crate::ops::remove_addon_reserved(prepared, db, dirs, config, id)?;
                     }
                 }
             }
         }
         for &addon in &self.addons {
-            crate::ops::remove_addon_reserved(db, dirs, config, addon)?;
+            crate::ops::remove_addon_reserved(prepared, db, dirs, config, addon)?;
         }
         for &id in &self.mods {
-            crate::ops::remove_mod_reserved(db, dirs, config, id)?;
+            crate::ops::remove_mod_reserved(prepared, db, dirs, config, id)?;
         }
         let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
         // Removal changes current installation, not historical request fulfillment.
@@ -307,6 +337,7 @@ impl RemovalReservation {
 
 /// Shared automatic adapter. Callers keep their existing transition/overlay guard.
 pub fn apply_automatic(
+    prepared: &PreparedUpdate,
     db: &Database,
     dirs: &QumaDirs,
     config: &Config,
@@ -326,5 +357,5 @@ pub fn apply_automatic(
                 .id,
         )
     };
-    reserve(db, dirs, guard, request, Some(op.id))?.execute(db, dirs, config)
+    reserve(db, dirs, guard, request, Some(op.id))?.execute(prepared, db, dirs, config)
 }

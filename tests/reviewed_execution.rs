@@ -1093,7 +1093,7 @@ fn reviewed_queue_pending_prerequisite_overrides_installed_pin() {
                 (f,parent,dependency)
             } else {
                 let f=Fixture::new_with_legacy_conflict(true);
-                assert_eq!(f.db.lock().conn().pragma_query_value(None,"user_version",|r|r.get::<_,i32>(0)).unwrap(),33);
+                assert_eq!(f.db.lock().conn().pragma_query_value(None,"user_version",|r|r.get::<_,i32>(0)).unwrap(),34);
                 (f,2,3)
             };
             let batch=review(&f.db.lock(),ReviewScope::Protected).unwrap();

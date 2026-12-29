@@ -31,6 +31,8 @@ pub struct TestAppBuilder {
     fika_installed: bool,
     mock_fika: bool,
     managed_container: Option<String>,
+    headless_service: bool,
+    fika_client: Option<Arc<spt_quartermaster::fika::client::FikaClient>>,
 }
 
 impl TestAppBuilder {
@@ -47,6 +49,8 @@ impl TestAppBuilder {
             fika_installed: false,
             mock_fika: false,
             managed_container: None,
+            headless_service: false,
+            fika_client: None,
         }
     }
 
@@ -83,6 +87,13 @@ impl TestAppBuilder {
         self
     }
 
+    /// Inject the real Fika client pointed at a mock HTTP backend.
+    #[allow(dead_code)] // Only Fika-specific integration targets opt in.
+    pub fn with_fika_client(mut self, client: spt_quartermaster::fika::client::FikaClient) -> Self {
+        self.fika_client = Some(Arc::new(client));
+        self
+    }
+
     /// Set an API token for X-Quma-Token auth testing.
     pub fn with_api_token(mut self, token: &str) -> Self {
         self.api_token = Some(token.to_string());
@@ -114,6 +125,12 @@ impl TestAppBuilder {
 
     pub fn with_managed_container(mut self, name: &str) -> Self {
         self.managed_container = Some(name.to_owned());
+        self
+    }
+
+    /// Opt in to a real service wired to the test process's disposable Docker socket.
+    pub fn with_headless_service(mut self) -> Self {
+        self.headless_service = true;
         self
     }
 
@@ -227,6 +244,46 @@ impl TestAppBuilder {
         let log_level_counts = Arc::new(parking_lot::RwLock::new(
             db_arc.lock().log_counts_by_level().unwrap_or_default(),
         ));
+        let container_mgr =
+            (self.headless_service || self.managed_container.is_some()).then(|| {
+                Arc::new(
+                    spt_quartermaster::container::ContainerManager::new(
+                        config.container_stop_timeout,
+                    )
+                    .unwrap(),
+                )
+            });
+        let fika_client = self.fika_client.or_else(|| {
+            self.mock_fika.then(|| {
+                Arc::new(
+                    spt_quartermaster::fika::client::FikaClient::new(
+                        &mock_server.uri(),
+                        "fixture-only".to_string(),
+                    )
+                    .unwrap(),
+                )
+            })
+        });
+        let headless_service = container_mgr
+            .as_ref()
+            .filter(|_| self.headless_service)
+            .map(|mgr| {
+                let states = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+                spt_quartermaster::headless::HeadlessService::new(
+                    (**mgr).clone(),
+                    config_arc.clone(),
+                    config_path.clone(),
+                    Arc::new(parking_lot::Mutex::new(())),
+                    Arc::new(dirs.clone()),
+                    db_arc.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    states,
+                    fika_client.clone(),
+                    Arc::new(parking_lot::Mutex::new(())),
+                    forge.clone(),
+                    events_tx.clone(),
+                )
+            });
         let app_state = web::Data::new(AppState {
             db: db_arc.clone(),
             forge,
@@ -245,29 +302,12 @@ impl TestAppBuilder {
             events: events_tx,
             log_broadcast: Arc::new(spt_quartermaster::logging::LogBroadcast::new(1000)),
             reload_handles: Arc::new(spt_quartermaster::logging::init_reload_handles_only()),
-            container_mgr: self.managed_container.as_ref().map(|_| {
-                Arc::new(
-                    spt_quartermaster::container::ContainerManager::new(
-                        config.container_stop_timeout,
-                    )
-                    .unwrap(),
-                )
-            }),
+            container_mgr,
             converging: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fika_installed: self.fika_installed,
-            fika_client: if self.mock_fika {
-                Some(Arc::new(
-                    spt_quartermaster::fika::client::FikaClient::new(
-                        &mock_server.uri(),
-                        "fixture-only".to_string(),
-                    )
-                    .unwrap(),
-                ))
-            } else {
-                None
-            },
+            fika_installed: self.fika_installed || fika_client.is_some(),
+            fika_client,
             fika_config_lock: Arc::new(parking_lot::Mutex::new(())),
-            headless_service: None,
+            headless_service,
             fika_items: Arc::new(parking_lot::Mutex::new(None)),
             svm: Arc::new(parking_lot::RwLock::new(None)),
             server_transition: Arc::new(parking_lot::Mutex::new(None)),

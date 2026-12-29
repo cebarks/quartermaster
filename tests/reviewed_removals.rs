@@ -35,6 +35,10 @@ async fn reviewed_queue_removal_publication_waits_for_finalization() {
     )
     .unwrap();
     let guard = server_transition::acquire(&f.ctx.dirs).await.unwrap();
+    let prepared =
+        server_transition::prepare_update(guard.clone(), &f.ctx.config, &f.ctx.dirs, None, None)
+            .await
+            .unwrap();
     let reservation = reserve(
         db,
         &f.ctx.dirs,
@@ -44,7 +48,9 @@ async fn reviewed_queue_removal_publication_waits_for_finalization() {
     )
     .unwrap();
     db.conn().execute_batch("CREATE TRIGGER fail_removal_completion BEFORE UPDATE OF status ON queue_removals WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'fixture interrupted completion'); END;").unwrap();
-    assert!(reservation.execute(db, &f.ctx.dirs, &f.ctx.config).is_err());
+    assert!(reservation
+        .execute(&prepared, db, &f.ctx.dirs, &f.ctx.config)
+        .is_err());
     assert_eq!(
         db.get_mod_request(request).unwrap().unwrap().status,
         RequestStatus::Installed.as_str()
@@ -386,15 +392,85 @@ async fn reviewed_queue_interrupted_removal_keeps_ownership_without_retry() {
         })
         .unwrap();
     assert_eq!(status, "uncertain");
-    assert!(reason.contains("reconciliation"));
+    assert!(reason.contains("fixture interruption"), "{reason}");
+    let write_id: String = reopened
+        .conn()
+        .query_row(
+            "SELECT i.id FROM headless_publication p
+             JOIN headless_publication_intents i ON i.id = p.active_id
+             WHERE p.id = 1 AND i.phase = 'active'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("interrupted removal must leave a durable dirty publication");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"do not retry").unwrap();
     assert!(remove::run("10", true, true, false, &f.ctx).await.is_err());
-    assert_eq!(std::fs::read(path).unwrap(), b"do not retry");
+    assert_eq!(std::fs::read(&path).unwrap(), b"do not retry");
     assert!(f
         .stage(10, false, QueueAction::Update, ReviewPolicy::ReviewRequired)
         .is_err());
-    remove::run("40", true, true, false, &f.ctx).await.unwrap();
+
+    let automatic = f
+        .stage(40, false, QueueAction::Remove, ReviewPolicy::CliAutomatic)
+        .unwrap();
+    let protected = f
+        .stage(20, false, QueueAction::Update, ReviewPolicy::ReviewRequired)
+        .unwrap();
+    let error = apply::drain_automatic(&f.ctx).await.unwrap_err();
+    assert!(
+        error.to_string().contains("active publication"),
+        "{error:#}"
+    );
+    assert!(reopened.recent_queue_outcomes().unwrap().is_empty());
+
+    let error = remove::run("40", true, true, false, &f.ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unresolved write intent"),
+        "{error:#}"
+    );
+    assert_eq!(
+        std::fs::read(f.temp.path().join("SPT/user/mods/Mod40/payload")).unwrap(),
+        b"payload40"
+    );
+    assert!(reopened.get_mod(f.ids[3]).unwrap().is_some());
+    assert_eq!(
+        reopened
+            .conn()
+            .query_row("SELECT count(*) FROM queue_removals", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1,
+        "a publication refusal must not strand a second removal reservation"
+    );
+
+    use spt_quartermaster::cli::headless::{run, HeadlessAction};
+    let verify = HeadlessAction::VerifyPublication { write_id };
+    run(&verify, &f.ctx.dirs, None)
+        .await
+        .expect_err("mixed filesystem/DB evidence must not seal the publication");
+    // Simulate manual reconciliation to the exact recorded target, not a retry.
+    reopened
+        .conn()
+        .execute_batch("DROP TRIGGER interrupt_removal")
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    reopened.delete_mod(f.ids[0]).unwrap();
+    run(&verify, &f.ctx.dirs, None).await.unwrap();
+    assert_eq!(apply::drain_automatic(&f.ctx).await.unwrap(), 1);
+    assert!(reopened.get_mod(f.ids[3]).unwrap().is_none());
+    assert_eq!(
+        reopened
+            .list_pending_ops()
+            .unwrap()
+            .iter()
+            .map(|op| op.id)
+            .collect::<Vec<_>>(),
+        vec![protected],
+        "automatic Apply should retire only the independent queued removal {automatic}"
+    );
 }
 
 #[test]
@@ -421,6 +497,16 @@ fn reviewed_queue_named_cascade_rejects_expansion_and_cycles_are_finite() {
         .db
         .insert_dependency(f.ids[0], Some(f.ids[2]), Some(30), None, None)
         .unwrap();
+    let prepared = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(spt_quartermaster::server_transition::prepare_update(
+            guard.clone(),
+            &f.ctx.config,
+            &f.ctx.dirs,
+            None,
+            None,
+        ))
+        .unwrap();
     let owned = reserve(
         &f.ctx.db,
         &f.ctx.dirs,
@@ -433,7 +519,7 @@ fn reviewed_queue_named_cascade_rejects_expansion_and_cycles_are_finite() {
     )
     .unwrap();
     owned
-        .execute(&f.ctx.db, &f.ctx.dirs, &f.ctx.config)
+        .execute(&prepared, &f.ctx.db, &f.ctx.dirs, &f.ctx.config)
         .unwrap();
     for id in f.ids.iter().take(3) {
         assert!(f.ctx.db.get_mod(*id).unwrap().is_none());
@@ -591,6 +677,16 @@ fn reviewed_queue_removal_reservation_excludes_second_connection_and_survives_re
         .stage(10, false, QueueAction::Remove, ReviewPolicy::CliAutomatic)
         .unwrap();
     let guard = TransitionGuard::try_acquire(&f.ctx.dirs).unwrap();
+    let prepared = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(spt_quartermaster::server_transition::prepare_update(
+            guard.clone(),
+            &f.ctx.config,
+            &f.ctx.dirs,
+            None,
+            None,
+        ))
+        .unwrap();
     let reservation = reserve(
         &f.ctx.db,
         &f.ctx.dirs,
@@ -606,7 +702,7 @@ fn reviewed_queue_removal_reservation_excludes_second_connection_and_survives_re
     assert!(other.conn().execute("INSERT INTO pending_operations(action,forge_mod_id,mod_name,origin,review_policy) VALUES ('update',50,'unrelated','web','review_required')",[]).is_ok());
     f.intact();
     reservation
-        .execute(&f.ctx.db, &f.ctx.dirs, &f.ctx.config)
+        .execute(&prepared, &f.ctx.db, &f.ctx.dirs, &f.ctx.config)
         .unwrap();
     assert!(f.ctx.db.get_mod(f.ids[0]).unwrap().is_none());
     assert!(f.ctx.db.get_mod(f.ids[1]).unwrap().is_none());

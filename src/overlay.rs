@@ -1,6 +1,7 @@
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Debug, Clone)]
 pub struct OverlayMount {
@@ -38,6 +39,42 @@ fn decode_mount_path(encoded: &[u8]) -> Option<Vec<u8>> {
         index += 4;
     }
     Some(decoded)
+}
+
+/// Prove that a mountinfo table has no mount at or beneath the target.
+pub(crate) fn require_no_mounts(bytes: &[u8], target: &Path) -> Result<()> {
+    ensure!(
+        bytes.iter().any(|byte| !byte.is_ascii_whitespace()),
+        "empty mountinfo cannot prove absence"
+    );
+    for line in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let separator = line
+            .windows(3)
+            .position(|bytes| bytes == b" - ")
+            .context("malformed mountinfo cannot prove absence")?;
+        let fields = line[..separator]
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>();
+        ensure!(
+            fields.len() >= 6
+                && line[separator + 3..]
+                    .split(|byte| byte.is_ascii_whitespace())
+                    .filter(|field| !field.is_empty())
+                    .count()
+                    >= 3,
+            "incomplete mountinfo cannot prove absence"
+        );
+        std::str::from_utf8(fields[0])?.parse::<u64>()?;
+        let path = decode_mount_path(fields[4]).context("invalid mountinfo target")?;
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+        ensure!(path.is_absolute(), "relative mountinfo target");
+        ensure!(!path.starts_with(target), "runtime mount is still present");
+    }
+    Ok(())
 }
 
 /// Reinitialize an unused work directory for either a host or Podman overlay.
@@ -110,6 +147,22 @@ impl OverlayMount {
     pub fn is_mounted(&self) -> Result<bool> {
         let mounts = std::fs::read("/proc/mounts").context("failed to read /proc/mounts")?;
         self.is_mounted_in(&mounts)
+    }
+
+    /// Unlike the FUSE-specific lookup, require positive absence of every mount.
+    pub(crate) fn require_unmounted(&self) -> Result<()> {
+        let mountinfo = std::fs::read("/proc/self/mountinfo")
+            .context("failed to read runtime mount evidence")?;
+        self.require_unmounted_in(&mountinfo)
+    }
+
+    pub(crate) fn require_unmounted_in(&self, mountinfo: &[u8]) -> Result<()> {
+        let target = self
+            .merged_dir
+            .canonicalize()
+            .context("cannot resolve runtime mount target")?;
+        ensure!(target.is_dir(), "runtime mount target is not a directory");
+        require_no_mounts(mountinfo, &target)
     }
 
     fn is_mounted_in(&self, mounts: &[u8]) -> Result<bool> {

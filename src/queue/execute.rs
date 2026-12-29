@@ -95,17 +95,26 @@ pub async fn apply_selection_with_prepared(
     guard.validate(ctx.dirs)?;
     let automatic = matches!(selection, ApplySelection::AutomaticOnly);
     let db = ctx.db.clone();
-    let (claims, report) = tokio::task::spawn_blocking(move || match selection {
-        ApplySelection::AutomaticOnly => db.lock().claim_automatic(),
-        ApplySelection::Confirmed { scope, digest } => {
-            let (batch, claims) = db.lock().claim_review(scope, &digest)?;
-            let mut report = ApplyReport::default();
-            for item in &batch.items {
-                if let Some(reason) = &item.blocked_reason {
-                    report.blocked.push(ItemOutcome::new(item, reason.clone()));
+    let admission_guard = guard.clone();
+    let dirs = ctx.dirs.clone();
+    let (claims, report) = tokio::task::spawn_blocking(move || {
+        let db = db.lock();
+        admission_guard.validate(&dirs)?;
+        if let Some(reason) = db.certification_dirty_reason()? {
+            bail!("queue Apply refused: {reason}; reconcile before retrying");
+        }
+        match selection {
+            ApplySelection::AutomaticOnly => db.claim_automatic(),
+            ApplySelection::Confirmed { scope, digest } => {
+                let (batch, claims) = db.claim_review(scope, &digest)?;
+                let mut report = ApplyReport::default();
+                for item in &batch.items {
+                    if let Some(reason) = &item.blocked_reason {
+                        report.blocked.push(ItemOutcome::new(item, reason.clone()));
+                    }
                 }
+                Ok((claims, report))
             }
-            Ok((claims, report))
         }
     })
     .await??;
@@ -228,7 +237,14 @@ pub async fn apply_selection_with_prepared(
                 let result = {
                     let _svm = prepared.svm().map(|svm| svm.write());
                     let db = db.lock();
-                    super::removal::apply_automatic(&db, &dirs, &config, guard.clone(), &op)
+                    super::removal::apply_automatic(
+                        &prepared,
+                        &db,
+                        &dirs,
+                        &config,
+                        guard.clone(),
+                        &op,
+                    )
                 };
                 let outcome = ItemOutcome {
                     row_id: op.id,
@@ -413,36 +429,36 @@ fn mutate(
             {
                 bail!("install subject appeared after claim");
             }
-            crate::ops::install_reviewed_mod(&crate::ops::InstallRequest {
-                db,
-                dirs,
-                config,
-                forge_mod_id: item.forge_mod_id,
-                version_id: item.target_version_id,
-                name: &item.name,
-                slug: None,
-                version: item.target_version.as_deref().unwrap_or("unknown"),
-                archive_path: &snapshot.path,
-                source,
-                source_url: item.source_url.as_deref(),
-                guid: None,
-            })
+            crate::ops::install_reviewed_mod(
+                prepared,
+                &crate::ops::InstallRequest {
+                    db,
+                    dirs,
+                    config,
+                    forge_mod_id: item.forge_mod_id,
+                    version_id: item.target_version_id,
+                    name: &item.name,
+                    slug: None,
+                    version: item.target_version.as_deref().unwrap_or("unknown"),
+                    archive_path: &snapshot.path,
+                    source,
+                    source_url: item.source_url.as_deref(),
+                    guid: None,
+                },
+            )
         }
         "update" => {
             let old = item
                 .installed
                 .as_ref()
                 .context("missing installed identity")?;
-            let current = db
-                .get_mod(old.local_id)?
-                .context("update subject disappeared")?;
-            if current.forge_mod_id != item.forge_mod_id
-                || current.forge_version_id != old.forge_version_id
-                || current.disabled != old.disabled
-                || current.version != old.version
+            if old.forge_id != item.forge_mod_id
+                || super::review::installed_local(db, old.local_id)?.as_ref() != Some(old)
             {
                 bail!("update subject changed after claim");
             }
+            // The started claim owns this exact subject; the direct API would
+            // correctly refuse a caller without that queue authority.
             crate::ops::update_reviewed_mod(
                 prepared,
                 db,
@@ -505,13 +521,7 @@ fn mutate_addon(
     snapshot: &VerifiedArchive,
 ) -> Result<i64> {
     let parent = item.addon_parent()?;
-    let current = db
-        .get_mod(parent.local_id)?
-        .context("addon parent disappeared")?;
-    if current.forge_mod_id != parent.forge_id
-        || current.forge_version_id != parent.forge_version_id
-        || current.version != parent.version
-    {
+    if super::review::installed_local(db, parent.local_id)?.as_ref() != Some(parent) {
         bail!("addon parent changed after claim");
     }
     let metadata: serde_json::Value = serde_json::from_str(&item.metadata)?;
@@ -526,34 +536,34 @@ fn mutate_addon(
             {
                 bail!("addon appeared after claim");
             }
-            crate::ops::install_reviewed_addon(&crate::ops::InstallAddonRequest {
-                db,
-                dirs,
-                config,
-                forge_addon_id: item.forge_addon_id,
-                parent_mod_id: parent.local_id,
-                version_id: item.target_version_id,
-                name: &item.name,
-                slug: None,
-                version: item.target_version.as_deref().context("missing target")?,
-                mod_version_constraint: metadata
-                    .get("mod_version_constraint")
-                    .and_then(|v| v.as_str()),
-                archive_path: &snapshot.path,
-                source: crate::ops::ModSource::Forge,
-                source_url: item.source_url.as_deref(),
-            })
+            crate::ops::install_reviewed_addon(
+                prepared,
+                &crate::ops::InstallAddonRequest {
+                    db,
+                    dirs,
+                    config,
+                    forge_addon_id: item.forge_addon_id,
+                    parent_mod_id: parent.local_id,
+                    version_id: item.target_version_id,
+                    name: &item.name,
+                    slug: None,
+                    version: item.target_version.as_deref().context("missing target")?,
+                    mod_version_constraint: metadata
+                        .get("mod_version_constraint")
+                        .and_then(|v| v.as_str()),
+                    archive_path: &snapshot.path,
+                    source: crate::ops::ModSource::Forge,
+                    source_url: item.source_url.as_deref(),
+                },
+            )
         }
         "update" => {
             let old = item.installed.as_ref().context("missing installed addon")?;
-            let current = db
-                .get_addon_by_forge_id(item.forge_addon_id.context("missing addon id")?)?
-                .context("addon disappeared")?;
-            if current.id != old.local_id
-                || Some(current.forge_version_id) != old.forge_version_id
-                || current.version != old.version
-                || current.disabled != old.disabled
-            {
+            let current = super::review::installed_addon(
+                db,
+                item.forge_addon_id.context("missing addon id")?,
+            )?;
+            if current.as_ref() != Some(old) || old.parent_mod_id != Some(parent.local_id) {
                 bail!("addon changed after claim");
             }
             crate::ops::update_reviewed_addon(

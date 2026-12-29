@@ -2,21 +2,28 @@
 
 pub(crate) mod lifecycle;
 #[cfg(test)]
+mod materialization_tests;
+#[cfg(test)]
 mod native_tests;
 mod reconcile;
 pub mod runtime;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub(crate) use reconcile::destroy_private_overlay;
-pub(crate) use reconcile::resume_overlay_retirement;
+pub(crate) use reconcile::{
+    apply_materializations, create_materialization_token, destroy_private_overlay,
+    materialization_owner, materialization_owners, plan_materializations, provisioning_preflight,
+    provisioning_recovery_preflight, read_materialization_token, recover_materializations,
+    resume_overlay_retirement, valid_materialization_token, MaterializationPlan,
+};
 pub use reconcile::{check_private_overlay, reconcile_private_overlay, ReconcileReport};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
-use crate::db::Database;
+use crate::{db::Database, dirs::QumaDirs, server_transition::TransitionGuard};
 
 /// Nonrecursive cross-process operation lock. Hold through preparation AND start.
 /// The installation namespace must not be renamed/unlinked by out-of-band writers
@@ -74,6 +81,13 @@ fn private_metadata(metadata: &Identity, private: bool) -> Result<()> {
         bail!("unsupported policy namespace ownership/permissions");
     }
     Ok(())
+}
+
+impl Drop for PolicyOperationGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl PolicyOperationGuard {
@@ -165,12 +179,51 @@ impl PolicyOperationGuard {
     }
 }
 
+/// Complete preparation authority, retaining the installation lease before the
+/// client policy lease. Construction only validates already-held authority.
+#[derive(Debug, Clone)]
+pub struct PreparationGuard {
+    transition: Arc<TransitionGuard>,
+    policy: Arc<PolicyOperationGuard>,
+}
+
+impl PreparationGuard {
+    pub(crate) fn from_held(
+        dirs: &QumaDirs,
+        client: u32,
+        transition: Arc<TransitionGuard>,
+        policy: Arc<PolicyOperationGuard>,
+    ) -> Result<Self> {
+        let guard = Self { transition, policy };
+        guard.validate(dirs, client)?;
+        Ok(guard)
+    }
+
+    pub fn validate(&self, dirs: &QumaDirs, client: u32) -> Result<()> {
+        self.transition().validate(dirs)?;
+        self.policy().validate(dirs, client)
+    }
+
+    pub fn client(&self) -> u32 {
+        self.policy.client
+    }
+
+    pub fn transition(&self) -> &Arc<TransitionGuard> {
+        &self.transition
+    }
+
+    pub fn policy(&self) -> &Arc<PolicyOperationGuard> {
+        &self.policy
+    }
+}
+
 /// File policy contains no credentials or container configuration.
 #[derive(Debug, Clone)]
 pub struct PolicyFile {
     pub excluded: bool,
     pub hash: Option<String>,
     pub size: Option<i64>,
+    pub legacy_pending: bool,
 }
 
 /// A single SQLite read transaction captures group, mod, addon and file state.
@@ -180,62 +233,65 @@ pub struct PolicySnapshot {
 }
 
 impl PolicySnapshot {
+    /// Tracked, included direct Managed dependencies only; no vanilla directory walk.
+    pub(crate) fn managed_dependencies(&self) -> impl Iterator<Item = (&PathBuf, &PolicyFile)> {
+        self.files.iter().filter_map(|(path, file)| {
+            let name = path.to_str()?;
+            (!file.excluded
+                && name.starts_with("EscapeFromTarkov_Data/Managed/")
+                && crate::convoy::catalog::is_client_path(name))
+            .then_some((path, file))
+        })
+    }
+
     pub fn load(db: &Database) -> Result<Self> {
         let tx = db.begin_transaction()?;
-        let groups: HashMap<_, _> = db
-            .list_groups()?
-            .into_iter()
-            .map(|g| (g.id, g.exclude_headless))
-            .collect();
-        let mut mods = HashMap::new();
-        for m in db.list_mods()? {
-            let excluded = match m.group_id {
-                Some(id) => *groups.get(&id).context("orphaned mod group membership")?,
-                None => false,
-            };
-            mods.insert(m.id, excluded);
-        }
-        let addons: HashMap<_, _> = db
-            .list_addons()?
-            .into_iter()
-            .map(|a| (a.id, a.parent_mod_id))
-            .collect();
+        let facts = crate::headless::provisioning::inventory::load_in_snapshot(db)?;
+        let policy = Self::from_facts(&facts, false)?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
+    pub(crate) fn from_facts(
+        facts: &crate::headless::provisioning::inventory::Facts,
+        effective_availability: bool,
+    ) -> Result<Self> {
         let mut files: BTreeMap<PathBuf, PolicyFile> = BTreeMap::new();
-        for file in db.get_all_tracked_files()? {
+        for file in &facts.tracked {
             // Rebuild actual validated components: PathBuf retains internal './'
             // and repeated separators in its string spelling.
-            let path: PathBuf = crate::spt::scoped::relative_path(&file.file_path)?
+            let path: PathBuf = crate::spt::scoped::relative_path(&file.path)?
                 .components()
                 .collect();
             let normalized = path.to_str().context("non-UTF8 policy path")?;
             if !crate::ops::is_client_file(normalized) {
                 continue;
             }
-            let owner = match (file.mod_id, file.addon_id) {
-                (Some(id), None) => id,
-                (None, Some(id)) => *addons.get(&id).context("orphaned addon file")?,
-                _ => bail!("ambiguous file ownership"),
-            };
-            let excluded = *mods.get(&owner).context("orphaned file owner")?;
-            if let Some(previous) = files.get(&path) {
+            // Keep ordinary reconciliation's group-only policy. Full diagnostic
+            // availability also suppresses disabled owners; actual preparation
+            // and start adapter changes belong to the later slices.
+            let excluded = facts.owners[&file.owner].excluded
+                || (effective_availability && !facts.enabled(file));
+            if let Some(previous) = files.get_mut(&path) {
                 if previous.excluded != excluded
-                    || previous.hash != file.file_hash
-                    || previous.size != file.file_size
+                    || previous.hash != file.hash
+                    || previous.size != file.size
                 {
                     bail!("conflicting owners for tracked client path");
                 }
+                previous.legacy_pending |= file.pending;
             } else {
                 files.insert(
                     path,
                     PolicyFile {
                         excluded,
-                        hash: file.file_hash,
-                        size: file.file_size,
+                        hash: file.hash.clone(),
+                        size: file.size,
+                        legacy_pending: file.pending,
                     },
                 );
             }
         }
-        tx.commit()?;
         Ok(Self { files })
     }
 }
@@ -272,23 +328,10 @@ mod tests {
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
         std::fs::remove_dir_all(dirs.headless_overlay(1)).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 1).is_err());
+        // A forked child can still hold the same open file description until exec.
+        let _inherited = guard.file.try_clone().unwrap();
         drop(guard);
-        // Other parallel tests may be between fork and exec and briefly inherit
-        // this CLOEXEC fd. Only retry real busy, never namespace/permission errors.
-        let mut acquired = None;
-        for _ in 0..100 {
-            match super::PolicyOperationGuard::acquire(&dirs, 1) {
-                Ok(g) => {
-                    acquired = Some(g);
-                    break;
-                }
-                Err(e) if e.to_string().contains("busy") => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => panic!("unexpected guard reacquisition failure: {e:#}"),
-            }
-        }
-        assert!(acquired.is_some());
+        let _next = super::PolicyOperationGuard::acquire(&dirs, 1).unwrap();
         assert!(super::PolicyOperationGuard::acquire(&dirs, 0).is_err());
     }
 

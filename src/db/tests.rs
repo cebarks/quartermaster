@@ -4,6 +4,126 @@ fn test_db() -> Database {
     Database::open_in_memory().expect("failed to open in-memory database")
 }
 
+#[cfg(unix)]
+#[test]
+fn worker_open_must_reject_same_path_replacement_without_creating_a_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("quartermaster.db");
+    let replacement_path = temp.path().join("replacement.db");
+    let original = Database::open(&path).unwrap();
+    {
+        let replacement = Database::open(&replacement_path).unwrap();
+        replacement
+            .conn()
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+    }
+
+    let displaced = temp.path().join("displaced.db");
+    std::fs::rename(&path, &displaced).unwrap();
+    std::fs::rename(&replacement_path, &path).unwrap();
+
+    let result = original.open_worker_from(&path);
+    assert!(
+        result.is_err(),
+        "a path replacement must not become a worker DB"
+    );
+    assert!(
+        path.is_file(),
+        "the refusal must not remove the replacement"
+    );
+    assert!(
+        displaced.is_file(),
+        "the original database must remain intact"
+    );
+}
+
+#[test]
+fn worker_open_refuses_same_lineage_byte_clone_at_the_installation_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("quartermaster.db");
+    let clone_path = temp.path().join("clone.db");
+    let original = Database::open(&path).unwrap();
+    let original_state = original.headless_publication().unwrap();
+    original
+        .conn()
+        .execute("VACUUM INTO ?1", [clone_path.to_str().unwrap()])
+        .unwrap();
+    let clone = Database::open(&clone_path).unwrap();
+    assert_eq!(clone.headless_publication().unwrap(), original_state);
+    drop(clone);
+
+    let displaced = temp.path().join("displaced.db");
+    std::fs::rename(&path, &displaced).unwrap();
+    std::fs::rename(&clone_path, &path).unwrap();
+
+    assert!(original.open_worker_from(&path).is_err());
+    assert!(path.is_file());
+    assert!(displaced.is_file());
+}
+
+#[test]
+fn worker_open_binds_the_real_database_and_preserves_worker_pragmas() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("quartermaster.db");
+    let original = Database::open(&path).unwrap();
+    original
+        .conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS worker_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS worker_child(parent_id INTEGER REFERENCES worker_parent(id));",
+        )
+        .unwrap();
+
+    let worker = original.open_worker_from(&path).unwrap();
+    let foreign_keys: i64 = worker
+        .conn()
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap();
+    let busy_timeout: i64 = worker
+        .conn()
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+        .unwrap();
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(busy_timeout, 5000);
+    assert!(worker
+        .conn()
+        .execute("INSERT INTO worker_child(parent_id) VALUES (404)", [])
+        .is_err());
+    worker
+        .conn()
+        .execute("INSERT INTO worker_parent(id) VALUES (404)", [])
+        .unwrap();
+    assert_eq!(
+        original
+            .conn()
+            .query_row("SELECT id FROM worker_parent", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        404
+    );
+}
+
+#[test]
+fn worker_open_refuses_missing_database_without_recreating_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("quartermaster.db");
+    let original = Database::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(original.open_worker_from(&path).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn worker_open_refuses_in_memory_database_instead_of_guessing_a_path() {
+    let original = Database::open_in_memory().unwrap();
+    let path = tempfile::tempdir().unwrap().path().join("unused.db");
+
+    assert!(original.open_worker_from(&path).is_err());
+    assert!(!path.exists());
+}
+
 #[test]
 fn bundled_sqlite_version_is_patched() {
     let version = rusqlite::version_number();

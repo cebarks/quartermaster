@@ -1,5 +1,6 @@
-use std::fs::File;
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -17,16 +18,47 @@ pub(crate) fn rebaseline_selected_hashes(
     db: &Database,
     dirs: &QumaDirs,
     selected: &[i64],
+    transition: &crate::server_transition::TransitionGuard,
 ) -> Result<usize> {
+    transition.validate(dirs)?;
+    anyhow::ensure!(!selected.is_empty(), "select at least one pending file");
+    let selected_ids: std::collections::BTreeSet<_> = selected.iter().copied().collect();
+    anyhow::ensure!(
+        selected_ids.len() == selected.len(),
+        "duplicate selected file ID"
+    );
+    anyhow::ensure!(
+        db.certification_dirty_reason()?.is_none(),
+        "dirty publication state blocks legacy hash rebaselining"
+    );
+    let mut expected = db.headless_publication()?.stamp;
+    let pending = db.pending_file_rehashes()?;
+    let selected_pending: Vec<_> = pending
+        .into_iter()
+        .filter(|(file, _)| selected_ids.contains(&file.id))
+        .collect();
+    anyhow::ensure!(
+        selected_pending.len() == selected.len(),
+        "selected file is no longer a pending legacy record"
+    );
+    for (file, _) in &selected_pending {
+        anyhow::ensure!(
+            db.pending_rehash_owner_is_valid(file.id)?,
+            "selected file {} has missing or ambiguous ownership",
+            file.id
+        );
+    }
     let mut rebaselined = 0;
-    for (file, disabled) in db.pending_file_rehashes()? {
-        if !selected.contains(&file.id) {
-            continue;
-        }
+    for (file, disabled) in selected_pending {
         let recovered = (|| -> Result<_> {
             let relative = relative_path(&file.file_path)?;
             let mut source = open_visible_file(dirs, &relative, disabled)?;
             let before = source.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                before.is_file() && before.nlink() == 1,
+                "source is not a single-link regular file"
+            );
             let size = i64::try_from(before.len()).context("file size exceeds SQLite range")?;
             let hash = crate::spt::mods::compute_reader_hash(&mut source)?;
             #[cfg(test)]
@@ -54,9 +86,17 @@ pub(crate) fn rebaseline_selected_hashes(
         })();
         match recovered {
             Ok((hash, size)) => {
-                rebaselined += db
-                    .complete_file_rehash(&file, disabled, &hash, Some(size))
-                    .context("failed to complete pending file rehash")?;
+                if let Some((lineage, revision)) = db
+                    .complete_file_rehash(&file, disabled, &hash, Some(size), &expected)
+                    .context("failed to complete pending file rehash")?
+                {
+                    anyhow::ensure!(
+                        lineage == expected.lineage,
+                        "source lineage changed during rebaseline"
+                    );
+                    expected.revision = revision;
+                    rebaselined += 1;
+                }
             }
             Err(error) => {
                 tracing::warn!(
@@ -82,6 +122,7 @@ fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     (
         a.dev(),
         a.ino(),
+        a.nlink(),
         a.len(),
         a.mtime(),
         a.mtime_nsec(),
@@ -90,6 +131,7 @@ fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     ) == (
         b.dev(),
         b.ino(),
+        b.nlink(),
         b.len(),
         b.mtime(),
         b.mtime_nsec(),
@@ -105,7 +147,17 @@ fn rebaseline_pending_hashes(db: &Database, dirs: &QumaDirs) -> Result<usize> {
         .iter()
         .map(|(file, _)| file.id)
         .collect();
-    rebaseline_selected_hashes(db, dirs, &ids)
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let transition = crate::server_transition::TransitionGuard::try_acquire(dirs)?;
+    rebaseline_selected_hashes(db, dirs, &ids, &transition)
+}
+
+#[cfg(test)]
+fn rebaseline_selected_for_test(db: &Database, dirs: &QumaDirs, ids: &[i64]) -> Result<usize> {
+    let transition = crate::server_transition::TransitionGuard::try_acquire(dirs)?;
+    rebaseline_selected_hashes(db, dirs, ids, &transition)
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -114,7 +166,96 @@ fn is_not_found(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+#[derive(Default)]
+struct ProtectedDatabaseSources {
+    paths: HashSet<PathBuf>,
+    inodes: HashSet<(u64, u64)>,
+}
+
+impl ProtectedDatabaseSources {
+    fn load(dirs: &QumaDirs) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let db_path = dirs.db_path();
+        let parent = db_path
+            .parent()
+            .context("database path has no parent")?
+            .canonicalize()?;
+        let name = db_path
+            .file_name()
+            .context("database path has no filename")?;
+        let mut protected = Self::default();
+        for suffix in ["", "-shm", "-wal"] {
+            let mut component = name.to_os_string();
+            component.push(suffix);
+            let path = parent.join(component);
+            protected.paths.insert(path.clone());
+            match fs::metadata(&path) {
+                Ok(metadata) => {
+                    protected.inodes.insert((metadata.dev(), metadata.ino()));
+                    if let Ok(canonical) = fs::canonicalize(&path) {
+                        protected.paths.insert(canonical);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(protected)
+    }
+
+    fn contains(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.paths.contains(path) || self.inodes.contains(&(metadata.dev(), metadata.ino()))
+    }
+}
+
+enum LayerSourceMetadata {
+    Missing,
+    Whiteout,
+    Regular(fs::Metadata),
+}
+
+fn preflight_layer_source(
+    root: &Path,
+    layer: &ScopedDir,
+    relative: &Path,
+    protected_db: &ProtectedDatabaseSources,
+) -> Result<LayerSourceMetadata> {
+    use std::os::unix::fs::MetadataExt;
+
+    let resolved = layer.resolve(relative)?;
+    let scope_root = root.canonicalize()?;
+    let candidate = scope_root.join(&resolved);
+    if protected_db.paths.contains(&candidate) {
+        bail!("tracked file aliases a protected SQLite database path");
+    }
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LayerSourceMetadata::Missing)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("tracked source changed during metadata preflight");
+    }
+    if protected_db.contains(&candidate, &metadata) {
+        bail!("tracked file aliases a protected SQLite database inode");
+    }
+    if !metadata.is_file() {
+        if layer.is_native_whiteout(&resolved)? {
+            return Ok(LayerSourceMetadata::Whiteout);
+        }
+        bail!("effective source is not a regular file");
+    }
+    anyhow::ensure!(metadata.nlink() == 1, "effective source is hard-linked");
+    layer.verify_identity()?;
+    Ok(LayerSourceMetadata::Regular(metadata))
+}
+
 fn open_visible_file(dirs: &QumaDirs, relative: &Path, disabled: bool) -> Result<File> {
+    let protected_db = ProtectedDatabaseSources::load(dirs)?;
     let roots = if disabled {
         vec![dirs.disabled_dir()]
     } else if dirs.is_legacy() {
@@ -132,15 +273,31 @@ fn open_visible_file(dirs: &QumaDirs, relative: &Path, disabled: bool) -> Result
             Err(error) if is_not_found(&error) => continue,
             Err(error) => return Err(error),
         };
-        match layer.read_overlay_file(relative) {
-            Ok(Some(file)) => return Ok(file),
-            Ok(None) => bail!("tracked file is hidden by an overlay whiteout"),
-            Err(error) if is_not_found(&error) => {
+        match preflight_layer_source(&root, &layer, relative, &protected_db)? {
+            LayerSourceMetadata::Missing => {
                 if layer.blocks_lower_layer(relative)? {
                     bail!("tracked file is hidden by an upper layer");
                 }
             }
-            Err(error) => return Err(error),
+            LayerSourceMetadata::Whiteout => {
+                bail!("tracked file is hidden by an overlay whiteout");
+            }
+            LayerSourceMetadata::Regular(expected) => match layer.read_overlay_file(relative) {
+                Ok(Some(file)) => {
+                    anyhow::ensure!(
+                        same_identity(&expected, &file.metadata()?),
+                        "source changed between metadata preflight and open"
+                    );
+                    return Ok(file);
+                }
+                Ok(None) => bail!("tracked file is hidden by an overlay whiteout"),
+                Err(error) if is_not_found(&error) => {
+                    if layer.blocks_lower_layer(relative)? {
+                        bail!("tracked file is hidden by an upper layer");
+                    }
+                }
+                Err(error) => return Err(error),
+            },
         }
     }
     bail!("tracked file is unavailable")
@@ -560,11 +717,257 @@ mod tests {
             }),
         );
         assert_eq!(
-            rebaseline_selected_hashes(&fixture.db, &fixture.dirs, &[id]).unwrap(),
+            rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[id]).unwrap(),
             0
         );
         assert!(fixture.file(id).file_hash.is_none());
         assert_eq!(fixture.file(id).file_path, "new-name.dll");
+        assert_eq!(fixture.remaining(), 1);
+    }
+
+    #[test]
+    fn owner_drift_after_hash_keeps_the_selected_claim_pending() {
+        let fixture = Fixture::new(false);
+        let other_mod = fixture
+            .db
+            .insert_mod(
+                Some(7002),
+                Some(2),
+                "Other",
+                None,
+                "1.0",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let id = fixture.pending("owner-drift.dll", false);
+        let path = write(&fixture.dirs.spt_server, "owner-drift.dll", b"abc");
+        let db_path = fixture.dirs.db_path();
+        AFTER_READ.lock().insert(
+            path,
+            Box::new(move || {
+                rusqlite::Connection::open(db_path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE installed_files SET mod_id = ?1 WHERE id = ?2",
+                        rusqlite::params![other_mod, id],
+                    )
+                    .unwrap();
+            }),
+        );
+
+        assert_eq!(
+            rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[id]).unwrap(),
+            0
+        );
+        assert!(fixture.file(id).file_hash.is_none());
+        assert_eq!(fixture.file(id).mod_id, Some(other_mod));
+        assert_eq!(fixture.remaining(), 1);
+    }
+
+    #[test]
+    fn refuses_db_named_and_database_inode_sources_before_payload_open() {
+        use crate::spt::scoped::PAYLOAD_OPEN_ATTEMPTS;
+
+        for path in [
+            "quartermaster.db",
+            "quartermaster.db-shm",
+            "quartermaster.db-wal",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let install = temp.path().join("legacy-install");
+            std::fs::create_dir_all(&install).unwrap();
+            let dirs = QumaDirs::from_legacy(install.clone());
+            let db = Database::open(&temp.path().join("separate-test-db.sqlite")).unwrap();
+            let owner = db
+                .insert_mod(
+                    Some(7001),
+                    Some(1),
+                    "Legacy",
+                    None,
+                    "1",
+                    "forge",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let id = db.insert_file(owner, path, None, None).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO pending_file_rehashes(file_id) VALUES (?1)",
+                    [id],
+                )
+                .unwrap();
+            write(&install, path, b"inert synthetic database-named bytes");
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+            let guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+
+            assert_eq!(
+                rebaseline_selected_hashes(&db, &dirs, &[id], &guard).unwrap(),
+                0,
+                "{path}"
+            );
+            PAYLOAD_OPEN_ATTEMPTS.with(|count| assert_eq!(count.get(), 0, "opened {path}"));
+            assert!(
+                db.get_all_tracked_files().unwrap()[0].file_hash.is_none(),
+                "{path}"
+            );
+            assert_eq!(db.pending_file_rehashes().unwrap().len(), 1, "{path}");
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("legacy-install");
+        std::fs::create_dir_all(&install).unwrap();
+        let dirs = QumaDirs::from_legacy(install.clone());
+        let db = Database::open(&temp.path().join("separate-test-db.sqlite")).unwrap();
+        let owner = db
+            .insert_mod(
+                Some(7001),
+                Some(1),
+                "Legacy",
+                None,
+                "1",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let id = db
+            .insert_file(owner, "alias-to-db.dll", None, None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pending_file_rehashes(file_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+        let inert_db_name = write(&install, "quartermaster.db", b"inert protected inode");
+        std::fs::hard_link(inert_db_name, install.join("alias-to-db.dll")).unwrap();
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+        let guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+
+        assert_eq!(
+            rebaseline_selected_hashes(&db, &dirs, &[id], &guard).unwrap(),
+            0
+        );
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| assert_eq!(count.get(), 0, "opened DB inode alias"));
+        assert!(db.get_all_tracked_files().unwrap()[0].file_hash.is_none());
+        assert_eq!(db.pending_file_rehashes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unsafe_upper_db_alias_does_not_fall_back_to_safe_lower_payload() {
+        use crate::spt::scoped::PAYLOAD_OPEN_ATTEMPTS;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = QumaDirs::from_root(temp.path().join("install"));
+        std::fs::create_dir_all(&dirs.spt_server).unwrap();
+        std::fs::create_dir_all(dirs.runtime_upper()).unwrap();
+        let db = Database::open(&temp.path().join("separate-test-db.sqlite")).unwrap();
+        let owner = db
+            .insert_mod(
+                Some(7001),
+                Some(1),
+                "Legacy",
+                None,
+                "1",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let relative = "BepInEx/plugins/payload.dll";
+        let id = db.insert_file(owner, relative, None, None).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pending_file_rehashes(file_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+        let protected_main = write(&dirs.root, "quartermaster.db", b"inert synthetic DB bytes");
+        let upper_alias = dirs.runtime_upper().join(relative);
+        std::fs::create_dir_all(upper_alias.parent().unwrap()).unwrap();
+        std::fs::hard_link(protected_main, &upper_alias).unwrap();
+        write(&dirs.spt_server, relative, b"safe lower fallback");
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+        let guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+
+        assert_eq!(
+            rebaseline_selected_hashes(&db, &dirs, &[id], &guard).unwrap(),
+            0
+        );
+        PAYLOAD_OPEN_ATTEMPTS
+            .with(|count| assert_eq!(count.get(), 0, "opened unsafe upper or lower fallback"));
+        assert!(db.get_all_tracked_files().unwrap()[0].file_hash.is_none());
+        assert_eq!(db.pending_file_rehashes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn second_effective_source_pass_preflights_db_alias_before_payload_open() {
+        use crate::spt::scoped::PAYLOAD_OPEN_ATTEMPTS;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("legacy-install");
+        std::fs::create_dir_all(&install).unwrap();
+        let dirs = QumaDirs::from_legacy(install.clone());
+        let db = Database::open(&temp.path().join("separate-test-db.sqlite")).unwrap();
+        let owner = db
+            .insert_mod(
+                Some(7001),
+                Some(1),
+                "Legacy",
+                None,
+                "1",
+                "forge",
+                None,
+                None,
+            )
+            .unwrap();
+        let id = db.insert_file(owner, "tracked.dll", None, None).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pending_file_rehashes(file_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+        let source = write(&install, "tracked.dll", b"initial bytes");
+        write(&install, "quartermaster.db", b"inert synthetic DB bytes");
+        let source_path = source.clone();
+        let protected_path = install.join("quartermaster.db");
+        AFTER_READ.lock().insert(
+            source,
+            Box::new(move || {
+                std::fs::remove_file(&source_path).unwrap();
+                symlink(protected_path, source_path).unwrap();
+            }),
+        );
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+        let guard = crate::server_transition::TransitionGuard::try_acquire(&dirs).unwrap();
+
+        assert_eq!(
+            rebaseline_selected_hashes(&db, &dirs, &[id], &guard).unwrap(),
+            0
+        );
+        PAYLOAD_OPEN_ATTEMPTS
+            .with(|count| assert_eq!(count.get(), 1, "second pass opened protected target"));
+        assert!(db.get_all_tracked_files().unwrap()[0].file_hash.is_none());
+        assert_eq!(db.pending_file_rehashes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_hard_linked_effective_sources() {
+        let fixture = Fixture::new(false);
+        let id = fixture.pending("linked.dll", false);
+        let source = write(&fixture.dirs.spt_server, "linked.dll", b"abc");
+        std::fs::hard_link(&source, fixture.dirs.spt_server.join("alias.dll")).unwrap();
+
+        assert_eq!(
+            rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[id]).unwrap(),
+            0
+        );
+        assert!(fixture.file(id).file_hash.is_none());
         assert_eq!(fixture.remaining(), 1);
     }
 
@@ -579,7 +982,7 @@ mod tests {
             Box::new(move || std::fs::write(changed, b"def").unwrap()),
         );
         assert_eq!(
-            rebaseline_selected_hashes(&fixture.db, &fixture.dirs, &[id]).unwrap(),
+            rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[id]).unwrap(),
             0
         );
         assert!(fixture.file(id).file_hash.is_none());
@@ -589,12 +992,13 @@ mod tests {
     #[test]
     fn explicit_selection_rebaselines_only_requested_pending_files() {
         let fixture = Fixture::new(false);
+        let before = fixture.db.headless_publication().unwrap().stamp;
         let selected = fixture.pending("chosen.dll", false);
         let other = fixture.pending("other.dll", false);
         write(&fixture.dirs.spt_server, "chosen.dll", b"abc");
         write(&fixture.dirs.spt_server, "other.dll", b"abc");
         assert_eq!(
-            rebaseline_selected_hashes(&fixture.db, &fixture.dirs, &[selected]).unwrap(),
+            rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[selected]).unwrap(),
             1
         );
         assert_eq!(
@@ -603,6 +1007,9 @@ mod tests {
         );
         assert!(fixture.file(other).file_hash.is_none());
         assert_eq!(fixture.remaining(), 1);
+        let after = fixture.db.headless_publication().unwrap().stamp;
+        assert_eq!(after.lineage, before.lineage);
+        assert!(after.revision > before.revision);
     }
 
     #[test]
@@ -622,18 +1029,20 @@ mod tests {
             "INSERT INTO legacy_file_hashes (file_id, algorithm, hash) VALUES (?1, 'xxh3_64', ?2)",
             rusqlite::params![selected, "78af5f94892f3950"],
         ).unwrap();
-        assert_eq!(
-            fixture
-                .db
-                .complete_file_rehash(
-                    &fixture.file(selected),
-                    false,
-                    "06b05ab6733a618578af5f94892f3950",
-                    Some(3)
-                )
-                .unwrap(),
-            1
-        );
+        let expected = fixture.db.headless_publication().unwrap().stamp;
+        let completed = fixture
+            .db
+            .complete_file_rehash(
+                &fixture.file(selected),
+                false,
+                "06b05ab6733a618578af5f94892f3950",
+                Some(3),
+                &expected,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.0, expected.lineage);
+        assert!(completed.1 > expected.revision);
         assert_eq!(
             fixture.file(selected).file_hash.as_deref(),
             Some("06b05ab6733a618578af5f94892f3950")
@@ -653,21 +1062,78 @@ mod tests {
     }
 
     #[test]
+    fn guarded_rebaseline_refuses_dirty_or_pending_update_state_without_effects() {
+        for dirty in ["active", "orphan", "pending_update"] {
+            let fixture = Fixture::new(false);
+            let id = fixture.pending("guarded.dll", false);
+            let path = write(&fixture.dirs.spt_server, "guarded.dll", b"payload");
+            let stamp = fixture.db.headless_publication().unwrap().stamp;
+            match dirty {
+                "active" => {
+                    fixture.db.conn().execute(
+                        "UPDATE headless_publication SET active_id = 'stray', active_kind = 'mod' WHERE id = 1",
+                        [],
+                    ).unwrap();
+                }
+                "orphan" => {
+                    fixture
+                        .db
+                        .conn()
+                        .execute(
+                            "INSERT INTO headless_publication_intents
+                         (id, lineage, predecessor_revision, target_id, target_kind, phase,
+                          before_facts, affected_facts, stage_path, final_path, stage_identity,
+                          receipt_identity, receipt_sha256, metadata_before, metadata_after)
+                         SELECT 'orphan', lineage, revision, 'orphan', 'mod', 'intent', '[]', '[]',
+                                'stage', 'final', 'identity', 'receipt', 'digest', '{}', '{}'
+                         FROM headless_publication WHERE id = 1",
+                            [],
+                        )
+                        .unwrap();
+                }
+                "pending_update" => {
+                    fixture
+                        .db
+                        .insert_pending_update(fixture.mod_id, 1, "2", "[]", "[]")
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = std::fs::read(&path).unwrap();
+            let result = rebaseline_selected_for_test(&fixture.db, &fixture.dirs, &[id]);
+
+            assert!(result.is_err(), "{dirty}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{dirty}");
+            assert!(fixture.file(id).file_hash.is_none(), "{dirty}");
+            assert_eq!(fixture.remaining(), 1, "{dirty}");
+            let after_revision: i64 = fixture
+                .db
+                .conn()
+                .query_row(
+                    "SELECT revision FROM headless_publication WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(after_revision, stamp.revision, "{dirty}");
+        }
+    }
+
+    #[test]
     fn completion_preserves_a_newer_hash() {
         let fixture = Fixture::new(false);
         let id = fixture.pending("changed.dll", false);
         let captured = fixture.file(id);
+        let expected = fixture.db.headless_publication().unwrap().stamp;
         fixture
             .db
             .update_file_hash(id, "1111111111111111", Some(99))
             .unwrap();
-        assert_eq!(
-            fixture
-                .db
-                .complete_file_rehash(&captured, false, "9555e8555c62dcfd", Some(5))
-                .unwrap(),
-            0
-        );
+        assert!(fixture
+            .db
+            .complete_file_rehash(&captured, false, "9555e8555c62dcfd", Some(5), &expected)
+            .unwrap()
+            .is_none());
         assert_eq!(
             fixture.file(id).file_hash.as_deref(),
             Some("1111111111111111")
@@ -688,9 +1154,16 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;",
             )
             .unwrap();
+        let expected = fixture.db.headless_publication().unwrap().stamp;
         assert!(fixture
             .db
-            .complete_file_rehash(&fixture.file(id), false, "9555e8555c62dcfd", Some(5))
+            .complete_file_rehash(
+                &fixture.file(id),
+                false,
+                "9555e8555c62dcfd",
+                Some(5),
+                &expected,
+            )
             .is_err());
         assert!(fixture.file(id).file_hash.is_none());
         assert_eq!(fixture.remaining(), 1);

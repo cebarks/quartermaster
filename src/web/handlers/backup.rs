@@ -77,12 +77,22 @@ pub async fn create_mod_backup(
         return Err(WebError::Forbidden.into());
     }
     let mod_db_id = path.into_inner();
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
 
     web::block(move || {
-        let db = db.lock();
+        transition.validate(&dirs)?;
+        let db = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        ensure_clean_capture_source(&db)?;
+        db.get_mod(mod_db_id)?
+            .ok_or_else(|| anyhow::anyhow!("mod {mod_db_id} not found"))?;
         crate::backup::backup_mod(&db, &dirs, &config, mod_db_id, "manual")
     })
     .await
@@ -154,20 +164,42 @@ pub async fn restore_backup(
     }
 
     let is_full = backup_type == "full";
-    let db = state.db.clone();
-    let svm = state.svm.clone();
+    let app_db = state.db.clone();
+    let prepared = crate::server_transition::prepare_update(
+        guard,
+        &config,
+        &dirs,
+        state.container_mgr.as_deref(),
+        Some(state.svm.clone()),
+    )
+    .await
+    .map_err(|error| restore_error(&dirs, error))?;
 
-    web::block(move || {
-        let _svm = svm.write();
-        let db = db.lock();
+    web::block(move || -> anyhow::Result<()> {
+        prepared.validate(&dirs)?;
+        let _svm = prepared.svm().map(|svm| svm.write());
+        let db_owned = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
         match backup_type.as_str() {
-            "mod" => crate::backup::restore_mod_backup(&db, &dirs, &config, backup_db_id, &guard)?,
-            "full" => {
-                crate::backup::restore_full_backup(&db, &dirs, &config, backup_db_id, &guard)?
-            }
+            "mod" => crate::backup::restore_mod_backup_prepared(
+                &prepared,
+                &db_owned,
+                &dirs,
+                &config,
+                backup_db_id,
+            )?,
+            "full" => crate::backup::restore_full_backup_prepared(
+                &prepared,
+                &db_owned,
+                &dirs,
+                &config,
+                backup_db_id,
+            )?,
             _ => anyhow::bail!("unknown backup type: {backup_type}"),
         }
-        Ok::<_, anyhow::Error>(())
+        Ok(())
     })
     .await
     .map_err(|error| restore_error(&state.dirs, error.into()))?
@@ -190,9 +222,30 @@ fn restore_error(dirs: &crate::dirs::QumaDirs, error: anyhow::Error) -> WebError
     if crate::server_transition::restore_recovery_pending(dirs) {
         tracing::warn!(err = %error, "Restore recovery required");
         WebError::RestoreRecoveryRequired
+    } else if format!("{error:#}").contains("Restore committed but publication is unresolved")
+        || format!("{error:#}").contains("Restore committed but its recovery marker")
+    {
+        tracing::warn!(err = %error, "Restore committed; publication unresolved");
+        WebError::Conflict(
+            "Restore committed, but its publication is unresolved. Keep the server stopped and verify publication before retrying."
+                .into(),
+        )
+    } else if format!("{error:#}").contains("Restore rolled back but publication") {
+        tracing::warn!(err = %error, "Restore rolled back; publication unresolved");
+        WebError::Conflict(
+            "Restore rolled back, but its publication is unresolved. Keep the server stopped and verify publication before retrying."
+                .into(),
+        )
     } else {
         WebError::from(error)
     }
+}
+
+fn ensure_clean_capture_source(db: &crate::db::Database) -> anyhow::Result<()> {
+    if let Some(reason) = db.certification_dirty_reason()? {
+        anyhow::bail!("cannot capture backup from dirty source: {reason}");
+    }
+    Ok(())
 }
 
 // --- Admin backup management ---
@@ -252,12 +305,20 @@ pub async fn create_full_backup(
         return Err(WebError::Forbidden.into());
     }
 
-    let db = state.db.clone();
+    let app_db = state.db.clone();
     let dirs = Arc::clone(&state.dirs);
     let config = state.config_cloned();
+    let transition = crate::server_transition::acquire(&dirs)
+        .await
+        .map_err(WebError::from)?;
 
     web::block(move || {
-        let db = db.lock();
+        transition.validate(&dirs)?;
+        let db = {
+            let original = app_db.lock();
+            original.open_worker_from(&dirs.db_path())?
+        };
+        ensure_clean_capture_source(&db)?;
         crate::backup::backup_full(&db, &dirs, &config)
     })
     .await

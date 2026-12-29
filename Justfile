@@ -10,6 +10,10 @@ check:
 test:
     cargo test
 
+# Temp-only SQLite backup-peer model and lifecycle/containment checks (Linux).
+test-sqlite-guardrails:
+    python3 -m unittest discover -s scripts -p 'test_sqlite_backup_lifetime.py' -v
+
 # Execute generated Linux and (when available) PowerShell client bootstraps.
 test-bootstrap *ARGS:
     python3 scripts/test_bootstrap.py {{ARGS}}

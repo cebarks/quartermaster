@@ -1149,7 +1149,20 @@ fn workbench_update_addon_prerequisite_drift() {
             let path = old.items[0].artifact.as_ref().unwrap().path.clone();
             let bytes = std::fs::read(&path).unwrap();
             let config = app.app_state.config.read().clone();
-            let result = spt_quartermaster::ops::install_mod_from_archive(
+            let guard = spt_quartermaster::server_transition::acquire(app.dirs())
+                .await
+                .unwrap();
+            let prepared = spt_quartermaster::server_transition::prepare_update(
+                guard,
+                &config,
+                app.dirs(),
+                app.app_state.container_mgr.as_deref(),
+                None,
+            )
+            .await
+            .unwrap();
+            let result = spt_quartermaster::ops::install_mod_from_archive_prepared(
+                &prepared,
                 &spt_quartermaster::ops::InstallRequest {
                     db: &app.db.lock(),
                     dirs: app.dirs(),
@@ -1169,6 +1182,7 @@ fn workbench_update_addon_prerequisite_drift() {
                 result.unwrap_err().to_string().contains("protected"),
                 "direct CLI primitive must honor an add-on's installed prerequisite"
             );
+            drop(prepared);
             app.db.lock().update_mod(id, 301, "1.1").unwrap();
             let changed = review(&app.db.lock(), ReviewScope::Protected).unwrap();
             assert!(changed.items[0].blocked_reason.is_some());
@@ -1293,12 +1307,22 @@ async fn source_updates() {
                         .unwrap()
                     }
                 };
-                let live = app
-                    .dirs()
-                    .mod_overlay()
-                    .join("SPT/user/mods/source/payload");
+                let relative = "SPT/user/mods/source/payload";
+                let live = app.dirs().mod_overlay().join(relative);
                 std::fs::create_dir_all(live.parent().unwrap()).unwrap();
-                std::fs::write(&live, b"old bytes").unwrap();
+                let old_bytes = b"old bytes";
+                std::fs::write(&live, old_bytes).unwrap();
+                let hash = spt_quartermaster::spt::mods::compute_hash_public(old_bytes);
+                {
+                    let db = app.db.lock();
+                    let size = Some(old_bytes.len() as i64);
+                    if addon {
+                        db.insert_addon_file(id, relative, Some(&hash), size)
+                            .unwrap();
+                    } else {
+                        db.insert_file(id, relative, Some(&hash), size).unwrap();
+                    }
+                }
                 app.login_as("admin", "password").await;
                 let csrf = app.csrf_token_from("/quma/mods").await;
                 let route = if addon {
@@ -1333,9 +1357,16 @@ async fn source_updates() {
                     )
                     .await;
                 assert_eq!(response.status(), StatusCode::SEE_OTHER);
-                assert_eq!(std::fs::read(&live).unwrap(), b"reviewed update");
-                assert!(app.db.lock().list_pending_ops().unwrap().is_empty());
                 let db = app.db.lock();
+                let outcomes = db.recent_queue_outcomes().unwrap();
+                assert!(
+                    outcomes.iter().any(|outcome| {
+                        outcome.row_id == batch.items[0].row_id && outcome.status == "applied"
+                    }),
+                    "reviewed Apply did not complete (addon={addon}, running={running}, queue={queue_changes}): {outcomes:#?}"
+                );
+                assert_eq!(std::fs::read(&live).unwrap(), b"reviewed update");
+                assert!(db.list_pending_ops().unwrap().is_empty());
                 if addon {
                     assert_eq!(db.get_addon(id).unwrap().unwrap().version, "2.0");
                 } else {

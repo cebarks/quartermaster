@@ -3,6 +3,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BundleManifestEntry {
+    pub mod_path: String,
+    pub file_name: String,
+    pub crc: u32,
+    pub size: u64,
+}
+
 pub struct PingResult {
     pub ok: bool,
     pub latency_ms: u64,
@@ -132,6 +141,19 @@ impl SptClient {
         Ok(reply.response)
     }
 
+    pub async fn bundle_manifest(&self) -> Result<Vec<BundleManifestEntry>> {
+        let resp = self
+            .client
+            .get(format!("{}/singleplayer/bundles", self.base_url))
+            .header("responsecompressed", "0")
+            .send()
+            .await
+            .context("failed to reach SPT bundle manifest")?
+            .error_for_status()
+            .context("SPT bundle manifest returned error")?;
+        resp.json().await.context("invalid SPT bundle manifest")
+    }
+
     pub async fn headless_clients(&self) -> Result<crate::spt::headless::GetHeadlessesResponse> {
         let resp = self
             .client
@@ -174,6 +196,13 @@ impl SptClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_url(url: &str) -> Result<Self> {
+        let mut client = Self::new("127.0.0.1", 6969)?;
+        client.base_url = url.to_owned();
+        Ok(client)
     }
 }
 
@@ -233,29 +262,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_posts_uncompressed_json_once() {
+    async fn registration_posts_uncompressed_json_once_per_edition() {
         use wiremock::matchers::{body_json, header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/launcher/v2/register"))
-            .and(header("requestcompressed", "0"))
-            .and(header("responsecompressed", "0"))
-            .and(body_json(
-                serde_json::json!({"username":"alice", "edition":"Standard"}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "Response":true,"Profiles":[{"username":"alice","profileId":"alice-id"}]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
         let mut client = SptClient::new("127.0.0.1", 6969).unwrap();
         client.base_url = server.uri();
-        assert_eq!(
-            client.register_profile("alice", "Standard").await.unwrap(),
-            "alice-id"
-        );
+        for edition in [
+            "Standard",
+            "Left Behind",
+            "Prepare To Escape",
+            "Edge Of Darkness",
+            "Unheard",
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/launcher/v2/register"))
+                .and(header("requestcompressed", "0"))
+                .and(header("responsecompressed", "0"))
+                .and(body_json(
+                    serde_json::json!({"username":"alice", "edition":edition}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Response":true,"Profiles":[{"username":"alice","profileId":"alice-id"}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client.register_profile("alice", edition).await.unwrap(),
+                "alice-id"
+            );
+        }
     }
 
     #[test]

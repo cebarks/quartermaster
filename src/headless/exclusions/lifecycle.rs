@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::Mutex;
 
-use super::{runtime, PolicyOperationGuard, PolicySnapshot};
+use super::{runtime, PolicyOperationGuard, PolicySnapshot, PreparationGuard};
 use crate::{container::ContainerManager, db::Database, dirs::QumaDirs};
 
 pub(crate) fn acquire(dirs: &QumaDirs, client: u32) -> Result<Arc<PolicyOperationGuard>> {
@@ -28,12 +28,13 @@ pub(crate) fn current_policy(db: &Mutex<Database>) -> Result<PolicySnapshot> {
 pub(crate) async fn start_locked(
     manager: &ContainerManager,
     dirs: &QumaDirs,
+    spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<()> {
     let policy = current_policy(db)?;
-    runtime::prepare_stopped_client(manager, dirs, policy, client, guard.clone()).await?;
+    runtime::prepare_stopped_client(manager, dirs, spt, policy, client, guard.clone()).await?;
     guard.validate(dirs, client)?;
     manager.start(&format!("fika-headless-{client}")).await
 }
@@ -41,14 +42,15 @@ pub(crate) async fn start_locked(
 pub(crate) async fn restart_locked(
     manager: &ContainerManager,
     dirs: &QumaDirs,
+    spt: &crate::spt::server::SptClient,
     db: &Mutex<Database>,
     client: u32,
-    guard: Arc<PolicyOperationGuard>,
+    guard: PreparationGuard,
 ) -> Result<()> {
     guard.validate(dirs, client)?;
     let name = format!("fika-headless-{client}");
     if manager.is_running(&name).await? {
         manager.stop(&name).await?;
     }
-    start_locked(manager, dirs, db, client, guard).await
+    start_locked(manager, dirs, spt, db, client, guard).await
 }

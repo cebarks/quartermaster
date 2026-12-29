@@ -37,12 +37,14 @@ struct ClientView {
     state: ClientState,
     players: Vec<PlayerInfo>,
     alias: Option<String>,
+    sync: crate::headless::b1::status::SyncStatus,
 }
 
 fn resolve_clients(
     clients: Vec<ClientState>,
     names: &HashMap<String, String>,
     aliases: &HashMap<String, String>,
+    dirs: &QumaDirs,
 ) -> Vec<ClientView> {
     clients
         .into_iter()
@@ -59,10 +61,12 @@ fn resolve_clients(
                 .profile_id
                 .as_ref()
                 .and_then(|pid| aliases.get(pid).cloned());
+            let sync = crate::headless::b1::status::SyncStatus::read(dirs, state.index);
             ClientView {
                 state,
                 players,
                 alias,
+                sync,
             }
         })
         .collect()
@@ -76,6 +80,7 @@ struct HeadlessPageTemplate {
     csrf_token: String,
     nav: NavContext,
     config: Config,
+    headless_location: String,
     restart_policy: String,
     headless_clients: Vec<ClientView>,
     headless_converging: bool,
@@ -95,6 +100,7 @@ struct ClientDetailTemplate {
     client: ClientView,
     session_stats: Vec<crate::db::headless_stats::HeadlessSessionRow>,
     headless_image: String,
+    delete_warning: String,
 }
 
 #[derive(Template)]
@@ -260,12 +266,13 @@ pub async fn headless_page(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let headless_clients = resolve_clients(headless_clients, &profile_names, &aliases);
+    let headless_clients = resolve_clients(headless_clients, &profile_names, &aliases, &dirs);
     let tmpl = HeadlessPageTemplate {
         user,
         flash,
         csrf_token,
         nav: NavContext::from_state(&state),
+        headless_location: state.dirs.headless_base.display().to_string(),
         config,
         restart_policy,
         headless_clients,
@@ -306,7 +313,7 @@ pub async fn client_detail(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let client = resolve_clients(vec![client], &profile_names, &aliases)
+    let client = resolve_clients(vec![client], &profile_names, &aliases, &dirs)
         .into_iter()
         .next()
         .ok_or(WebError::NotFound)?;
@@ -321,12 +328,34 @@ pub async fn client_detail(
     .map_err(WebError::from)?
     .unwrap_or_default();
 
-    let headless_image = state
-        .config()
+    let config = state.config();
+    let headless_image = config
         .headless
         .as_ref()
         .map(|h| h.resolve_image((index - 1) as usize).to_string())
         .unwrap_or_default();
+    let delete_warning = if let Some(headless) =
+        config.headless.as_ref().filter(|h| h.immutable_generations)
+    {
+        let affected = (index..=headless.client_count())
+            .map(|i| format!("client {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let preserved = (1..index)
+            .map(|i| format!("client {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rebuild = if index < headless.client_count() {
+            "Surviving suffix clients will be renumbered; rebuild requires fresh private roots and bootstrap. "
+        } else {
+            "No surviving client needs a rebuild or bootstrap. "
+        };
+        format!("Delete client {index}? Stop and retire {affected}; private state will be archived. {rebuild}Survivor profile assignments will be preserved. {}",
+            if preserved.is_empty() { "There is no lower prefix to preserve.".into() }
+            else { format!("{preserved} will be preserved untouched.") })
+    } else {
+        format!("Delete headless client {index}? This will stop and remove the container.")
+    };
 
     let tmpl = ClientDetailTemplate {
         user,
@@ -336,6 +365,7 @@ pub async fn client_detail(
         client,
         session_stats,
         headless_image,
+        delete_warning,
     };
     Ok(web::Html::new(tmpl.render().map_err(WebError::from)?))
 }
@@ -845,7 +875,7 @@ pub async fn client_status_partial(
     let dirs = Arc::clone(&state.dirs);
     let profile_names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let clients = resolve_clients(clients, &profile_names, &aliases);
+    let clients = resolve_clients(clients, &profile_names, &aliases, &dirs);
     let tmpl = ClientsStatusPartialTemplate {
         clients,
         user,
@@ -1090,7 +1120,7 @@ pub async fn client_start_raid(
     {
         Ok(()) => set_flash(
             &session,
-            &format!("Raid started on client {index}"),
+            &format!("Raid start requested on client {index}"),
             FlashType::Success,
         ),
         Err(e) => set_flash(&session, &e.to_string(), FlashType::Error),
@@ -1210,7 +1240,7 @@ pub async fn dashboard_clients_status_partial(
     let dirs = Arc::clone(&state.dirs);
     let names = build_profile_names(&dirs);
     let aliases = build_client_aliases(&state.dirs);
-    let clients = resolve_clients(raw_clients.clone(), &names, &aliases);
+    let clients = resolve_clients(raw_clients.clone(), &names, &aliases, &dirs);
 
     let healthy_count = raw_clients
         .iter()

@@ -49,10 +49,6 @@ pub fn resolve_context(cli: &Cli) -> Result<CliContext> {
 
     crate::ops::cleanup_staging(&dirs);
 
-    if let Err(e) = crate::ops::migrate_disabled_to_stash(&db, &dirs) {
-        tracing::error!(err = %e, "failed to migrate disabled mods to stash");
-    }
-
     let forge = ForgeClient::new()?;
 
     let container_mgr = ContainerManager::new(config.container_stop_timeout).ok();

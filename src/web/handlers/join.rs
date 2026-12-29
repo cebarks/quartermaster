@@ -14,9 +14,9 @@ pub(crate) const DEFAULT_SERVER_NAME: &str = "SPT Server";
 const SPT_EDITIONS: &[&str] = &[
     "Standard",
     "Left Behind",
-    "Prepare for Escape",
-    "Edge of Darkness",
-    "The Unheard Edition",
+    "Prepare To Escape",
+    "Edge Of Darkness",
+    "Unheard",
 ];
 
 #[derive(serde::Deserialize)]
@@ -597,6 +597,34 @@ pub(crate) fn build_spt_server_url(external_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spt_editions_match_exact_registration_identifiers() {
+        assert_eq!(
+            SPT_EDITIONS,
+            &[
+                "Standard",
+                "Left Behind",
+                "Prepare To Escape",
+                "Edge Of Darkness",
+                "Unheard",
+            ]
+        );
+    }
+
+    #[test]
+    fn spt_editions_exclude_obsolete_display_names() {
+        for obsolete in [
+            "Prepare for Escape",
+            "Edge of Darkness",
+            "The Unheard Edition",
+        ] {
+            assert!(
+                !SPT_EDITIONS.contains(&obsolete),
+                "obsolete edition: {obsolete}"
+            );
+        }
+    }
 
     #[test]
     fn build_spt_server_url_normalizes_external_url() {

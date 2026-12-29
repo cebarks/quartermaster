@@ -1,7 +1,10 @@
 pub mod addons;
 pub mod backups;
 pub mod convoy;
+#[allow(dead_code)]
+pub(crate) mod headless_publication;
 pub mod headless_stats;
+pub(crate) mod lock_audit;
 pub mod logs;
 pub mod mods;
 pub mod notes;
@@ -20,6 +23,44 @@ use rusqlite::Connection;
 
 pub struct Database {
     conn: Connection,
+    // Device/inode identity captured when the SQLite connection was opened.
+    // This complements HasMoved, whose Unix VFS check compares inode only.
+    identity: Option<(u64, u64)>,
+    in_memory: bool,
+}
+
+static PARKED: std::sync::OnceLock<parking_lot::Mutex<Vec<std::fs::File>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn parked_descriptor_count() -> usize {
+    PARKED.get().map(|parked| parked.lock().len()).unwrap_or(0)
+}
+
+/// Raw validation descriptors bypass SQLite's deferred-close bookkeeping.
+/// Park on every exit: closing any descriptor for an inode cancels all of
+/// this process's POSIX locks on it, including live SQLite connections' locks.
+struct ParkOnDrop(Option<std::fs::File>);
+
+impl ParkOnDrop {
+    fn file(&self) -> &std::fs::File {
+        self.0
+            .as_ref()
+            .expect("validation file is parked only on drop")
+    }
+
+    fn file_mut(&mut self) -> &mut std::fs::File {
+        self.0
+            .as_mut()
+            .expect("validation file is parked only on drop")
+    }
+}
+
+impl Drop for ParkOnDrop {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            PARKED.get_or_init(Default::default).lock().push(file);
+        }
+    }
 }
 
 impl Database {
@@ -40,6 +81,10 @@ impl Database {
     /// bookkeeping is allowed. The database namespace must remain stable while
     /// this connection is in use (ordinary SQLite concurrent writers are fine).
     /// Missing sidecars, rollback journals and aliased/unsafe namespaces refuse.
+    /// The raw MAIN descriptor is parked for process lifetime, even on errors:
+    /// closing it would cancel this process's live SQLite POSIX locks. Sidecars
+    /// are never raw-opened; validated lstat identities are checked before and
+    /// after SQLite opens. This is startup/offline-only, not a per-request API.
     pub fn open_read_only(path: &Path) -> rusqlite::Result<Self> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -66,13 +111,7 @@ impl Database {
         if directory.uid() != unsafe { libc::geteuid() } || directory.mode() & 0o022 != 0 {
             return Err(invalid());
         }
-        let open = |p: &Path| -> rusqlite::Result<std::fs::File> {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(p)
-                .map_err(io_error)?;
-            let m = f.metadata().map_err(io_error)?;
+        let validate = |m: &std::fs::Metadata| -> rusqlite::Result<()> {
             // SAFETY: geteuid has no memory preconditions.
             if !m.is_file()
                 || m.nlink() != 1
@@ -81,11 +120,20 @@ impl Database {
             {
                 return Err(invalid());
             }
-            Ok(f)
+            Ok(())
         };
-        let mut main = open(path)?;
+        let mut main = ParkOnDrop(Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(io_error)?,
+        ));
+        let metadata = main.file().metadata().map_err(io_error)?;
+        validate(&metadata)?;
+        let identity = (metadata.dev(), metadata.ino());
         let mut header = [0u8; 20];
-        main.read_exact(&mut header).map_err(io_error)?;
+        main.file_mut().read_exact(&mut header).map_err(io_error)?;
         if &header[..16] != b"SQLite format 3\0" {
             return Err(invalid());
         }
@@ -104,10 +152,14 @@ impl Database {
         if exists(&sidecar("-journal"))? {
             return Err(invalid());
         }
-        let mut held = vec![(path.to_owned(), main)];
+        let mut inspected = vec![(path.to_owned(), metadata)];
         if header[18] == 2 || header[19] == 2 {
-            held.push((sidecar("-wal"), open(&sidecar("-wal"))?));
-            held.push((sidecar("-shm"), open(&sidecar("-shm"))?));
+            for suffix in ["-wal", "-shm"] {
+                let name = sidecar(suffix);
+                let metadata = std::fs::symlink_metadata(&name).map_err(io_error)?;
+                validate(&metadata)?;
+                inspected.push((name, metadata));
+            }
         } else if exists(&sidecar("-wal"))? || exists(&sidecar("-shm"))? {
             return Err(invalid());
         }
@@ -116,13 +168,12 @@ impl Database {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Force SQLite to join the actual WAL and establish native reader state
-        // while all inspected namespace inodes are still held.
+        // Join the real WAL before comparing the descriptor-pinned MAIN and
+        // both sidecar snapshots against their current namespace identities.
         conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))?;
-        for (name, file) in held {
-            let a = file.metadata().map_err(io_error)?;
-            let b = std::fs::symlink_metadata(name).map_err(io_error)?;
-            if a.dev() != b.dev() || a.ino() != b.ino() {
+        for (name, before) in inspected {
+            let current = std::fs::symlink_metadata(name).map_err(io_error)?;
+            if before.dev() != current.dev() || before.ino() != current.ino() {
                 return Err(invalid());
             }
         }
@@ -130,7 +181,157 @@ impl Database {
         if current.dev() != directory.dev() || current.ino() != directory.ino() {
             return Err(invalid());
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            identity: Some(identity),
+            in_memory: false,
+        })
+    }
+
+    /// Open an existing database for guarded recovery without creating files or
+    /// applying migrations. The caller must already hold the installation T.
+    pub(crate) fn open_existing_without_migration(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let identity = std::fs::symlink_metadata(path)
+            .map(|metadata| {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            })
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        Ok(Self {
+            conn,
+            identity: Some(identity),
+            in_memory: false,
+        })
+    }
+
+    /// Open a blocking worker connection only after binding it to this live
+    /// application connection. The worker never creates or migrates a database:
+    /// it must be the same stationary, unaliased installation inode as `self`.
+    /// The application mutex is held only while this check and open complete.
+    #[cfg(unix)]
+    pub(crate) fn open_worker_from(&self, expected_path: &Path) -> rusqlite::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let invalid = || rusqlite::Error::InvalidPath(expected_path.to_owned());
+        let expected = std::path::absolute(expected_path)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let connection_path = self
+            .conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(invalid)?;
+        let opened = std::path::absolute(connection_path)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if opened != expected {
+            return Err(invalid());
+        }
+
+        let validate_parent = |path: &Path| -> rusqlite::Result<()> {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let absolute_parent = std::path::absolute(parent)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let mut current = std::path::PathBuf::new();
+            for component in absolute_parent.components() {
+                current.push(component);
+                if std::fs::symlink_metadata(&current)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Err(invalid());
+                }
+            }
+            Ok(())
+        };
+        validate_parent(&expected)?;
+
+        let identity = |path: &Path| -> rusqlite::Result<(u64, u64)> {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            if !metadata.file_type().is_file()
+                || metadata.nlink() != 1
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o022 != 0
+            {
+                return Err(invalid());
+            }
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let original_before = identity(&expected)?;
+        if self.identity != Some(original_before) {
+            return Err(invalid());
+        }
+
+        let mut original_moved = -1;
+        self.conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut original_moved),
+        )?;
+        if original_moved != 0 {
+            return Err(invalid());
+        }
+
+        let worker = Self::open_existing_without_migration(&expected)?;
+        worker.conn.pragma_update(None, "foreign_keys", "ON")?;
+        let foreign_keys: i64 = worker
+            .conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        let busy_timeout: i64 = worker
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        if foreign_keys != 1 || busy_timeout != 5000 {
+            return Err(invalid());
+        }
+
+        let mut worker_moved = -1;
+        worker.conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut worker_moved),
+        )?;
+        let worker_path = worker
+            .conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(invalid)
+            .and_then(|path| {
+                std::path::absolute(path)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })?;
+        let worker_after = identity(&expected)?;
+        let original_after = identity(&expected)?;
+        if worker_moved != 0
+            || worker_path != expected
+            || worker.identity != Some(worker_after)
+            || self.identity != Some(original_after)
+            || original_before != worker_after
+            || original_before != original_after
+        {
+            return Err(invalid());
+        }
+
+        let mut original_moved_after = -1;
+        self.conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut original_moved_after),
+        )?;
+        if original_moved_after != 0 {
+            return Err(invalid());
+        }
+
+        Ok(worker)
+    }
+
+    /// In-memory and unsupported non-POSIX connections cannot be safely bound
+    /// to a path-based worker. Keep direct in-memory APIs on their original
+    /// connection instead of accepting an unverified replacement.
+    #[cfg(not(unix))]
+    pub(crate) fn open_worker_from(&self, expected_path: &Path) -> rusqlite::Result<Self> {
+        Err(rusqlite::Error::InvalidPath(expected_path.to_owned()))
     }
 
     /// Open a file-backed database, configure pragmas, and run migrations.
@@ -142,7 +343,9 @@ impl Database {
     #[allow(dead_code)] // used by integration tests
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::configure_and_migrate(conn)
+        let mut database = Self::configure_and_migrate(conn)?;
+        database.in_memory = true;
+        Ok(database)
     }
 
     pub fn begin_transaction(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
@@ -154,6 +357,10 @@ impl Database {
         &self.conn
     }
 
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
     fn configure_and_migrate(conn: Connection) -> rusqlite::Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -162,9 +369,28 @@ impl Database {
         schema::run_migrations(&conn)?;
         rbac::sync_builtin_role_permissions(&conn)?;
 
-        Ok(Self { conn })
+        let identity = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
+            .map(std::fs::symlink_metadata)
+            .transpose()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+            .map(|metadata| {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            });
+        Ok(Self {
+            conn,
+            identity,
+            in_memory: false,
+        })
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lock_regressions;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

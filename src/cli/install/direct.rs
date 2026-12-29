@@ -63,16 +63,17 @@ async fn prepare(ctx: &CliContext, info: ForgeMod, version: ForgeVersion) -> Res
 
 fn publish(
     ctx: &CliContext,
-    prepared: PreparedMod,
-    guard: &server_transition::TransitionGuard,
+    candidate: PreparedMod,
+    prepared: &server_transition::PreparedUpdate,
 ) -> Result<i64> {
     let PreparedMod {
         info,
         version,
         archive,
         content,
-    } = prepared;
+    } = candidate;
     ops::install_prepared_direct_mod(
+        prepared,
         &ops::InstallRequest {
             db: &ctx.db,
             dirs: &ctx.dirs,
@@ -88,7 +89,6 @@ fn publish(
             guid: info.guid.as_deref(),
         },
         content,
-        guard,
     )
 }
 
@@ -109,7 +109,7 @@ pub(super) async fn install_graph(
             .all(|(id, state)| state.is_none() == planned.contains(id)),
         "installed state changed during planning; retry"
     );
-    let mut prepared = Vec::new();
+    let mut candidates = Vec::new();
     for dep in missing.iter().filter(|d| d.mod_id != root.id) {
         let selected = ctx
             .forge
@@ -124,31 +124,37 @@ pub(super) async fn install_graph(
         );
         let mut info = ctx.forge.get_mod(dep.mod_id, false).await?;
         info.name = dep.name.clone();
-        prepared.push(prepare(ctx, info, selected).await?);
+        candidates.push(prepare(ctx, info, selected).await?);
     }
-    prepared.push(prepare(ctx, root.clone(), version.clone()).await?);
+    candidates.push(prepare(ctx, root.clone(), version.clone()).await?);
     // No download, prompt or archive scan occurs from this point onwards. The
     // same owner covers every mutation and relationship write, without reentry.
     let guard = server_transition::acquire(&ctx.dirs).await?;
-    ctx.db.check_direct_subjects(
-        &ids.iter()
-            .map(|id| format!("mod:forge:{id}"))
-            .collect::<Vec<_>>(),
-    )?;
+    let subjects: Vec<_> = ids.iter().map(|id| format!("mod:forge:{id}")).collect();
+    ctx.db.check_direct_subjects(&subjects)?;
+    let prepared = server_transition::prepare_update(
+        guard,
+        &ctx.config,
+        &ctx.dirs,
+        ctx.container_mgr.as_ref(),
+        None,
+    )
+    .await?;
+    ctx.db.check_direct_subjects(&subjects)?;
     ensure!(
         snapshot(ctx, &ids)? == before,
         "installed state changed during preparation; retry"
     );
     let mut root_id = None;
-    for candidate in prepared {
-        root_id = Some(publish(ctx, candidate, &guard)?);
+    for candidate in candidates {
+        root_id = Some(publish(ctx, candidate, &prepared)?);
     }
-    let tx = ctx.db.begin_transaction()?;
-    super::record_dependency_edges_from_tree(
+    super::record_dependency_edges_from_tree_prepared(
+        &prepared,
         &ctx.db,
+        &ctx.dirs,
         root_id.context("missing prepared root")?,
         nodes,
     )?;
-    tx.commit()?;
     Ok(())
 }

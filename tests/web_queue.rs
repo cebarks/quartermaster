@@ -1,6 +1,8 @@
 mod common;
 #[path = "common/legacy_queue.rs"]
 mod legacy_queue;
+#[path = "common/queue_inspection.rs"]
+mod queue_inspection;
 
 use actix_web::http::StatusCode;
 use common::TestAppBuilder;
@@ -179,6 +181,7 @@ async fn workbench_desktop_review_disclosure() {
             item_type: "mod",
             forge_addon_id: None,
             archive_path: archive.to_str(),
+
             source: "forge",
             source_url: None,
         })
@@ -293,6 +296,7 @@ async fn reviewed_queue_get_shows_scopes_and_legacy_blocker() {
         db.conn().execute("INSERT INTO pending_operations (action, mod_name, source, source_url) VALUES ('install', 'unresolved legacy file', 'file', 'https://example.invalid/legacy.zip')", []).unwrap();
         db.conn().execute("INSERT INTO pending_operations (action, forge_mod_id, mod_name, origin, review_policy) VALUES ('install', 500, 'automatic legacy metadata', 'cli', 'cli_automatic')", []).unwrap();
     }
+
     app.db
         .lock()
         .conn()
@@ -513,6 +517,84 @@ async fn reviewed_queue_web_auto_drain_preserves_protected_closure_and_removals(
     assert_eq!(
         std::fs::read(protected_archive.unwrap()).unwrap(),
         protected_bytes.unwrap()
+    );
+}
+
+#[test]
+fn web_queue_dirty_publication_refuses_before_archive_or_dispatch() {
+    queue_inspection::inspected(
+        "web_queue_dirty_publication_refuses_before_archive_or_dispatch",
+        || {
+            actix_web::rt::System::new().block_on(async {
+                use std::io::Write;
+
+                let mut app = TestAppBuilder::new()
+                    .with_user("admin", "pass", "admin")
+                    .with_managed_container("stopped")
+                    .build()
+                    .await;
+                app.login_as("admin", "pass").await;
+                let archive = app._tmp_dir.path().join("queued.zip");
+                let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+                zip.start_file(
+                    "SPT/user/mods/WebQueued/package.json",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(b"web queue payload").unwrap();
+                zip.finish().unwrap();
+                app.db
+                    .lock()
+                    .insert_pending_op(&InsertPendingOp {
+                        action: QueueAction::Install,
+                        forge_mod_id: Some(901),
+                        forge_version_id: Some(902),
+                        mod_name: "WebQueued",
+                        metadata: Some(r#"{"version":"1.0","dependencies":[]}"#),
+                        queued_by: None,
+                        item_type: "mod",
+                        forge_addon_id: None,
+                        archive_path: Some(archive.to_str().unwrap()),
+                        origin: "web",
+                        review_policy: spt_quartermaster::db::queue_review::ReviewPolicy::ReviewRequired,
+                        source: "forge",
+                        source_url: None,
+                    })
+                    .unwrap();
+                let guard =
+                    spt_quartermaster::server_transition::TransitionGuard::try_acquire(app.dirs()).unwrap();
+                app.db
+                    .lock()
+                    .conn()
+                    .execute(
+                        "UPDATE headless_publication SET active_id = 'web-queue-dirty', active_kind = 'source' WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+                drop(guard);
+
+                let csrf = app.csrf_token_from("/quma/").await;
+                let digest = spt_quartermaster::queue::review::review(
+                    &app.db.lock(),
+                    spt_quartermaster::queue::review::ReviewScope::Protected,
+                )
+                .unwrap()
+                .digest;
+                let response = app
+                    .post_form(
+                        "/quma/queue/apply",
+                        &format!("csrf_token={csrf}&scope=protected&digest={digest}"),
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = String::from_utf8(actix_web::test::read_body(response).await.to_vec()).unwrap();
+                assert!(body.contains("active publication"), "{body}");
+                assert!(app.app_state.tasks.task_views().is_empty());
+                assert_eq!(app.db.lock().list_pending_ops().unwrap().len(), 1);
+                assert!(archive.exists(), "failed preflight must preserve archive");
+                assert!(app.db.lock().get_mod_by_forge_id(901).unwrap().is_none());
+            });
+        },
     );
 }
 

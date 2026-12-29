@@ -4,6 +4,61 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, OpenOptions};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAYLOAD_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static AFTER_METADATA_WHITEOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Metadata evidence excludes access time, which readable opens may update.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PublicationIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl PublicationIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    pub(crate) fn from_file(file: &File) -> Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    /// A rename changes ctime but must retain the original inode and payload metadata.
+    pub(crate) fn matches_after_rename(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.size == other.size
+            && self.mtime == other.mtime
+    }
+
+    pub(crate) fn update_sha256(&self, hasher: &mut sha2::Sha256) {
+        use sha2::Digest;
+        for value in [self.dev, self.ino, self.size] {
+            hasher.update(value.to_le_bytes());
+        }
+        for value in [self.mtime.0, self.mtime.1, self.ctime.0, self.ctime.1] {
+            hasher.update(value.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
 /// An explicitly selected root. All subsequent I/O uses its directory handle.
 pub(crate) struct ScopedDir {
     path: PathBuf,
@@ -46,7 +101,14 @@ impl ScopedDir {
         Ok(scope)
     }
 
-    fn verify_identity(&self) -> Result<()> {
+    pub(crate) fn identity(&self) -> Result<PublicationIdentity> {
+        self.verify_identity()?;
+        Ok(PublicationIdentity::from_metadata(&std::fs::metadata(
+            &self.path,
+        )?))
+    }
+
+    pub(crate) fn verify_identity(&self) -> Result<()> {
         #[cfg(unix)]
         {
             use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -224,6 +286,16 @@ impl ScopedDir {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_native_whiteout(&self, path: &Path) -> Result<bool> {
+        use cap_std::fs::MetadataExt;
+        validate_relative(path)?;
+        self.verify_identity()?;
+        let metadata = self.dir.symlink_metadata(path)?;
+        self.verify_identity()?;
+        Ok(is_kernel_whiteout(metadata.mode(), metadata.rdev()))
+    }
+
     pub(crate) fn file_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>> {
         self.verify_identity()?;
         let dir = if path.as_os_str().is_empty() {
@@ -237,6 +309,127 @@ impl ScopedDir {
             .collect::<Result<_>>()?;
         self.verify_identity()?;
         Ok(names)
+    }
+
+    pub(crate) fn sync_all(&self) -> Result<()> {
+        self.verify_identity()?;
+        self.dir.open(".")?.sync_all()?;
+        self.verify_identity()
+    }
+
+    pub(crate) fn sync_tree(&self) -> Result<()> {
+        self.verify_identity()?;
+        for entry in self.dir.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() {
+                self.child(Path::new(&name))?.sync_tree()?;
+            } else {
+                self.dir.open(&name)?.sync_all()?;
+            }
+        }
+        self.sync_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rename_noreplace(&self, from: &Path, to: &Path) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        validate_relative(from)?;
+        validate_relative(to)?;
+        self.verify_identity()?;
+        let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: names are NUL-free and both dirfd references are held by this scope.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                self.dir.as_raw_fd(),
+                from.as_ptr(),
+                self.dir.as_raw_fd(),
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        self.verify_identity()
+    }
+
+    /// Classify an overlay entry using a metadata-only descriptor, never a readable payload handle.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlay_file_metadata(&self, path: &Path) -> Result<Option<PublicationIdentity>> {
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let relative = self.resolve(path)?;
+        if relative != path {
+            bail!("opened file is outside the allowed namespace");
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+        let file = self.dir.open_with(&relative, &options)?.into_std();
+        let metadata = file.metadata()?;
+        let identity = PublicationIdentity::from_file(&file)?;
+        if is_kernel_whiteout(metadata.mode(), metadata.rdev()) {
+            self.verify_publication_identity(path, &file, &identity)?;
+            return Ok(None);
+        }
+        if !metadata.is_file() || self.opened_relative_path(&file)? != path {
+            bail!("source is not an exact regular file");
+        }
+        if identity.size == 0 {
+            let proc_path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            for attr in [
+                c"trusted.overlay.whiteout",
+                c"user.overlay.whiteout",
+                c"user.fuseoverlayfs.whiteout",
+            ] {
+                // SAFETY: live O_PATH descriptor and NUL-terminated strings; null buffer only probes presence.
+                let size = unsafe {
+                    libc::getxattr(proc_path.as_ptr(), attr.as_ptr(), std::ptr::null_mut(), 0)
+                };
+                if size >= 0 {
+                    #[cfg(test)]
+                    AFTER_METADATA_WHITEOUT.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    self.verify_publication_identity(path, &file, &identity)?;
+                    return Ok(None);
+                }
+                let error = std::io::Error::last_os_error();
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENODATA | libc::ENOTSUP | libc::EPERM)
+                ) {
+                    return Err(error.into());
+                }
+            }
+        }
+        self.verify_publication_identity(path, &file, &identity)?;
+        Ok(Some(identity))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_publication_identity(
+        &self,
+        path: &Path,
+        file: &File,
+        expected: &PublicationIdentity,
+    ) -> Result<()> {
+        self.verify_identity()?;
+        if PublicationIdentity::from_file(file)? != *expected
+            || self.opened_relative_path(file)? != path
+        {
+            bail!("published source changed during metadata classification");
+        }
+        Ok(())
     }
 
     pub(crate) fn read_overlay_file(&self, path: &Path) -> Result<Option<File>> {
@@ -282,6 +475,99 @@ impl ScopedDir {
 
     pub(crate) fn read_file(&self, path: &Path) -> Result<File> {
         let relative = self.resolve(path)?;
+        self.read_file_resolved(&relative)
+    }
+
+    pub(crate) fn read_file_no_alias(&self, path: &Path) -> Result<File> {
+        use std::os::unix::fs::MetadataExt;
+
+        validate_relative(path)?;
+        self.verify_identity()?;
+        let protected = self.protected_database_files()?;
+        let mut directory = self.dir.try_clone()?;
+        let components: Vec<_> = path.components().collect();
+        for component in &components[..components.len() - 1] {
+            let name = component.as_os_str();
+            let metadata = directory.symlink_metadata(name)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("source ancestor is not an exact directory");
+            }
+            directory = directory.open_dir(name)?;
+        }
+
+        let metadata = std::fs::symlink_metadata(self.path.join(path))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.nlink() != 1 {
+            bail!("source is not an unaliased exact regular file");
+        }
+        let identity = PublicationIdentity::from_metadata(&metadata);
+        if protected
+            .iter()
+            .any(|(_, protected)| identity.same_object(protected))
+        {
+            bail!("source aliases a protected SQLite file");
+        }
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        #[cfg(test)]
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        let file = self.dir.open_with(path, &options)?.into_std();
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || opened.nlink() != 1
+            || PublicationIdentity::from_metadata(&opened) != identity
+            || self.opened_relative_path(&file)? != path
+        {
+            bail!("opened file is not the exact unaliased regular file");
+        }
+        if protected != self.protected_database_files()? {
+            bail!("protected SQLite namespace changed while opening source");
+        }
+        self.verify_identity()?;
+        Ok(file)
+    }
+
+    /// Snapshot the installation database and any existing WAL sidecars using metadata only.
+    /// A scope under the installation inherits protection from its nearest database ancestor.
+    fn protected_database_files(&self) -> Result<Vec<(PathBuf, PublicationIdentity)>> {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::MetadataExt;
+
+        for ancestor in self.path.ancestors() {
+            let main = ancestor.join("quartermaster.db");
+            let mut shm = main.as_os_str().to_owned();
+            shm.push(OsStr::new("-shm"));
+            let mut wal = main.as_os_str().to_owned();
+            wal.push(OsStr::new("-wal"));
+            let mut protected = Vec::new();
+            for path in [main.clone(), PathBuf::from(shm), PathBuf::from(wal)] {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink()
+                            || !metadata.is_file()
+                            || metadata.nlink() != 1
+                        {
+                            bail!("protected SQLite path is not an unaliased regular file");
+                        }
+                        protected.push((path, PublicationIdentity::from_metadata(&metadata)));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !protected.is_empty() {
+                return Ok(protected);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn read_file_resolved(&self, relative: &Path) -> Result<File> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -289,6 +575,8 @@ impl ScopedDir {
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
+        #[cfg(test)]
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let file = self.dir.open_with(relative, &options)?;
         if !file.metadata()?.is_file() {
             bail!("source is not a regular file");
@@ -334,7 +622,35 @@ impl ScopedDir {
 
     pub(crate) fn create_dir_all(&self, path: &Path) -> Result<()> {
         self.dir.create_dir_all(self.resolve(path)?)?;
-        Ok(())
+        self.verify_identity()
+    }
+
+    pub(crate) fn create_dir(&self, path: &Path) -> Result<()> {
+        self.dir.create_dir(self.resolve(path)?)?;
+        self.verify_identity()
+    }
+
+    pub(crate) fn ensure_private_dir(&self, path: &Path) -> Result<()> {
+        use cap_std::fs::DirBuilderExt;
+        let relative = self.resolve(path)?;
+        let mut builder = cap_std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match self.dir.create_dir_with(&relative, &builder) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = self.dir.symlink_metadata(&relative)?;
+        use cap_std::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        anyhow::ensure!(
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0,
+            "unsupported private directory ownership/permissions"
+        );
+        self.verify_identity()
     }
 
     pub(crate) fn create_file(&self, path: &Path) -> Result<File> {
@@ -417,6 +733,38 @@ impl ScopedDir {
             path
         };
         Ok(self.dir.open(path)?.into_std().sync_all()?)
+    }
+
+    /// Publish a fully synced temporary file without replacing an unowned target.
+    pub(crate) fn publish_new_file(&self, temporary: &Path, target: &Path) -> Result<()> {
+        validate_relative(temporary)?;
+        validate_relative(target)?;
+        self.verify_identity()?;
+        let parent = target.parent().context("target has no parent")?;
+        self.require_unaliased_directories(parent)?;
+        self.dir.hard_link(temporary, &self.dir, target)?;
+        self.dir.open_dir(parent)?.open(".")?.sync_all()?;
+        self.dir.remove_file(temporary)?;
+        self.verify_identity()
+    }
+
+    /// Atomic receipt replacement; never overwrite a nonregular state entry.
+    pub(crate) fn replace_or_publish_file(&self, temporary: &Path, target: &Path) -> Result<()> {
+        validate_relative(temporary)?;
+        validate_relative(target)?;
+        if self.entry_type(target)?.is_some_and(|kind| !kind.is_file()) {
+            bail!("receipt path is not a regular file");
+        }
+        self.verify_identity()?;
+        self.dir.rename(temporary, &self.dir, target)?;
+        let parent = target.parent().context("receipt has no parent")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        self.dir.open_dir(parent)?.open(".")?.sync_all()?;
+        self.verify_identity()
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> Result<()> {
@@ -652,6 +1000,85 @@ mod tests {
         ] {
             assert!(relative_path(name).is_err(), "{name:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_alias_read_rejects_database_names_before_payload_open() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("quartermaster.db"),
+            b"synthetic inert bytes",
+        )
+        .unwrap();
+        let scope = ScopedDir::open(root.path()).unwrap();
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+
+        assert!(scope
+            .read_file_no_alias(Path::new("quartermaster.db"))
+            .is_err());
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_alias_read_rejects_non_utf8_database_sidecar_before_payload_open() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("quartermaster.db"), b"synthetic inert database").unwrap();
+        std::fs::write(root.join("quartermaster.db-shm"), b"synthetic inert shm").unwrap();
+
+        let scope = ScopedDir::open(&root).unwrap();
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+
+        assert!(scope
+            .read_file_no_alias(Path::new("quartermaster.db-shm"))
+            .is_err());
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_alias_read_preserves_unrelated_nested_files_and_rejects_hardlinks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/config.json"), b"valid").unwrap();
+        std::fs::write(
+            root.path().join("quartermaster.db"),
+            b"synthetic inert bytes",
+        )
+        .unwrap();
+        std::fs::hard_link(
+            root.path().join("quartermaster.db"),
+            root.path().join("nested/alias.bin"),
+        )
+        .unwrap();
+        let scope = ScopedDir::open(root.path()).unwrap();
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| count.set(0));
+
+        assert!(scope
+            .read_file_no_alias(Path::new("nested/alias.bin"))
+            .is_err());
+        PAYLOAD_OPEN_ATTEMPTS.with(|count| assert_eq!(count.get(), 0));
+
+        let unrelated = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unrelated.path().join("nested")).unwrap();
+        std::fs::write(unrelated.path().join("nested/config.json"), b"valid").unwrap();
+        let unrelated_scope = ScopedDir::open(unrelated.path()).unwrap();
+        assert_eq!(
+            unrelated_scope
+                .read_file_no_alias(Path::new("nested/config.json"))
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len(),
+            5
+        );
     }
 
     #[cfg(unix)]

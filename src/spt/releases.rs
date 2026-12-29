@@ -138,6 +138,13 @@ pub struct DownloadedRelease {
 }
 
 impl DownloadedRelease {
+    #[cfg(test)]
+    pub(crate) fn from_test_archive(archive: &Path) -> Self {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::copy(archive, temp_dir.path().join("spt-server.7z")).unwrap();
+        Self { temp_dir }
+    }
+
     pub fn ensure_compatible(&self, dest: &Path) -> Result<()> {
         ensure_archive_layout_compatible(&self.temp_dir.path().join("spt-server.7z"), dest)
     }
@@ -149,6 +156,15 @@ impl DownloadedRelease {
             .await
             .context("extraction task panicked")?
             .context("failed to extract SPT archive")
+    }
+
+    /// Validate against the live installation, then extract to private staging.
+    /// The caller can inspect the fully staged release before stopping SPT.
+    pub fn extract_staged(&self, compatible_with: &Path, stage: &Path) -> Result<()> {
+        let archive = self.temp_dir.path().join("spt-server.7z");
+        ensure_archive_layout_compatible(&archive, compatible_with)?;
+        extract_spt_archive_contents(&archive, stage)
+            .context("failed to extract SPT archive to staging")
     }
 }
 
@@ -267,9 +283,12 @@ fn ensure_archive_layout_compatible(archive_path: &Path, dest: &Path) -> Result<
 /// Extract a .7z archive to `dest_dir`, preserving directory structure.
 /// Security: rejects symlinks and path traversal.
 fn extract_spt_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
-    use sevenz_rust2::{ArchiveReader, Password};
-
     ensure_archive_layout_compatible(archive_path, dest_dir)?;
+    extract_spt_archive_contents(archive_path, dest_dir)
+}
+
+fn extract_spt_archive_contents(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    use sevenz_rust2::{ArchiveReader, Password};
     std::fs::create_dir_all(dest_dir).with_context(|| {
         format!(
             "failed to create destination directory {}",
@@ -306,6 +325,46 @@ fn extract_spt_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_release_extracts_validated_payload_without_touching_installation() {
+        let archive = crate::spt::mods::tests::create_test_7z(&[
+            ("SPT_Runtime/SPT.Server.deps.json", b"deps"),
+            ("SPT_Runtime/SPT_Data/configs/core.json", b"core"),
+            ("SPT_Runtime/server.dll", b"payload"),
+        ]);
+        let installed = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(installed.path().join("SPT_Runtime/SPT_Data/configs")).unwrap();
+        std::fs::write(
+            installed.path().join("SPT_Runtime/SPT.Server.deps.json"),
+            b"old deps",
+        )
+        .unwrap();
+        std::fs::write(
+            installed
+                .path()
+                .join("SPT_Runtime/SPT_Data/configs/core.json"),
+            b"old core",
+        )
+        .unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let download = DownloadedRelease::from_test_archive(archive.path());
+
+        download
+            .extract_staged(installed.path(), stage.path())
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(stage.path().join("SPT_Runtime/server.dll")).unwrap(),
+            b"payload"
+        );
+        assert_eq!(
+            std::fs::read(installed.path().join("SPT_Runtime/server.dll"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn release_absolute_entry_is_rejected_before_writes() {
